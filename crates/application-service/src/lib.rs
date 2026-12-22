@@ -2106,8 +2106,10 @@ mod tests {
         X11TextCapture, X11TextClipboardAdapter,
     };
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::sync::{Arc, Mutex};
-    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEST_HISTORY_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     /// 记录剪切板写回的测试端口
     ///
@@ -3168,13 +3170,17 @@ mod tests {
     /// @param label 测试场景标签
     /// @return 临时历史文件路径
     fn test_history_path(label: &str) -> std::path::PathBuf {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("测试时间应有效")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().join(format!(
             "lumaclip-{label}-{}-{timestamp}.db",
-            std::process::id()
-        ))
+            std::process::id(),
+            timestamp = TEST_HISTORY_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = fs::remove_file(&path);
+        for suffix in [".representations", ".ignored-sources"] {
+            let mut companion = path.as_os_str().to_os_string();
+            companion.push(suffix);
+            let _ = fs::remove_file(companion);
+        }
+        path
     }
 }

@@ -1308,6 +1308,9 @@ mod tests {
     use crate::{ClipboardObservation, HistoryPort};
     use clipboard_domain::SourceApp;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    static TEST_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     /// 提供测试用的确定性历史时间
     ///
@@ -1323,16 +1326,18 @@ mod tests {
 
     /// 创建测试历史文件路径
     ///
-    /// @return 不同测试进程使用的临时路径
+    /// @return 当前测试进程独占的临时路径
     fn test_path() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "lumaclip-history-ticket05-{}-{}",
+        let path = std::env::temp_dir().join(format!(
+            "lumaclip-history-ticket07-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("测试系统时钟应可用")
-                .as_nanos()
-        ))
+            TEST_PATH_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(".representations");
+        let _ = std::fs::remove_file(sidecar);
+        path
     }
 
     /// 表示顺序和重复值不会改变集合身份
@@ -1370,6 +1375,13 @@ mod tests {
             let first = history.capture_with_representations(&observation).unwrap();
             assert!(matches!(first, CaptureResult::Added(_)));
         }
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(".representations");
+        let encoded = std::fs::read_to_string(&sidecar).unwrap();
+        assert_eq!(
+            encoded,
+            "1|p,68656c6c6f;h,3c623e68656c6c6f3c2f623e;i,696d6167652f706e67,090807"
+        );
         let mut reopened = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
         let restored = reopened.representations(1).unwrap().unwrap();
         assert_eq!(restored, representations);
@@ -1382,8 +1394,6 @@ mod tests {
             .unwrap();
         assert!(matches!(second, CaptureResult::Updated(_)));
         let _ = std::fs::remove_file(&path);
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(".representations");
         let _ = std::fs::remove_file(sidecar);
     }
 
