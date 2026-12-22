@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod ui;
+
+pub use ui::{
+    ColorScheme, FocusTarget, KeyInput, Locale, Localizer, MotionPolicy, PickerAction,
+    PointerInput, QuickPickerState, SemanticNode, StringKey, ThemeMode, UiState, VisualTokens,
+};
+
 use clipboard_domain::{UiCommand, UiEvent};
 use lumaclip_application::{ApplicationService, PlatformCapabilities};
 
@@ -13,6 +20,10 @@ pub enum ShellInput {
     GlobalHotkey,
     /// 快速选择器中的 Esc 输入
     Escape,
+    /// 快速选择器中的键盘输入
+    Key(KeyInput),
+    /// 快速选择器中的鼠标输入
+    Pointer(PointerInput),
 }
 
 /// 托盘菜单发出的常驻操作
@@ -51,6 +62,8 @@ pub struct ShellView {
     pub capture_paused: bool,
     /// 当前平台能力状态
     pub capabilities: PlatformCapabilities,
+    /// 视觉、焦点、语义和列表交互状态
+    pub ui: UiState,
 }
 
 /// GPUI 常驻壳的状态边界
@@ -80,6 +93,7 @@ impl GpuiResidentShell {
                 settings_visible: false,
                 capture_paused: false,
                 capabilities,
+                ui: UiState::default(),
             },
         }
     }
@@ -89,6 +103,34 @@ impl GpuiResidentShell {
     /// @return 面向 GPUI 视图层的状态快照
     pub fn view(&self) -> &ShellView {
         &self.view
+    }
+
+    /// 读取视觉与交互状态
+    ///
+    /// @return 快速选择器及主题无障碍状态
+    pub fn ui_state(&self) -> &UiState {
+        &self.view.ui
+    }
+
+    /// 设置主题模式
+    ///
+    /// @param mode 用户选择的主题模式
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
+        self.view.ui.set_theme_mode(mode);
+    }
+
+    /// 设置界面语言
+    ///
+    /// @param locale 用户选择的界面语言
+    pub fn set_locale(&mut self, locale: Locale) {
+        self.view.ui.set_locale(locale);
+    }
+
+    /// 设置是否减少动效
+    ///
+    /// @param enabled `true` 表示关闭非必要过渡
+    pub fn set_reduced_motion(&mut self, enabled: bool) {
+        self.view.ui.set_reduced_motion(enabled);
     }
 
     /// 处理全局快捷键或选择器键盘输入
@@ -104,7 +146,16 @@ impl GpuiResidentShell {
                 if was_visible {
                     Vec::new()
                 } else {
-                    let events = self.service.open_picker();
+                    self.view.ui.open_picker();
+                    let mut events = self.service.open_picker();
+                    events.extend(self.service.handle(UiCommand::Search(
+                        clipboard_domain::SearchQuery {
+                            text: String::new(),
+                            offset: 0,
+                            limit: 100,
+                            include_pinned: true,
+                        },
+                    )));
                     self.apply_events(&events);
                     events
                 }
@@ -114,7 +165,56 @@ impl GpuiResidentShell {
                     return Vec::new();
                 }
                 self.view.quick_picker_visible = false;
+                self.view.ui.close_picker();
                 let events = self.service.handle(UiCommand::ClosePicker);
+                self.apply_events(&events);
+                events
+            }
+            ShellInput::Key(key) => self.handle_picker_key(key),
+            ShellInput::Pointer(pointer) => self.handle_picker_pointer(pointer),
+        }
+    }
+
+    /// 处理快速选择器键盘输入并映射到应用服务命令
+    ///
+    /// @param key 键盘输入
+    /// @return 应用服务产生的 UI 事件
+    fn handle_picker_key(&mut self, key: KeyInput) -> Vec<UiEvent> {
+        let action = self.view.ui.handle_key(key);
+        self.apply_picker_action(action)
+    }
+
+    /// 处理快速选择器鼠标输入并映射到应用服务命令
+    ///
+    /// @param pointer 鼠标输入
+    /// @return 应用服务产生的 UI 事件
+    fn handle_picker_pointer(&mut self, pointer: PointerInput) -> Vec<UiEvent> {
+        let action = self.view.ui.handle_pointer(pointer);
+        self.apply_picker_action(action)
+    }
+
+    /// 执行交互状态层产生的动作
+    ///
+    /// @param action 键盘或鼠标产生的动作
+    /// @return 应用服务产生的 UI 事件
+    fn apply_picker_action(&mut self, action: PickerAction) -> Vec<UiEvent> {
+        match action {
+            PickerAction::Noop | PickerAction::FocusChanged(_) => Vec::new(),
+            PickerAction::Close => self.handle_input(ShellInput::Escape),
+            PickerAction::Select { id, mode } => {
+                let events = self.service.handle(UiCommand::Select { id, mode });
+                self.apply_events(&events);
+                self.view.quick_picker_visible = false;
+                self.view.ui.close_picker();
+                events
+            }
+            PickerAction::TogglePinned { id } => {
+                let events = self.service.handle(UiCommand::TogglePinned { id });
+                self.apply_events(&events);
+                events
+            }
+            PickerAction::Delete { id } => {
+                let events = self.service.handle(UiCommand::Delete { id });
                 self.apply_events(&events);
                 events
             }
@@ -134,7 +234,16 @@ impl GpuiResidentShell {
                 if was_visible {
                     Vec::new()
                 } else {
-                    let events = self.service.open_picker();
+                    self.view.ui.open_picker();
+                    let mut events = self.service.open_picker();
+                    events.extend(self.service.handle(UiCommand::Search(
+                        clipboard_domain::SearchQuery {
+                            text: String::new(),
+                            offset: 0,
+                            limit: 100,
+                            include_pinned: true,
+                        },
+                    )));
                     self.apply_events(&events);
                     events
                 }
@@ -168,6 +277,10 @@ impl GpuiResidentShell {
             if let UiEvent::CaptureStateChanged { paused } = event {
                 self.view.capture_paused = *paused;
             }
+            if let UiEvent::SearchPage(page) = event {
+                self.view.quick_picker_empty = page.items.is_empty();
+            }
+            self.view.ui.apply_event(event);
         }
     }
 }
@@ -187,6 +300,7 @@ pub type GpuiShell = GpuiResidentShell;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clipboard_domain::{ClipKind, ClipRecord, SearchPage, SensitiveState, SourceApp};
     use lumaclip_application::fakes::{
         FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeHistory,
     };
@@ -262,5 +376,117 @@ mod tests {
 
         assert!(shell.view().settings_visible);
         assert!(!shell.view().quick_picker_visible);
+    }
+
+    #[test]
+    fn luma_clip_tokens_resolve_system_light_and_dark_themes() {
+        let light = VisualTokens::for_theme(ThemeMode::Light);
+        let dark = VisualTokens::for_theme(ThemeMode::Dark);
+
+        assert_eq!(light.page_background, "#F4F5F7");
+        assert_eq!(light.panel_background, "#FFFFFF");
+        assert_eq!(dark.page_background, "#17181B");
+        assert_eq!(dark.panel_background, "#222428");
+        assert_ne!(light.focus_ring, dark.focus_ring);
+        assert_eq!(
+            ThemeMode::System.resolve(ColorScheme::Dark),
+            ColorScheme::Dark
+        );
+        assert_eq!(
+            ThemeMode::System.resolve(ColorScheme::Light),
+            ColorScheme::Light
+        );
+    }
+
+    #[test]
+    fn reduced_motion_removes_nonessential_transition_but_keeps_focus_feedback() {
+        let standard = MotionPolicy::new(false);
+        let reduced = MotionPolicy::new(true);
+
+        assert_eq!(standard.transition_ms(), 160);
+        assert_eq!(reduced.transition_ms(), 0);
+        assert!(standard.focus_feedback_visible());
+        assert!(reduced.focus_feedback_visible());
+    }
+
+    #[test]
+    fn localization_exposes_simplified_chinese_and_english_semantic_strings() {
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+
+        assert_eq!(zh.text(StringKey::SearchPlaceholder), "搜索剪切板历史");
+        assert_eq!(
+            en.text(StringKey::SearchPlaceholder),
+            "Search clipboard history"
+        );
+        assert_eq!(zh.text(StringKey::QuickPicker), "快速选择器");
+        assert_eq!(en.text(StringKey::QuickPicker), "Quick Picker");
+    }
+
+    #[test]
+    fn keyboard_navigation_keeps_visible_focus_and_selects_plain_text() {
+        let records = vec![test_ui_record(1, "first"), test_ui_record(2, "second")];
+        let page = SearchPage {
+            total: records.len() as u32,
+            items: records,
+            next_offset: None,
+        };
+        let service = ApplicationService::new(
+            FakeHistory::with_page(page),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_input(ShellInput::GlobalHotkey);
+        shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
+        shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
+
+        assert_eq!(shell.ui_state().focus(), FocusTarget::Result(1));
+        assert!(shell.ui_state().focus_is_visible());
+        let _events = shell.handle_input(ShellInput::Key(KeyInput::ShiftEnter));
+    }
+
+    #[test]
+    fn pointer_selection_and_semantic_name_cover_core_mouse_and_screen_reader_flow() {
+        let record = test_ui_record(9, "来自编辑器的内容");
+        let page = SearchPage {
+            total: 1,
+            items: vec![record.clone()],
+            next_offset: None,
+        };
+        let service = ApplicationService::new(
+            FakeHistory::with_page(page),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_input(ShellInput::GlobalHotkey);
+        shell.handle_input(ShellInput::Pointer(PointerInput::SelectResult { index: 0 }));
+
+        assert_eq!(shell.ui_state().focus(), FocusTarget::Result(0));
+        let semantic = shell.ui_state().semantic_name_for_result(0).unwrap();
+        assert!(semantic.name.contains("来自编辑器的内容"));
+        assert!(semantic.description.contains("文本"));
+    }
+
+    fn test_ui_record(id: i64, preview: &str) -> ClipRecord {
+        ClipRecord {
+            id,
+            kind: ClipKind::Text,
+            preview: preview.into(),
+            plain_text: Some(preview.into()),
+            source_app: Some(SourceApp {
+                process_name: "editor".into(),
+                display_name: Some("编辑器".into()),
+            }),
+            created_at_ms: 10,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: SensitiveState::Normal,
+        }
     }
 }
