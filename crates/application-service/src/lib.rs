@@ -1713,6 +1713,7 @@ pub mod fakes {
 
 /// 本地历史存储实现
 pub mod history;
+pub mod wayland;
 
 /// Windows 文本剪切板平台边界
 pub mod windows;
