@@ -1,0 +1,10 @@
+[package]
+name = "lumaclip-gpui-shell"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "LumaClip GPUI resident shell state boundary"
+
+[dependencies]
+clipboard-domain = { path = "../clipboard-domain" }
+lumaclip-application = { path = "../application-service" }

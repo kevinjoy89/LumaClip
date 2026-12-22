@@ -5,3 +5,18 @@ version = 4
 [[package]]
 name = "clipboard-domain"
 version = "0.1.0"
+
+[[package]]
+name = "lumaclip-application"
+version = "0.1.0"
+dependencies = [
+ "clipboard-domain",
+]
+
+[[package]]
+name = "lumaclip-gpui-shell"
+version = "0.1.0"
+dependencies = [
+ "clipboard-domain",
+ "lumaclip-application",
+]

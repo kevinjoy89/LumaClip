@@ -1,0 +1,9 @@
+[package]
+name = "lumaclip-application"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "LumaClip application service and external capability ports"
+
+[dependencies]
+clipboard-domain = { path = "../clipboard-domain" }

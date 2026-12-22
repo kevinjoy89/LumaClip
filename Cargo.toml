@@ -1,3 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/clipboard-domain"]
+members = [
+    "crates/clipboard-domain",
+    "crates/application-service",
+    "crates/gpui-shell",
+]
