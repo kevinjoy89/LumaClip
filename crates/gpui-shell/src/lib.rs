@@ -98,11 +98,21 @@ impl GpuiResidentShell {
     pub fn handle_input(&mut self, input: ShellInput) -> Vec<UiEvent> {
         match input {
             ShellInput::GlobalHotkey => {
+                let was_visible = self.view.quick_picker_visible;
                 self.view.quick_picker_visible = true;
                 self.view.settings_visible = false;
-                Vec::new()
+                if was_visible {
+                    Vec::new()
+                } else {
+                    let events = self.service.open_picker();
+                    self.apply_events(&events);
+                    events
+                }
             }
             ShellInput::Escape => {
+                if !self.view.quick_picker_visible {
+                    return Vec::new();
+                }
                 self.view.quick_picker_visible = false;
                 let events = self.service.handle(UiCommand::ClosePicker);
                 self.apply_events(&events);
@@ -118,9 +128,16 @@ impl GpuiResidentShell {
     pub fn handle_tray(&mut self, command: TrayCommand) -> Vec<UiEvent> {
         match command {
             TrayCommand::OpenHistory => {
+                let was_visible = self.view.quick_picker_visible;
                 self.view.quick_picker_visible = true;
                 self.view.settings_visible = false;
-                Vec::new()
+                if was_visible {
+                    Vec::new()
+                } else {
+                    let events = self.service.open_picker();
+                    self.apply_events(&events);
+                    events
+                }
             }
             TrayCommand::PauseCapture => {
                 let events = self.service.handle(UiCommand::PauseCapture {

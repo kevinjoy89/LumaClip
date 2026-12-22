@@ -213,6 +213,26 @@ pub trait AutoPastePort: Send {
 /// @author LumaClip Contributors
 /// @since 2026-12-22
 pub trait ForegroundWindowPort: Send {
+    /// 记录打开快速选择器之前的当前前台窗口
+    ///
+    /// 默认实现调用兼容别名，使未实现窗口捕获能力的端口仍可使用应用服务
+    ///
+    /// @return 记录成功时返回 `Ok(())`
+    /// @throws PortError 无法读取或保存当前前台窗口时返回
+    fn capture_current(&mut self) -> Result<(), PortError> {
+        self.remember_current()
+    }
+
+    /// 兼容旧端口的前台窗口记录入口
+    ///
+    /// 默认实现表示平台没有提供窗口记录能力，不阻塞快速选择器打开
+    ///
+    /// @return 默认返回 `Ok(())`
+    /// @throws PortError 平台实现记录窗口失败时返回
+    fn remember_current(&mut self) -> Result<(), PortError> {
+        Ok(())
+    }
+
     /// 尝试恢复唤起选择器之前的前台窗口
     ///
     /// @throws PortError 窗口恢复失败时返回
@@ -298,6 +318,35 @@ impl ApplicationService {
     /// @param enabled `true` 表示启用自动粘贴
     pub fn set_auto_paste_enabled(&mut self, enabled: bool) {
         self.auto_paste_enabled = enabled;
+    }
+
+    /// 读取当前是否启用自动粘贴
+    ///
+    /// @return `true` 表示选择条目后会尝试自动粘贴
+    pub fn auto_paste_enabled(&self) -> bool {
+        self.auto_paste_enabled
+    }
+
+    /// 记录快速选择器打开前的前台窗口
+    ///
+    /// 前台窗口捕获失败只生成错误事件，不阻止快速选择器继续显示
+    ///
+    /// @return 记录成功时返回空事件，失败时返回稳定错误事件
+    pub fn open_picker(&mut self) -> Vec<UiEvent> {
+        if let CapabilityStatus::Unavailable { reason } = self.capabilities().foreground_window {
+            return vec![UiEvent::Error {
+                code: "foreground_capture_failed".into(),
+                message: reason,
+            }];
+        }
+
+        match self.foreground.capture_current() {
+            Ok(()) => Vec::new(),
+            Err(error) => vec![UiEvent::Error {
+                code: "foreground_capture_failed".into(),
+                message: error.message,
+            }],
+        }
     }
 
     /// 将一个 UI 命令映射为稳定的 UI 事件序列
@@ -456,6 +505,13 @@ impl ApplicationService {
     ///
     /// @return 恢复失败时返回错误事件
     fn close_picker(&mut self) -> Vec<UiEvent> {
+        if let CapabilityStatus::Unavailable { reason } = self.capabilities().foreground_window {
+            return vec![UiEvent::Error {
+                code: "foreground_restore_failed".into(),
+                message: reason,
+            }];
+        }
+
         match self.foreground.restore_previous() {
             Ok(()) => Vec::new(),
             Err(error) => vec![UiEvent::Error {
@@ -644,8 +700,12 @@ pub mod fakes {
     /// @author LumaClip Contributors
     /// @since 2026-12-22
     pub struct FakeForeground {
+        /// 下一次捕获的响应
+        pub capture_result: Result<(), PortError>,
         /// 下一次恢复的响应
         pub next_result: Result<(), PortError>,
+        /// 捕获调用次数
+        pub capture_calls: usize,
         /// 恢复调用次数
         pub restore_calls: usize,
     }
@@ -653,13 +713,20 @@ pub mod fakes {
     impl Default for FakeForeground {
         fn default() -> Self {
             Self {
+                capture_result: Ok(()),
                 next_result: Ok(()),
+                capture_calls: 0,
                 restore_calls: 0,
             }
         }
     }
 
     impl ForegroundWindowPort for FakeForeground {
+        fn capture_current(&mut self) -> Result<(), PortError> {
+            self.capture_calls += 1;
+            self.capture_result.clone()
+        }
+
         fn restore_previous(&mut self) -> Result<(), PortError> {
             self.restore_calls += 1;
             self.next_result.clone()
@@ -987,6 +1054,28 @@ mod tests {
         }
     }
 
+    /// 记录快速选择器打开时前台窗口捕获调用的测试端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    struct RecordingForeground {
+        captures: Arc<Mutex<usize>>,
+        restores: Arc<Mutex<usize>>,
+        restore_result: Result<(), PortError>,
+    }
+
+    impl ForegroundWindowPort for RecordingForeground {
+        fn capture_current(&mut self) -> Result<(), PortError> {
+            *self.captures.lock().expect("测试锁不应失败") += 1;
+            Ok(())
+        }
+
+        fn restore_previous(&mut self) -> Result<(), PortError> {
+            *self.restores.lock().expect("测试锁不应失败") += 1;
+            self.restore_result.clone()
+        }
+    }
+
     #[test]
     fn search_command_is_mapped_to_search_page_event() {
         let record = test_record(7);
@@ -1050,6 +1139,53 @@ mod tests {
             *writes.lock().expect("测试锁不应失败"),
             vec![(record.id, PasteMode::Default)]
         );
+    }
+
+    #[test]
+    fn disabled_auto_paste_keeps_writeback_without_attempting_paste() {
+        let record = test_record(15);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(record.clone()),
+            RecordingClipboard {
+                writes: Arc::clone(&writes),
+            },
+            FakeForeground::default(),
+            FakeAutoPaste::failing("paste_denied", "目标应用拒绝粘贴"),
+            FakeCapabilities::available(),
+        );
+        service.set_auto_paste_enabled(false);
+
+        let events = service.handle(UiCommand::Select {
+            id: record.id,
+            mode: PasteMode::Default,
+        });
+
+        assert!(events.is_empty());
+        assert_eq!(
+            *writes.lock().expect("测试锁不应失败"),
+            vec![(record.id, PasteMode::Default)]
+        );
+        assert!(!service.auto_paste_enabled());
+    }
+
+    #[test]
+    fn opening_picker_records_previous_foreground_window() {
+        let captures = Arc::new(Mutex::new(0));
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            RecordingForeground {
+                captures: Arc::clone(&captures),
+                restores: Arc::new(Mutex::new(0)),
+                restore_result: Ok(()),
+            },
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert!(service.open_picker().is_empty());
+        assert_eq!(*captures.lock().expect("测试锁不应失败"), 1);
     }
 
     #[test]
