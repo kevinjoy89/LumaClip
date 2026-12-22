@@ -877,6 +877,65 @@ pub mod fakes {
             self.capabilities.clone()
         }
     }
+
+    /// 可控制变化序列和写回结果的 fake Linux X11 平台端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    pub struct FakeX11Clipboard {
+        /// 待消费的 X11 剪切板变化
+        pub changes:
+            std::collections::VecDeque<Result<crate::x11::X11ClipboardSnapshot, PortError>>,
+        /// 已写回的纯文本内容
+        pub writes: Vec<String>,
+        /// 下一次写回的响应
+        pub write_result: Result<(), PortError>,
+    }
+
+    impl Default for FakeX11Clipboard {
+        fn default() -> Self {
+            Self {
+                changes: std::collections::VecDeque::new(),
+                writes: Vec::new(),
+                write_result: Ok(()),
+            }
+        }
+    }
+
+    impl FakeX11Clipboard {
+        /// 添加一条待消费的 X11 剪切板变化
+        ///
+        /// @param snapshot X11 剪切板快照
+        /// @return 更新后的 fake
+        pub fn push_change(mut self, snapshot: crate::x11::X11ClipboardSnapshot) -> Self {
+            self.changes.push_back(Ok(snapshot));
+            self
+        }
+
+        /// 配置下一次 X11 变化读取失败
+        ///
+        /// @param error 平台错误
+        /// @return 更新后的 fake
+        pub fn push_error(mut self, error: PortError) -> Self {
+            self.changes.push_back(Err(error));
+            self
+        }
+    }
+
+    impl crate::x11::X11ClipboardApi for FakeX11Clipboard {
+        fn next_change(&mut self) -> Result<crate::x11::X11ClipboardSnapshot, PortError> {
+            self.changes
+                .pop_front()
+                .unwrap_or_else(|| Err(PortError::new("clipboard_idle", "没有待消费的剪切板变化")))
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), PortError> {
+            if self.write_result.is_ok() {
+                self.writes.push(text.into());
+            }
+            self.write_result.clone()
+        }
+    }
 }
 
 /// 本地历史存储实现
@@ -887,18 +946,24 @@ pub mod windows;
 
 /// macOS 文本剪切板平台边界
 pub mod macos;
+/// Linux X11 文本剪切板平台边界
+pub mod x11;
 
 #[cfg(test)]
 mod tests {
     use super::fakes::{
         FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeHistory,
-        FakeMacClipboard, FakeWindowsClipboard,
+        FakeMacClipboard, FakeWindowsClipboard, FakeX11Clipboard,
     };
     use super::*;
     use crate::history::PersistentHistory;
     use crate::macos::{MacClipboardSnapshot, MacTextCapture, MacTextClipboardAdapter};
     use crate::windows::{
         WindowsClipboardSnapshot, WindowsTextCapture, WindowsTextClipboardAdapter,
+    };
+    use crate::x11::{
+        X11Capabilities, X11CapabilityTier, X11ClipboardSnapshot, X11SourceAppStatus,
+        X11TextCapture, X11TextClipboardAdapter,
     };
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -1292,6 +1357,48 @@ mod tests {
     }
 
     #[test]
+    fn x11_capture_consumes_each_sequence_and_preserves_source_application() {
+        let source = SourceApp {
+            process_name: "org.example.Editor".into(),
+            display_name: Some("编辑器".into()),
+        };
+        let api = FakeX11Clipboard::default()
+            .push_change(X11ClipboardSnapshot::text(
+                17,
+                "hello-x11",
+                Some(source.clone()),
+                10,
+            ))
+            .push_change(X11ClipboardSnapshot::text(
+                17,
+                "hello-x11",
+                Some(source),
+                11,
+            ))
+            .push_change(X11ClipboardSnapshot::without_text(18, None, 12));
+        let mut capture = X11TextCapture::new(api);
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        let events = capture.poll(&mut service).unwrap();
+        assert!(
+            matches!(&events[..], [UiEvent::ClipboardAdded(record)] if record.source_app.as_ref().is_some_and(|value| value.process_name == "org.example.Editor"))
+        );
+        assert!(capture.poll(&mut service).unwrap().is_empty());
+        assert!(capture.poll(&mut service).unwrap().is_empty());
+        assert_eq!(capture.last_sequence(), Some(18));
+        assert!(matches!(
+            X11ClipboardSnapshot::without_text(19, None, 13).source_app_status(),
+            X11SourceAppStatus::Unavailable { .. }
+        ));
+    }
+
+    #[test]
     fn macos_writeback_is_suppressed_once_and_source_metadata_is_optional() {
         let source = SourceApp {
             process_name: "com.apple.TextEdit".into(),
@@ -1330,6 +1437,33 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [UiEvent::ClipboardUpdated(record)] if record.source_app == Some(source))
         );
+    }
+
+    #[test]
+    fn x11_adapter_writeback_is_deduplicated_by_application_service() {
+        let record = test_record(13);
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(record.clone()),
+            X11TextClipboardAdapter::new(FakeX11Clipboard::default()),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert!(service
+            .handle(UiCommand::Select {
+                id: record.id,
+                mode: PasteMode::PlainText,
+            })
+            .iter()
+            .any(|event| matches!(event, UiEvent::PasteCompleted { id } if *id == record.id)));
+        assert!(service
+            .capture(ClipboardObservation::new("item-13", None, 100))
+            .is_empty());
+        assert!(matches!(
+            service.capture(ClipboardObservation::new("item-13", None, 101))[0],
+            UiEvent::ClipboardUpdated(_)
+        ));
     }
 
     #[test]
@@ -1436,6 +1570,36 @@ mod tests {
             Some("macOS 持久化文本")
         );
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn x11_capabilities_keep_tier_a_when_source_application_is_unavailable() {
+        let capabilities = X11Capabilities::tier_a_without_source_app("窗口属性不可见");
+        assert_eq!(capabilities.tier, X11CapabilityTier::TierA);
+        assert_eq!(capabilities.clipboard, CapabilityStatus::Available);
+        assert_eq!(
+            capabilities.source_app,
+            CapabilityStatus::Unavailable {
+                reason: "窗口属性不可见".into(),
+            }
+        );
+        assert_eq!(
+            capabilities.platform_capabilities(),
+            PlatformCapabilities::available()
+        );
+
+        let source = SourceApp {
+            process_name: "editor".into(),
+            display_name: None,
+        };
+        assert_eq!(
+            X11SourceAppStatus::available(source.clone()).into_option(),
+            Some(source)
+        );
+        assert_eq!(
+            X11SourceAppStatus::unavailable("X11 窗口属性不可用").into_option(),
+            None
+        );
     }
 
     /// 创建测试用的普通文本条目
