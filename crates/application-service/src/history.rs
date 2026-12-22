@@ -1306,9 +1306,10 @@ fn hex_decode(value: &str) -> Result<String, PortError> {
 mod tests {
     use super::*;
     use crate::{ClipboardObservation, HistoryPort};
-    use clipboard_domain::SourceApp;
+    use clipboard_domain::{fixtures::generate_records, SourceApp};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    use std::time::{Duration, Instant};
 
     static TEST_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1438,6 +1439,27 @@ mod tests {
         assert_eq!(query("代码编辑").items[0].id, 2);
         assert_eq!(query("rsg").items[0].id, 1);
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 验证一万条确定性记录可以在质量门槛内完成分页搜索
+    #[test]
+    fn search_handles_10k_deterministic_fixture() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
+        history.records = generate_records(10_000);
+        let started = Instant::now();
+        let page = history
+            .search(&SearchQuery {
+                text: "rust".into(),
+                offset: 0,
+                limit: 50,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert!(!page.items.is_empty());
+        assert!(page.next_offset.is_some());
+        assert!(started.elapsed() < Duration::from_secs(2));
         let _ = std::fs::remove_file(path);
     }
 
