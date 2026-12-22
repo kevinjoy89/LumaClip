@@ -811,6 +811,72 @@ pub mod fakes {
             self.write_result.clone()
         }
     }
+
+    /// 可控制变化序列和写回结果的 fake macOS 平台端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    pub struct FakeMacClipboard {
+        /// 待消费的剪切板变化
+        pub changes:
+            std::collections::VecDeque<Result<crate::macos::MacClipboardSnapshot, PortError>>,
+        /// 已写回的纯文本内容
+        pub writes: Vec<String>,
+        /// 下一次写回的响应
+        pub write_result: Result<(), PortError>,
+        /// 平台能力状态
+        pub capabilities: crate::macos::MacClipboardCapabilities,
+    }
+
+    impl Default for FakeMacClipboard {
+        fn default() -> Self {
+            Self {
+                changes: std::collections::VecDeque::new(),
+                writes: Vec::new(),
+                write_result: Ok(()),
+                capabilities: crate::macos::MacClipboardCapabilities::available(),
+            }
+        }
+    }
+
+    impl FakeMacClipboard {
+        /// 添加一条待消费的剪切板变化
+        ///
+        /// @param snapshot macOS 剪切板快照
+        /// @return 更新后的 fake
+        pub fn push_change(mut self, snapshot: crate::macos::MacClipboardSnapshot) -> Self {
+            self.changes.push_back(Ok(snapshot));
+            self
+        }
+
+        /// 配置下一次变化读取失败
+        ///
+        /// @param error 平台错误
+        /// @return 更新后的 fake
+        pub fn push_error(mut self, error: PortError) -> Self {
+            self.changes.push_back(Err(error));
+            self
+        }
+    }
+
+    impl crate::macos::MacClipboardApi for FakeMacClipboard {
+        fn next_change(&mut self) -> Result<crate::macos::MacClipboardSnapshot, PortError> {
+            self.changes
+                .pop_front()
+                .unwrap_or_else(|| Err(PortError::new("clipboard_idle", "没有待消费的剪切板变化")))
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), PortError> {
+            if self.write_result.is_ok() {
+                self.writes.push(text.into());
+            }
+            self.write_result.clone()
+        }
+
+        fn capabilities(&self) -> crate::macos::MacClipboardCapabilities {
+            self.capabilities.clone()
+        }
+    }
 }
 
 /// 本地历史存储实现
@@ -819,14 +885,18 @@ pub mod history;
 /// Windows 文本剪切板平台边界
 pub mod windows;
 
+/// macOS 文本剪切板平台边界
+pub mod macos;
+
 #[cfg(test)]
 mod tests {
     use super::fakes::{
         FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeHistory,
-        FakeWindowsClipboard,
+        FakeMacClipboard, FakeWindowsClipboard,
     };
     use super::*;
     use crate::history::PersistentHistory;
+    use crate::macos::{MacClipboardSnapshot, MacTextCapture, MacTextClipboardAdapter};
     use crate::windows::{
         WindowsClipboardSnapshot, WindowsTextCapture, WindowsTextClipboardAdapter,
     };
@@ -1195,6 +1265,177 @@ mod tests {
         let record = test_record(12);
         adapter.write(&record, PasteMode::Default).unwrap();
         assert_eq!(adapter.api_mut().writes, vec!["item-12"]);
+    }
+
+    #[test]
+    fn macos_capture_consumes_each_change_count_and_ignores_non_text() {
+        let api = FakeMacClipboard::default()
+            .push_change(MacClipboardSnapshot::text(12, "hello", None, 10))
+            .push_change(MacClipboardSnapshot::text(12, "hello", None, 11))
+            .push_change(MacClipboardSnapshot::without_text(13, None, 12));
+        let mut capture = MacTextCapture::new(api);
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert!(matches!(
+            capture.poll(&mut service).unwrap().as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+        assert!(capture.poll(&mut service).unwrap().is_empty());
+        assert!(capture.poll(&mut service).unwrap().is_empty());
+        assert_eq!(capture.last_change_count(), Some(13));
+    }
+
+    #[test]
+    fn macos_writeback_is_suppressed_once_and_source_metadata_is_optional() {
+        let source = SourceApp {
+            process_name: "com.apple.TextEdit".into(),
+            display_name: Some("文本编辑".into()),
+        };
+        let api = FakeMacClipboard::default();
+        let capture = MacTextCapture::new(api);
+        let record = test_record(13);
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(record.clone()),
+            capture.into_clipboard_port(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert!(service
+            .handle(UiCommand::Select {
+                id: record.id,
+                mode: PasteMode::Default,
+            })
+            .iter()
+            .any(|event| matches!(event, UiEvent::PasteCompleted { id } if *id == record.id)));
+        assert!(service
+            .capture(ClipboardObservation::new(
+                "item-13",
+                Some(source.clone()),
+                20,
+            ))
+            .is_empty());
+        let events = service.capture(ClipboardObservation::new(
+            "item-13",
+            Some(source.clone()),
+            21,
+        ));
+        assert!(
+            matches!(events.as_slice(), [UiEvent::ClipboardUpdated(record)] if record.source_app == Some(source))
+        );
+    }
+
+    #[test]
+    fn macos_platform_capabilities_expose_accessibility_and_auto_paste_status() {
+        let api = FakeMacClipboard {
+            capabilities: crate::macos::MacClipboardCapabilities {
+                clipboard: CapabilityStatus::Available,
+                accessibility: CapabilityStatus::Unavailable {
+                    reason: "需要在系统设置中允许辅助功能".into(),
+                },
+                auto_paste: CapabilityStatus::Unavailable {
+                    reason: "自动粘贴权限不可用".into(),
+                },
+                source_app: CapabilityStatus::Unavailable {
+                    reason: "来源应用信息不可用".into(),
+                },
+            },
+            ..FakeMacClipboard::default()
+        };
+        let capture = MacTextCapture::new(api);
+        let capabilities = capture.capabilities();
+        assert!(matches!(
+            capabilities.accessibility,
+            CapabilityStatus::Unavailable { .. }
+        ));
+        assert!(matches!(
+            capabilities.auto_paste,
+            CapabilityStatus::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn macos_text_adapter_writes_plain_text_representation() {
+        let mut adapter = MacTextClipboardAdapter::new(FakeMacClipboard::default());
+        let record = test_record(14);
+        adapter.write(&record, PasteMode::Default).unwrap();
+        assert_eq!(adapter.api_mut().writes, vec!["item-14"]);
+    }
+
+    #[test]
+    fn macos_capture_propagates_platform_read_failure() {
+        let api = FakeMacClipboard::default().push_error(PortError::new(
+            "macos_clipboard_read_failed",
+            "无法读取 NSPasteboard",
+        ));
+        let mut capture = MacTextCapture::new(api);
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert_eq!(
+            capture.poll(&mut service),
+            Err(PortError::new(
+                "macos_clipboard_read_failed",
+                "无法读取 NSPasteboard",
+            ))
+        );
+    }
+
+    #[test]
+    fn macos_history_survives_restart_after_capture_runner() {
+        let path = test_history_path("macos-restart");
+        let source = SourceApp {
+            process_name: "com.apple.Terminal".into(),
+            display_name: None,
+        };
+        {
+            let history = PersistentHistory::open(&path).unwrap();
+            let api = FakeMacClipboard::default().push_change(MacClipboardSnapshot::text(
+                41,
+                "macOS 持久化文本",
+                Some(source.clone()),
+                500,
+            ));
+            let mut capture = MacTextCapture::new(api);
+            let mut service = ApplicationService::new(
+                history,
+                FakeClipboard::default(),
+                FakeForeground::default(),
+                FakeAutoPaste::default(),
+                FakeCapabilities::available(),
+            );
+            assert!(matches!(
+                capture.poll(&mut service).unwrap().as_slice(),
+                [UiEvent::ClipboardAdded(_)]
+            ));
+        }
+        let mut reopened = PersistentHistory::open(&path).unwrap();
+        let page = reopened
+            .search(&SearchQuery {
+                text: "terminal".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(
+            page.items[0].plain_text.as_deref(),
+            Some("macOS 持久化文本")
+        );
+        let _ = fs::remove_file(path);
     }
 
     /// 创建测试用的普通文本条目
