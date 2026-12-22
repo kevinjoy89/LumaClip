@@ -1,0 +1,227 @@
+use super::{ApplicationService, ClipboardObservation, ClipboardPort, PortError};
+use clipboard_domain::{ClipRecord, PasteMode, SourceApp, UiEvent};
+
+/// Windows 剪切板观察到的一次文本快照
+///
+/// `sequence` 对应 Windows 剪切板变化序号，平台适配层负责提供单调递增值
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsClipboardSnapshot {
+    /// Windows 剪切板变化序号
+    pub sequence: u64,
+    /// 当前剪切板中的纯文本，没有文本表示时为 `None`
+    pub plain_text: Option<String>,
+    /// 产生此次变化的来源应用
+    pub source_app: Option<SourceApp>,
+    /// 观察到变化时的时间戳
+    pub observed_at_ms: i64,
+}
+
+impl WindowsClipboardSnapshot {
+    /// 创建一次 Windows 纯文本快照
+    ///
+    /// @param sequence 剪切板变化序号
+    /// @param plain_text 纯文本内容
+    /// @param source_app 来源应用元数据
+    /// @param observed_at_ms 观察时间戳
+    /// @return 可交给 Windows 采集循环的快照
+    pub fn text(
+        sequence: u64,
+        plain_text: impl Into<String>,
+        source_app: Option<SourceApp>,
+        observed_at_ms: i64,
+    ) -> Self {
+        Self {
+            sequence,
+            plain_text: Some(plain_text.into()),
+            source_app,
+            observed_at_ms,
+        }
+    }
+
+    /// 创建没有纯文本表示的剪切板快照
+    ///
+    /// @param sequence 剪切板变化序号
+    /// @param source_app 来源应用元数据
+    /// @param observed_at_ms 观察时间戳
+    /// @return 不会进入文本历史的快照
+    pub fn without_text(sequence: u64, source_app: Option<SourceApp>, observed_at_ms: i64) -> Self {
+        Self {
+            sequence,
+            plain_text: None,
+            source_app,
+            observed_at_ms,
+        }
+    }
+}
+
+/// Windows 平台 API 的最小抽象
+///
+/// 真实 Windows 实现可以在 `cfg(windows)` 模块中接入原生 API，应用服务和测试只依赖此端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub trait WindowsClipboardApi: Send {
+    /// 等待并读取下一次剪切板变化
+    ///
+    /// @return 剪切板快照
+    /// @throws PortError 平台 API 读取失败时返回
+    fn next_change(&mut self) -> Result<WindowsClipboardSnapshot, PortError>;
+
+    /// 写入纯文本到系统剪切板
+    ///
+    /// @param text 要写入的纯文本
+    /// @throws PortError 平台 API 写入失败时返回
+    fn write_text(&mut self, text: &str) -> Result<(), PortError>;
+}
+
+/// Windows 文本剪切板端口适配器
+///
+/// 该适配器只处理纯文本表示，原生平台句柄由 `WindowsClipboardApi` 注入
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub struct WindowsTextClipboardAdapter<A> {
+    api: A,
+}
+
+impl<A> WindowsTextClipboardAdapter<A> {
+    /// 使用平台 API 创建文本剪切板适配器
+    ///
+    /// @param api Windows 平台 API 抽象
+    /// @return 文本剪切板适配器
+    pub fn new(api: A) -> Self {
+        Self { api }
+    }
+
+    /// 返回底层平台 API 的可变引用
+    ///
+    /// @return 平台 API 可变引用
+    pub fn api_mut(&mut self) -> &mut A {
+        &mut self.api
+    }
+
+    /// 读取下一次平台剪切板变化
+    ///
+    /// @return 平台剪切板快照
+    /// @throws PortError 平台 API 读取失败时返回
+    pub fn next_change(&mut self) -> Result<WindowsClipboardSnapshot, PortError>
+    where
+        A: WindowsClipboardApi,
+    {
+        self.api.next_change()
+    }
+}
+
+impl<A> ClipboardPort for WindowsTextClipboardAdapter<A>
+where
+    A: WindowsClipboardApi,
+{
+    fn write(&mut self, record: &ClipRecord, mode: PasteMode) -> Result<(), PortError> {
+        let text = record.plain_text.as_deref().ok_or_else(|| {
+            PortError::new(
+                "plain_text_unavailable",
+                "当前 Windows 文本端口无法写回该条目的纯文本表示",
+            )
+        })?;
+        match mode {
+            PasteMode::Default | PasteMode::PlainText => self.api.write_text(text),
+        }
+    }
+}
+
+/// Windows 文本采集循环
+///
+/// 每个变化序号最多交给应用服务一次，暂停期间的变化会被消费且不会恢复后补录
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub struct WindowsTextCapture<A> {
+    adapter: WindowsTextClipboardAdapter<A>,
+    last_sequence: Option<u64>,
+}
+
+impl<A> WindowsTextCapture<A>
+where
+    A: WindowsClipboardApi,
+{
+    /// 创建 Windows 文本采集循环
+    ///
+    /// @param api Windows 平台 API 抽象
+    /// @return 尚未消费任何变化的采集循环
+    pub fn new(api: A) -> Self {
+        Self {
+            adapter: WindowsTextClipboardAdapter::new(api),
+            last_sequence: None,
+        }
+    }
+
+    /// 轮询一次剪切板变化并交给应用服务
+    ///
+    /// @param service 应用服务
+    /// @return 应用服务产生的 UI 事件
+    /// @throws PortError 平台观察 API 失败时返回
+    pub fn poll(&mut self, service: &mut ApplicationService) -> Result<Vec<UiEvent>, PortError> {
+        let snapshot = self.adapter.next_change()?;
+        if self.last_sequence == Some(snapshot.sequence) {
+            return Ok(Vec::new());
+        }
+        self.last_sequence = Some(snapshot.sequence);
+        let Some(plain_text) = snapshot.plain_text else {
+            return Ok(Vec::new());
+        };
+        Ok(service.capture(ClipboardObservation::new(
+            plain_text,
+            snapshot.source_app,
+            snapshot.observed_at_ms,
+        )))
+    }
+
+    /// 返回已消费的最后变化序号
+    ///
+    /// @return 最后变化序号，没有消费时为 `None`
+    pub fn last_sequence(&self) -> Option<u64> {
+        self.last_sequence
+    }
+
+    /// 返回文本剪切板写回端口
+    ///
+    /// @return 可用于应用服务构造函数的剪切板端口
+    pub fn into_clipboard_port(self) -> WindowsTextClipboardAdapter<A> {
+        self.adapter
+    }
+}
+
+/// Windows 平台真实适配器的编译边界
+///
+/// Windows 原生实现由上层产品集成注入，非 Windows 构建不会引用平台句柄或平台依赖
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[cfg(windows)]
+pub mod native {
+    /// Windows 原生适配器占位模块
+    ///
+    /// 原生 API 由桌面集成层实现并通过 `WindowsClipboardApi` 注入
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    pub struct WindowsNativeBoundary;
+}
+
+/// 非 Windows 构建的适配器边界
+///
+/// 本机测试使用 fake API，不链接任何 Windows 平台库
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[cfg(not(windows))]
+pub mod native {
+    /// 非 Windows 平台边界标记
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    pub struct WindowsNativeBoundary;
+}

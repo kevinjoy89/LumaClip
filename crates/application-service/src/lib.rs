@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use clipboard_domain::{ClipRecord, PasteMode, SearchPage, SearchQuery, UiCommand, UiEvent};
+use clipboard_domain::{
+    ClipKind, ClipRecord, PasteMode, SearchPage, SearchQuery, SensitiveState, SourceApp, UiCommand,
+    UiEvent,
+};
 
 /// 外部端口返回的稳定错误
 ///
@@ -12,6 +15,54 @@ pub struct PortError {
     pub code: String,
     /// 用于展示或诊断的错误说明
     pub message: String,
+}
+
+/// 从系统剪切板观察到的一次纯文本变化
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipboardObservation {
+    /// 系统剪切板中的纯文本内容
+    pub plain_text: String,
+    /// 观察到变化时的来源应用元数据
+    pub source_app: Option<SourceApp>,
+    /// 平台观察到变化的时间戳
+    pub observed_at_ms: i64,
+}
+
+impl ClipboardObservation {
+    /// 创建一次纯文本剪切板观察结果
+    ///
+    /// @param plain_text 纯文本内容
+    /// @param source_app 来源应用元数据
+    /// @param observed_at_ms 观察时间戳
+    /// @return 可交给应用服务处理的观察结果
+    pub fn new(
+        plain_text: impl Into<String>,
+        source_app: Option<SourceApp>,
+        observed_at_ms: i64,
+    ) -> Self {
+        Self {
+            plain_text: plain_text.into(),
+            source_app,
+            observed_at_ms,
+        }
+    }
+}
+
+/// 处理一次剪切板观察结果后的持久化结果
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureResult {
+    /// 创建了新的历史条目
+    Added(ClipRecord),
+    /// 更新了等价历史条目的最近复制信息
+    Updated(ClipRecord),
+    /// 观察结果没有进入历史
+    Ignored,
 }
 
 impl PortError {
@@ -108,6 +159,29 @@ pub trait HistoryPort: Send {
     /// @return 已删除条目标识列表
     /// @throws PortError 历史存储不可用时返回
     fn clear_history(&mut self) -> Result<Vec<i64>, PortError>;
+
+    /// 处理一次系统剪切板纯文本观察结果
+    ///
+    /// 默认实现用于兼容尚未支持采集的历史端口
+    ///
+    /// @param observation 剪切板观察结果
+    /// @return 新建、更新或忽略结果
+    /// @throws PortError 历史存储不可用或不支持采集时返回
+    fn capture(&mut self, _observation: &ClipboardObservation) -> Result<CaptureResult, PortError> {
+        Err(PortError::new(
+            "capture_unsupported",
+            "当前历史端口不支持剪切板采集",
+        ))
+    }
+
+    /// 标记历史条目已被用户选择
+    ///
+    /// @param _id 条目标识
+    /// @return 标记成功时返回 `Ok(())`
+    /// @throws PortError 历史存储不可用时返回
+    fn mark_used(&mut self, _id: i64) -> Result<(), PortError> {
+        Ok(())
+    }
 }
 
 /// 提供系统剪切板写回能力的外部端口
@@ -174,6 +248,7 @@ pub struct ApplicationService {
     capabilities: Box<dyn CapabilitiesPort>,
     capture_paused: bool,
     auto_paste_enabled: bool,
+    suppressed_writeback: Option<String>,
 }
 
 impl ApplicationService {
@@ -207,6 +282,7 @@ impl ApplicationService {
             capabilities: Box::new(capabilities),
             capture_paused: false,
             auto_paste_enabled: true,
+            suppressed_writeback: None,
         }
     }
 
@@ -258,6 +334,33 @@ impl ApplicationService {
         self.capture_paused
     }
 
+    /// 处理一次系统剪切板观察结果并生成历史事件
+    ///
+    /// 暂停期间不补录内容；应用自己成功写回的下一次相同文本变化会被去重
+    ///
+    /// @param observation 系统剪切板观察结果
+    /// @return 新增或更新事件，忽略和失败时返回空事件或错误事件
+    pub fn capture(&mut self, observation: ClipboardObservation) -> Vec<UiEvent> {
+        if self.capture_paused || observation.plain_text.is_empty() {
+            return Vec::new();
+        }
+
+        if let Some(expected) = &self.suppressed_writeback {
+            if expected == &observation.plain_text {
+                self.suppressed_writeback = None;
+                return Vec::new();
+            }
+            self.suppressed_writeback = None;
+        }
+
+        match self.history.capture(&observation) {
+            Ok(CaptureResult::Added(record)) => vec![UiEvent::ClipboardAdded(record)],
+            Ok(CaptureResult::Updated(record)) => vec![UiEvent::ClipboardUpdated(record)],
+            Ok(CaptureResult::Ignored) => Vec::new(),
+            Err(error) => vec![Self::error_event(error)],
+        }
+    }
+
     /// 处理搜索命令并将存储结果转为 UI 事件
     ///
     /// @param query 搜索条件
@@ -289,6 +392,9 @@ impl ApplicationService {
         if let Err(error) = self.clipboard.write(&record, mode) {
             return vec![Self::error_event(error)];
         }
+
+        self.suppressed_writeback = record.plain_text.clone();
+        let _ = self.history.mark_used(id);
 
         if !self.auto_paste_enabled {
             return Vec::new();
@@ -468,6 +574,39 @@ pub mod fakes {
             self.records.clear();
             Ok(ids)
         }
+
+        fn capture(
+            &mut self,
+            observation: &ClipboardObservation,
+        ) -> Result<CaptureResult, PortError> {
+            if let Some(record) = self.records.iter_mut().find(|record| {
+                record.plain_text.as_deref() == Some(observation.plain_text.as_str())
+            }) {
+                record.created_at_ms = observation.observed_at_ms;
+                record.source_app = observation.source_app.clone();
+                return Ok(CaptureResult::Updated(record.clone()));
+            }
+            let id = self
+                .records
+                .iter()
+                .map(|record| record.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = ClipRecord {
+                id,
+                kind: ClipKind::Text,
+                preview: observation.plain_text.clone(),
+                plain_text: Some(observation.plain_text.clone()),
+                source_app: observation.source_app.clone(),
+                created_at_ms: observation.observed_at_ms,
+                last_used_at_ms: None,
+                pinned: false,
+                sensitive: SensitiveState::Normal,
+            };
+            self.records.push(record.clone());
+            Ok(CaptureResult::Added(record))
+        }
     }
 
     /// 可控制写回响应的系统剪切板 fake
@@ -613,15 +752,87 @@ pub mod fakes {
             self.state.clone()
         }
     }
+
+    /// 可控制变化序列和写回结果的 fake Windows 平台端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    pub struct FakeWindowsClipboard {
+        /// 待消费的剪切板变化
+        pub changes:
+            std::collections::VecDeque<Result<crate::windows::WindowsClipboardSnapshot, PortError>>,
+        /// 已写回的纯文本内容
+        pub writes: Vec<String>,
+        /// 下一次写回的响应
+        pub write_result: Result<(), PortError>,
+    }
+
+    impl Default for FakeWindowsClipboard {
+        fn default() -> Self {
+            Self {
+                changes: std::collections::VecDeque::new(),
+                writes: Vec::new(),
+                write_result: Ok(()),
+            }
+        }
+    }
+
+    impl FakeWindowsClipboard {
+        /// 添加一条待消费的剪切板变化
+        ///
+        /// @param snapshot Windows 剪切板快照
+        /// @return 更新后的 fake
+        pub fn push_change(mut self, snapshot: crate::windows::WindowsClipboardSnapshot) -> Self {
+            self.changes.push_back(Ok(snapshot));
+            self
+        }
+
+        /// 配置下一次变化读取失败
+        ///
+        /// @param error 平台错误
+        /// @return 更新后的 fake
+        pub fn push_error(mut self, error: PortError) -> Self {
+            self.changes.push_back(Err(error));
+            self
+        }
+    }
+
+    impl crate::windows::WindowsClipboardApi for FakeWindowsClipboard {
+        fn next_change(&mut self) -> Result<crate::windows::WindowsClipboardSnapshot, PortError> {
+            self.changes
+                .pop_front()
+                .unwrap_or_else(|| Err(PortError::new("clipboard_idle", "没有待消费的剪切板变化")))
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), PortError> {
+            if self.write_result.is_ok() {
+                self.writes.push(text.into());
+            }
+            self.write_result.clone()
+        }
+    }
 }
+
+/// 本地历史存储实现
+pub mod history;
+
+/// Windows 文本剪切板平台边界
+pub mod windows;
 
 #[cfg(test)]
 mod tests {
     use super::fakes::{
         FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeHistory,
+        FakeWindowsClipboard,
     };
     use super::*;
+    use crate::history::PersistentHistory;
+    use crate::windows::{
+        WindowsClipboardSnapshot, WindowsTextCapture, WindowsTextClipboardAdapter,
+    };
+    use std::fs;
     use std::sync::{Arc, Mutex};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// 记录剪切板写回的测试端口
     ///
@@ -841,6 +1052,151 @@ mod tests {
         assert!(service.capture_paused());
     }
 
+    #[test]
+    fn capture_adds_plain_text_and_keeps_source_application_metadata() {
+        let source = SourceApp {
+            process_name: "notepad.exe".into(),
+            display_name: Some("记事本".into()),
+        };
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        let events = service.capture(ClipboardObservation::new(
+            "来自记事本的文本",
+            Some(source.clone()),
+            42,
+        ));
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            UiEvent::ClipboardAdded(ClipRecord {
+                id: 1,
+                kind: clipboard_domain::ClipKind::Text,
+                preview: "来自记事本的文本".into(),
+                plain_text: Some("来自记事本的文本".into()),
+                source_app: Some(source),
+                created_at_ms: 42,
+                last_used_at_ms: None,
+                pinned: false,
+                sensitive: clipboard_domain::SensitiveState::Normal,
+            })
+        );
+    }
+
+    #[test]
+    fn capture_deduplicates_lumaclip_writeback_once() {
+        let record = test_record(3);
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(record.clone()),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert!(service
+            .handle(UiCommand::Select {
+                id: record.id,
+                mode: PasteMode::PlainText,
+            })
+            .iter()
+            .any(|event| matches!(event, UiEvent::PasteCompleted { id } if *id == record.id)));
+        assert!(service
+            .capture(ClipboardObservation::new("item-3", None, 100))
+            .is_empty());
+        assert!(matches!(
+            service.capture(ClipboardObservation::new("item-3", None, 101))[0],
+            UiEvent::ClipboardUpdated(_)
+        ));
+    }
+
+    #[test]
+    fn paused_capture_is_consumed_without_backfill() {
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        service.handle(UiCommand::PauseCapture { paused: true });
+
+        assert!(service
+            .capture(ClipboardObservation::new("during-pause", None, 10))
+            .is_empty());
+        service.handle(UiCommand::PauseCapture { paused: false });
+        assert!(service
+            .capture(ClipboardObservation::new("after-resume", None, 20))
+            .iter()
+            .any(|event| matches!(event, UiEvent::ClipboardAdded(_))));
+    }
+
+    #[test]
+    fn windows_capture_consumes_each_sequence_and_ignores_non_text() {
+        let api = FakeWindowsClipboard::default()
+            .push_change(WindowsClipboardSnapshot::text(7, "hello", None, 10))
+            .push_change(WindowsClipboardSnapshot::text(7, "hello", None, 11))
+            .push_change(WindowsClipboardSnapshot::without_text(8, None, 12));
+        let mut capture = WindowsTextCapture::new(api);
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert!(matches!(
+            capture.poll(&mut service).unwrap().as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+        assert!(capture.poll(&mut service).unwrap().is_empty());
+        assert!(capture.poll(&mut service).unwrap().is_empty());
+        assert_eq!(capture.last_sequence(), Some(8));
+    }
+
+    #[test]
+    fn persistent_history_survives_reopen_and_searches_source_name() {
+        let path = test_history_path("restart");
+        let source = SourceApp {
+            process_name: "chrome.exe".into(),
+            display_name: Some("浏览器".into()),
+        };
+        {
+            let mut history = PersistentHistory::open(&path).unwrap();
+            let result = history
+                .capture(&ClipboardObservation::new("持久化文本", Some(source), 123))
+                .unwrap();
+            assert!(matches!(result, CaptureResult::Added(_)));
+        }
+        let mut reopened = PersistentHistory::open(&path).unwrap();
+        let page = reopened
+            .search(&SearchQuery {
+                text: "chrome".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].plain_text.as_deref(), Some("持久化文本"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn windows_text_adapter_writes_plain_text_representation() {
+        let mut adapter = WindowsTextClipboardAdapter::new(FakeWindowsClipboard::default());
+        let record = test_record(12);
+        adapter.write(&record, PasteMode::Default).unwrap();
+        assert_eq!(adapter.api_mut().writes, vec!["item-12"]);
+    }
+
     /// 创建测试用的普通文本条目
     ///
     /// @param id 条目标识
@@ -857,5 +1213,20 @@ mod tests {
             pinned: false,
             sensitive: clipboard_domain::SensitiveState::Normal,
         }
+    }
+
+    /// 创建当前测试独占的临时历史文件路径
+    ///
+    /// @param label 测试场景标签
+    /// @return 临时历史文件路径
+    fn test_history_path(label: &str) -> std::path::PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("测试时间应有效")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "lumaclip-{label}-{}-{timestamp}.db",
+            std::process::id()
+        ))
     }
 }
