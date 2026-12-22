@@ -55,7 +55,9 @@ pub enum UiCommand {
     Select { id: i64, mode: PasteMode },
     TogglePinned { id: i64 },
     Delete { id: i64 },
+    DeleteMany { ids: Vec<i64> },
     ClearHistory,
+    ClearAll,
     PauseCapture { paused: bool },
     ClosePicker,
 }

@@ -154,11 +154,55 @@ pub trait HistoryPort: Send {
     /// @throws PortError 历史存储不可用时返回
     fn delete(&mut self, id: i64) -> Result<bool, PortError>;
 
+    /// 删除指定的多条历史记录，并返回实际删除的标识
+    ///
+    /// @param ids 待删除的条目标识
+    /// @return 实际删除的条目标识列表
+    /// @throws PortError 历史存储不可用时返回
+    fn delete_many(&mut self, ids: &[i64]) -> Result<Vec<i64>, PortError> {
+        let mut deleted = Vec::new();
+        for id in ids {
+            if self.delete(*id)? {
+                deleted.push(*id);
+            }
+        }
+        Ok(deleted)
+    }
+
     /// 清理普通历史并返回已删除的标识
     ///
     /// @return 已删除条目标识列表
     /// @throws PortError 历史存储不可用时返回
     fn clear_history(&mut self) -> Result<Vec<i64>, PortError>;
+
+    /// 清除全部历史记录，包括固定条目
+    ///
+    /// 默认实现通过一次完整搜索获得标识，具体存储可以覆盖以提高效率
+    ///
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史存储不可用时返回
+    fn clear_all(&mut self) -> Result<Vec<i64>, PortError> {
+        let page = self.search(&SearchQuery {
+            text: String::new(),
+            offset: 0,
+            limit: u32::MAX,
+            include_pinned: true,
+        })?;
+        let ids = page
+            .items
+            .iter()
+            .map(|record| record.id)
+            .collect::<Vec<_>>();
+        self.delete_many(&ids)
+    }
+
+    /// 按历史端口默认策略执行一次自动保留清理
+    ///
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史存储不可用时返回
+    fn retention_cleanup(&mut self) -> Result<Vec<i64>, PortError> {
+        Ok(Vec::new())
+    }
 
     /// 处理一次系统剪切板纯文本观察结果
     ///
@@ -182,7 +226,146 @@ pub trait HistoryPort: Send {
     fn mark_used(&mut self, _id: i64) -> Result<(), PortError> {
         Ok(())
     }
+
+    /// 在指定时间标记历史条目已被用户选择
+    ///
+    /// 默认实现兼容尚未支持确定性时钟的历史端口
+    ///
+    /// @param id 条目标识
+    /// @param _now_ms 标记发生时的 Unix 毫秒时间戳
+    /// @return 标记成功时返回 `Ok(())`
+    /// @throws PortError 历史存储不可用时返回
+    fn mark_used_at(&mut self, id: i64, _now_ms: i64) -> Result<(), PortError> {
+        self.mark_used(id)
+    }
 }
+
+/// 供 Library 和 Quick Picker 共用的历史应用服务
+///
+/// 该服务只封装历史端口，不绑定任何 GUI 组件，两个界面可以通过同一个实例观察和修改同一份历史
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub struct HistoryService {
+    port: Box<dyn HistoryPort>,
+}
+
+impl HistoryService {
+    /// 创建共享历史服务
+    ///
+    /// @param port 历史存储端口
+    /// @return 可供多个界面调用的历史服务
+    pub fn new<P>(port: P) -> Self
+    where
+        P: HistoryPort + 'static,
+    {
+        Self {
+            port: Box::new(port),
+        }
+    }
+
+    /// 搜索历史记录
+    ///
+    /// @param query 搜索条件和分页参数
+    /// @return 搜索结果页
+    /// @throws PortError 历史存储不可用时返回
+    pub fn search(&mut self, query: &SearchQuery) -> Result<SearchPage, PortError> {
+        self.port.search(query)
+    }
+
+    /// 读取一条历史记录
+    ///
+    /// @param id 条目标识
+    /// @return 条目存在时返回条目，否则返回 `None`
+    /// @throws PortError 历史存储不可用时返回
+    pub fn get(&mut self, id: i64) -> Result<Option<ClipRecord>, PortError> {
+        self.port.get(id)
+    }
+
+    /// 切换条目的固定状态
+    ///
+    /// @param id 条目标识
+    /// @return 更新后的历史条目
+    /// @throws PortError 条目不存在或历史存储不可用时返回
+    pub fn toggle_pinned(&mut self, id: i64) -> Result<ClipRecord, PortError> {
+        self.port.toggle_pinned(id)
+    }
+
+    /// 删除单条历史记录
+    ///
+    /// @param id 条目标识
+    /// @return 条目存在并删除时返回 `true`
+    /// @throws PortError 历史存储不可用时返回
+    pub fn delete(&mut self, id: i64) -> Result<bool, PortError> {
+        self.port.delete(id)
+    }
+
+    /// 删除多条历史记录
+    ///
+    /// @param ids 待删除的条目标识
+    /// @return 实际删除的标识列表
+    /// @throws PortError 历史存储不可用时返回
+    pub fn delete_many(&mut self, ids: &[i64]) -> Result<Vec<i64>, PortError> {
+        self.port.delete_many(ids)
+    }
+
+    /// 清除普通历史并保留固定条目
+    ///
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史存储不可用时返回
+    pub fn clear_history(&mut self) -> Result<Vec<i64>, PortError> {
+        self.port.clear_history()
+    }
+
+    /// 清除全部历史，包括固定条目
+    ///
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史存储不可用时返回
+    pub fn clear_all(&mut self) -> Result<Vec<i64>, PortError> {
+        self.port.clear_all()
+    }
+
+    /// 执行一次数量和时间保留清理
+    ///
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史存储不可用时返回
+    pub fn retention_cleanup(&mut self) -> Result<Vec<i64>, PortError> {
+        self.port.retention_cleanup()
+    }
+
+    /// 处理一次系统剪切板观察结果
+    ///
+    /// @param observation 剪切板观察结果
+    /// @return 新建、更新或忽略结果
+    /// @throws PortError 历史存储不可用或不支持采集时返回
+    pub fn capture(
+        &mut self,
+        observation: &ClipboardObservation,
+    ) -> Result<CaptureResult, PortError> {
+        self.port.capture(observation)
+    }
+
+    /// 标记历史条目已被用户选择
+    ///
+    /// @param id 条目标识
+    /// @return 标记成功时返回 `Ok(())`
+    /// @throws PortError 历史存储不可用时返回
+    pub fn mark_used(&mut self, id: i64) -> Result<(), PortError> {
+        self.port.mark_used(id)
+    }
+}
+
+/// Library 使用的共享历史服务类型
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub type LibraryService = HistoryService;
+
+/// Quick Picker 使用的共享历史服务类型
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub type QuickPickerService = HistoryService;
 
 /// 提供系统剪切板写回能力的外部端口
 ///
@@ -241,7 +424,7 @@ pub use CapabilitiesPort as PlatformCapabilitiesPort;
 /// @author LumaClip Contributors
 /// @since 2026-12-22
 pub struct ApplicationService {
-    history: Box<dyn HistoryPort>,
+    history: HistoryService,
     clipboard: Box<dyn ClipboardPort>,
     foreground: Box<dyn ForegroundWindowPort>,
     auto_paste: Box<dyn AutoPastePort>,
@@ -275,7 +458,7 @@ impl ApplicationService {
         K: CapabilitiesPort + 'static,
     {
         Self {
-            history: Box::new(history),
+            history: HistoryService::new(history),
             clipboard: Box::new(clipboard),
             foreground: Box::new(foreground),
             auto_paste: Box::new(auto_paste),
@@ -310,7 +493,9 @@ impl ApplicationService {
             UiCommand::Select { id, mode } => self.select(id, mode),
             UiCommand::TogglePinned { id } => self.toggle_pinned(id),
             UiCommand::Delete { id } => self.delete(id),
+            UiCommand::DeleteMany { ids } => self.delete_many(&ids),
             UiCommand::ClearHistory => self.clear_history(),
+            UiCommand::ClearAll => self.clear_all(),
             UiCommand::PauseCapture { paused } => {
                 self.capture_paused = paused;
                 vec![UiEvent::CaptureStateChanged { paused }]
@@ -332,6 +517,13 @@ impl ApplicationService {
     /// @return `true` 表示暂停采集
     pub fn capture_paused(&self) -> bool {
         self.capture_paused
+    }
+
+    /// 返回供 Library 和 Quick Picker 共用的历史服务
+    ///
+    /// @return 历史服务的可变引用
+    pub fn history_service(&mut self) -> &mut HistoryService {
+        &mut self.history
     }
 
     /// 处理一次系统剪切板观察结果并生成历史事件
@@ -439,11 +631,38 @@ impl ApplicationService {
         }
     }
 
+    /// 处理多条历史删除命令
+    ///
+    /// @param ids 待删除的条目标识
+    /// @return 每个已删除条目的事件或稳定错误事件
+    fn delete_many(&mut self, ids: &[i64]) -> Vec<UiEvent> {
+        match self.history.delete_many(ids) {
+            Ok(deleted) => deleted
+                .into_iter()
+                .map(|id| UiEvent::ClipboardDeleted { id })
+                .collect(),
+            Err(error) => vec![Self::error_event(error)],
+        }
+    }
+
     /// 处理历史清理命令
     ///
     /// @return 每个已删除条目的事件或稳定错误事件
     fn clear_history(&mut self) -> Vec<UiEvent> {
         match self.history.clear_history() {
+            Ok(ids) => ids
+                .into_iter()
+                .map(|id| UiEvent::ClipboardDeleted { id })
+                .collect(),
+            Err(error) => vec![Self::error_event(error)],
+        }
+    }
+
+    /// 处理明确的全部历史清除命令
+    ///
+    /// @return 每个已删除条目的事件或稳定错误事件
+    fn clear_all(&mut self) -> Vec<UiEvent> {
+        match self.history.clear_all() {
             Ok(ids) => ids
                 .into_iter()
                 .map(|id| UiEvent::ClipboardDeleted { id })
@@ -570,6 +789,17 @@ pub mod fakes {
         }
 
         fn clear_history(&mut self) -> Result<Vec<i64>, PortError> {
+            let ids = self
+                .records
+                .iter()
+                .filter(|record| !record.pinned)
+                .map(|record| record.id)
+                .collect();
+            self.records.retain(|record| record.pinned);
+            Ok(ids)
+        }
+
+        fn clear_all(&mut self) -> Result<Vec<i64>, PortError> {
             let ids = self.records.iter().map(|record| record.id).collect();
             self.records.clear();
             Ok(ids)
@@ -1599,6 +1829,54 @@ mod tests {
         assert_eq!(
             X11SourceAppStatus::unavailable("X11 窗口属性不可用").into_option(),
             None
+        );
+    }
+
+    /// 批量删除命令应只产生实际删除条目的事件
+    #[test]
+    fn delete_many_command_emits_deleted_events_for_existing_ids() {
+        let first = test_record(21);
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(first.clone()),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let _ = service.capture(ClipboardObservation::new("item-22", None, 22));
+
+        assert_eq!(
+            service.handle(UiCommand::DeleteMany {
+                ids: vec![21, 999, 22]
+            }),
+            vec![
+                UiEvent::ClipboardDeleted { id: 21 },
+                UiEvent::ClipboardDeleted { id: 22 },
+            ]
+        );
+    }
+
+    /// Clear History 应保留固定条目，Clear All 应明确删除全部条目
+    #[test]
+    fn clear_commands_keep_pinned_until_clear_all() {
+        let first = test_record(23);
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(first.clone()),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let _ = service.capture(ClipboardObservation::new("item-24", None, 24));
+        let _ = service.handle(UiCommand::TogglePinned { id: first.id });
+
+        assert_eq!(
+            service.handle(UiCommand::ClearHistory),
+            vec![UiEvent::ClipboardDeleted { id: 24 }]
+        );
+        assert_eq!(
+            service.handle(UiCommand::ClearAll),
+            vec![UiEvent::ClipboardDeleted { id: 23 }]
         );
     }
 

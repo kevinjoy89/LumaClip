@@ -5,6 +5,154 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// 提供历史服务当前时间的端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub trait HistoryClock: Send {
+    /// 返回当前 Unix 毫秒时间戳
+    ///
+    /// @return 当前时间戳
+    fn now_ms(&self) -> i64;
+}
+
+/// 使用系统时钟的历史时间端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Default)]
+pub struct SystemHistoryClock;
+
+impl HistoryClock for SystemHistoryClock {
+    fn now_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis() as i64)
+            .unwrap_or_default()
+    }
+}
+
+/// 历史自动保留策略
+///
+/// 固定条目不计入数量和时间清理，默认最多保留 10000 条且保留最近 30 天
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    /// 非固定条目的最大数量
+    pub max_items: usize,
+    /// 非固定条目的最大年龄，单位为毫秒
+    pub max_age_ms: i64,
+}
+
+impl RetentionPolicy {
+    /// 创建一个历史保留策略
+    ///
+    /// @param max_items 非固定条目的最大数量
+    /// @param max_age_ms 非固定条目的最大年龄，单位为毫秒
+    /// @return 历史保留策略
+    pub const fn new(max_items: usize, max_age_ms: i64) -> Self {
+        Self {
+            max_items,
+            max_age_ms,
+        }
+    }
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self::new(10_000, 30 * 24 * 60 * 60 * 1_000)
+    }
+}
+
+/// 历史保留策略的语义别名
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub type HistoryRetentionPolicy = RetentionPolicy;
+
+/// 可用于计算条目身份的内容表示
+///
+/// 该类型只参与去重身份计算，不代表历史持久化格式
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContentRepresentation {
+    /// 纯文本表示
+    PlainText(String),
+    /// HTML 表示
+    Html(String),
+    /// 图片内容的稳定指纹
+    ImageFingerprint(String),
+    /// 文件或 URI 表示
+    FileUri(String),
+}
+
+/// 同一剪切板条目的内容表示集合
+///
+/// 表示顺序不会影响身份，集合内容本身不会被 PersistentHistory 持久化
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepresentationSet {
+    representations: Vec<ContentRepresentation>,
+}
+
+impl RepresentationSet {
+    /// 创建内容表示集合
+    ///
+    /// @param representations 内容表示迭代器
+    /// @return 内容表示集合
+    pub fn new<I>(representations: I) -> Self
+    where
+        I: IntoIterator<Item = ContentRepresentation>,
+    {
+        Self {
+            representations: representations.into_iter().collect(),
+        }
+    }
+
+    /// 返回不受表示顺序影响的稳定身份
+    ///
+    /// @return 内容表示集合身份
+    pub fn identity(&self) -> String {
+        let mut values = self
+            .representations
+            .iter()
+            .map(ContentRepresentation::identity)
+            .collect::<Vec<_>>();
+        values.sort_unstable();
+        values.dedup();
+        values.join("\u{1f}")
+    }
+
+    /// 判断两个表示集合是否等价
+    ///
+    /// @param other 待比较的表示集合
+    /// @return 表示集合身份相同时返回 `true`
+    pub fn equivalent_to(&self, other: &Self) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl ContentRepresentation {
+    /// 生成单个表示的稳定身份片段
+    ///
+    /// @param self 当前内容表示
+    /// @return 带类型前缀的身份片段
+    fn identity(&self) -> String {
+        match self {
+            Self::PlainText(value) => format!("text:{}", hex_encode(value)),
+            Self::Html(value) => format!("html:{}", hex_encode(value)),
+            Self::ImageFingerprint(value) => format!("image:{}", hex_encode(value)),
+            Self::FileUri(value) => format!("file:{}", hex_encode(value)),
+        }
+    }
+}
+
 /// 仅保存纯文本条目的本地历史存储
 ///
 /// 该实现使用无依赖的行式编码，便于在 Windows、macOS 和 Linux 上复用同一套测试
@@ -15,6 +163,8 @@ pub struct PersistentHistory {
     path: PathBuf,
     records: Vec<ClipRecord>,
     next_id: i64,
+    clock: Box<dyn HistoryClock>,
+    retention: RetentionPolicy,
 }
 
 impl PersistentHistory {
@@ -24,6 +174,19 @@ impl PersistentHistory {
     /// @return 已恢复的历史存储
     /// @throws PortError 文件读取或解析失败时返回
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, PortError> {
+        Self::open_with_clock(path, SystemHistoryClock)
+    }
+
+    /// 使用指定时钟打开本地历史文件
+    ///
+    /// @param path 历史文件路径
+    /// @param clock 历史时间端口
+    /// @return 已恢复的历史存储
+    /// @throws PortError 文件读取或解析失败时返回
+    pub fn open_with_clock<C>(path: impl Into<PathBuf>, clock: C) -> Result<Self, PortError>
+    where
+        C: HistoryClock + 'static,
+    {
         let path = path.into();
         let records = if path.exists() {
             let bytes = fs::read(&path).map_err(|error| {
@@ -43,6 +206,8 @@ impl PersistentHistory {
             path,
             records,
             next_id,
+            clock: Box::new(clock),
+            retention: RetentionPolicy::default(),
         })
     }
 
@@ -57,6 +222,19 @@ impl PersistentHistory {
         Self::open(path)
     }
 
+    /// 使用指定时钟创建历史存储
+    ///
+    /// @param path 历史文件路径
+    /// @param clock 历史时间端口
+    /// @return 已打开的历史存储
+    /// @throws PortError 文件读取或解析失败时返回
+    pub fn new_with_clock<C>(path: impl Into<PathBuf>, clock: C) -> Result<Self, PortError>
+    where
+        C: HistoryClock + 'static,
+    {
+        Self::open_with_clock(path, clock)
+    }
+
     /// 返回当前历史文件路径
     ///
     /// @return 历史文件路径
@@ -69,6 +247,97 @@ impl PersistentHistory {
     /// @return 历史条目切片
     pub fn records(&self) -> &[ClipRecord] {
         &self.records
+    }
+
+    /// 返回当前自动保留策略
+    ///
+    /// @return 自动保留策略
+    pub fn retention_policy(&self) -> RetentionPolicy {
+        self.retention
+    }
+
+    /// 更新自动保留策略
+    ///
+    /// @param policy 新的自动保留策略
+    pub fn set_retention_policy(&mut self, policy: RetentionPolicy) {
+        self.retention = policy;
+    }
+
+    /// 返回当前历史时钟读取的时间
+    ///
+    /// @return 当前 Unix 毫秒时间戳
+    pub fn now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    /// 按指定时间执行数量和年龄清理
+    ///
+    /// 固定条目始终保留，先删除超龄条目，再删除最旧的超出数量上限的普通条目
+    ///
+    /// @param now_ms 清理基准时间
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史文件写入失败时返回
+    pub fn cleanup_at(&mut self, now_ms: i64) -> Result<Vec<i64>, PortError> {
+        let cutoff = now_ms.saturating_sub(self.retention.max_age_ms.max(0));
+        let mut candidates = self
+            .records
+            .iter()
+            .filter(|record| !record.pinned)
+            .cloned()
+            .collect::<Vec<_>>();
+        candidates.sort_by(compare_recent);
+
+        let mut delete_ids = candidates
+            .iter()
+            .filter(|record| activity_time(record) < cutoff)
+            .map(|record| record.id)
+            .collect::<Vec<_>>();
+
+        let remaining_count = candidates.len().saturating_sub(delete_ids.len());
+        if remaining_count > self.retention.max_items {
+            let extra = remaining_count - self.retention.max_items;
+            let extra_ids = candidates
+                .iter()
+                .filter(|record| !delete_ids.contains(&record.id))
+                .rev()
+                .take(extra)
+                .map(|record| record.id)
+                .collect::<Vec<_>>();
+            delete_ids.extend(extra_ids);
+        }
+
+        if delete_ids.is_empty() {
+            return Ok(delete_ids);
+        }
+        self.records
+            .retain(|record| !delete_ids.contains(&record.id));
+        self.persist()?;
+        Ok(delete_ids)
+    }
+
+    /// 使用注入的时钟执行数量和年龄清理
+    ///
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史文件写入失败时返回
+    pub fn cleanup(&mut self) -> Result<Vec<i64>, PortError> {
+        self.cleanup_at(self.now_ms())
+    }
+
+    /// 显式删除全部历史记录，包括固定条目
+    ///
+    /// @return 已删除条目标识列表
+    /// @throws PortError 历史文件写入失败时返回
+    pub fn clear_all_records(&mut self) -> Result<Vec<i64>, PortError> {
+        let deleted = self
+            .records
+            .iter()
+            .map(|record| record.id)
+            .collect::<Vec<_>>();
+        if !deleted.is_empty() {
+            self.records.clear();
+            self.persist()?;
+        }
+        Ok(deleted)
     }
 
     /// 将当前历史编码并写入本地文件
@@ -94,15 +363,28 @@ impl PersistentHistory {
 
 impl HistoryPort for PersistentHistory {
     fn search(&mut self, query: &SearchQuery) -> Result<SearchPage, PortError> {
-        let needle = query.text.trim().to_lowercase();
+        let tokens = query
+            .text
+            .split_whitespace()
+            .map(normalize_search_text)
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>();
         let mut matches = self
             .records
             .iter()
             .filter(|record| query.include_pinned || !record.pinned)
-            .filter(|record| needle.is_empty() || searchable(record).contains(&needle))
-            .cloned()
+            .filter(|record| record.sensitive != SensitiveState::Excluded)
+            .filter_map(|record| {
+                relevance_score(record, &tokens).map(|score| (score, record.clone()))
+            })
             .collect::<Vec<_>>();
-        matches.sort_by(compare_recent);
+        matches.sort_by(|(left_score, left), (right_score, right)| {
+            right
+                .pinned
+                .cmp(&left.pinned)
+                .then_with(|| right_score.cmp(left_score))
+                .then_with(|| compare_recent(left, right))
+        });
 
         let total = matches.len() as u32;
         let start = query.offset as usize;
@@ -110,11 +392,14 @@ impl HistoryPort for PersistentHistory {
             .saturating_add(query.limit as usize)
             .min(matches.len());
         let items = if start < matches.len() {
-            matches[start..end].to_vec()
+            matches[start..end]
+                .iter()
+                .map(|(_, record)| record.clone())
+                .collect()
         } else {
             Vec::new()
         };
-        let next_offset = (end < matches.len()).then_some(end as u32);
+        let next_offset = (query.limit != 0 && end < matches.len()).then_some(end as u32);
         Ok(SearchPage {
             items,
             total,
@@ -149,6 +434,22 @@ impl HistoryPort for PersistentHistory {
         }
     }
 
+    fn delete_many(&mut self, ids: &[i64]) -> Result<Vec<i64>, PortError> {
+        let mut deleted = Vec::new();
+        self.records.retain(|record| {
+            if ids.contains(&record.id) {
+                deleted.push(record.id);
+                false
+            } else {
+                true
+            }
+        });
+        if !deleted.is_empty() {
+            self.persist()?;
+        }
+        Ok(deleted)
+    }
+
     fn clear_history(&mut self) -> Result<Vec<i64>, PortError> {
         let deleted = self
             .records
@@ -159,6 +460,14 @@ impl HistoryPort for PersistentHistory {
         self.records.retain(|record| record.pinned);
         self.persist()?;
         Ok(deleted)
+    }
+
+    fn clear_all(&mut self) -> Result<Vec<i64>, PortError> {
+        self.clear_all_records()
+    }
+
+    fn retention_cleanup(&mut self) -> Result<Vec<i64>, PortError> {
+        self.cleanup()
     }
 
     fn capture(&mut self, observation: &ClipboardObservation) -> Result<CaptureResult, PortError> {
@@ -175,6 +484,7 @@ impl HistoryPort for PersistentHistory {
             record.source_app = observation.source_app.clone();
             let updated = record.clone();
             self.persist()?;
+            self.cleanup_at(observation.observed_at_ms)?;
             return Ok(CaptureResult::Updated(updated));
         }
 
@@ -192,14 +502,15 @@ impl HistoryPort for PersistentHistory {
         self.next_id = self.next_id.saturating_add(1);
         self.records.push(record.clone());
         self.persist()?;
+        self.cleanup_at(observation.observed_at_ms)?;
         Ok(CaptureResult::Added(record))
     }
 
     fn mark_used(&mut self, id: i64) -> Result<(), PortError> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|error| PortError::new("clock_failed", format!("读取系统时间失败: {error}")))?
-            .as_millis() as i64;
+        self.mark_used_at(id, self.now_ms())
+    }
+
+    fn mark_used_at(&mut self, id: i64, now: i64) -> Result<(), PortError> {
         let record = self
             .records
             .iter_mut()
@@ -210,25 +521,121 @@ impl HistoryPort for PersistentHistory {
     }
 }
 
-/// 组合历史条目中可用于搜索的文本字段
+/// 返回条目的最近活动时间
 ///
 /// @param record 历史条目
-/// @return 统一为小写的搜索文本
-fn searchable(record: &ClipRecord) -> String {
-    let mut value = record.preview.to_lowercase();
+/// @return 最近使用时间或最近复制时间
+fn activity_time(record: &ClipRecord) -> i64 {
+    record.last_used_at_ms.unwrap_or(record.created_at_ms)
+}
+
+/// 组合历史条目中可用于搜索的字段
+///
+/// @param record 历史条目
+/// @return 包含正文、URL、文件名和来源应用的搜索字段
+fn searchable_fields(record: &ClipRecord) -> Vec<String> {
+    let mut fields = vec![record.preview.clone()];
     if let Some(text) = &record.plain_text {
-        value.push(' ');
-        value.push_str(&text.to_lowercase());
+        fields.push(text.clone());
     }
     if let Some(source) = &record.source_app {
-        value.push(' ');
-        value.push_str(&source.process_name.to_lowercase());
+        fields.push(source.process_name.clone());
         if let Some(display_name) = &source.display_name {
-            value.push(' ');
-            value.push_str(&display_name.to_lowercase());
+            fields.push(display_name.clone());
         }
     }
+    for value in fields.clone() {
+        if let Some(file_name) = file_name_from_value(&value) {
+            fields.push(file_name);
+        }
+    }
+    fields
+}
+
+/// 规范化搜索文本
+///
+/// @param value 原始搜索文本
+/// @return 小写且压缩空白后的文本
+fn normalize_search_text(value: &str) -> String {
     value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 从路径或 URI 中提取文件名
+///
+/// @param value 待解析文本
+/// @return 找到文件名时返回文件名
+fn file_name_from_value(value: &str) -> Option<String> {
+    let trimmed = value.trim_end_matches(['/', '\\']);
+    let candidate = trimmed.rsplit(['/', '\\']).next()?;
+    let candidate = candidate.split('?').next()?.split('#').next()?;
+    (candidate != trimmed || value.starts_with("file://") || value.contains('/'))
+        .then(|| candidate.to_string())
+}
+
+/// 计算条目相对于搜索词的相关性
+///
+/// @param record 历史条目
+/// @param tokens 已规范化的搜索词
+/// @return 匹配时返回相关性分数，否则返回 `None`
+fn relevance_score(record: &ClipRecord, tokens: &[String]) -> Option<i32> {
+    if tokens.is_empty() {
+        return Some(0);
+    }
+    let fields = searchable_fields(record)
+        .into_iter()
+        .map(|field| normalize_search_text(&field))
+        .collect::<Vec<_>>();
+    let mut total = 0;
+    for token in tokens {
+        let best = fields
+            .iter()
+            .filter_map(|field| fuzzy_field_score(field, token))
+            .max()?;
+        total += best;
+    }
+    Some(total)
+}
+
+/// 计算一个字段对搜索词的轻量匹配分数
+///
+/// @param field 已规范化的字段
+/// @param token 已规范化的搜索词
+/// @return 匹配时返回分数，否则返回 `None`
+fn fuzzy_field_score(field: &str, token: &str) -> Option<i32> {
+    if field == token {
+        return Some(1_000);
+    }
+    if field.starts_with(token) {
+        return Some(850);
+    }
+    if field.split_whitespace().any(|word| word == token) {
+        return Some(800);
+    }
+    if field.contains(token) {
+        return Some(600);
+    }
+    if is_subsequence(token, field) {
+        return Some(200 - token.len().min(100) as i32);
+    }
+    None
+}
+
+/// 判断搜索词是否以字符子序列形式出现在字段中
+///
+/// @param needle 搜索词
+/// @param haystack 字段文本
+/// @return 搜索词可按顺序匹配时返回 `true`
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut haystack_chars = haystack.chars();
+    needle
+        .chars()
+        .all(|needle_char| haystack_chars.any(|haystack_char| haystack_char == needle_char))
 }
 
 /// 按最近使用和最近复制时间倒序比较历史条目
@@ -479,4 +886,212 @@ fn hex_decode(value: &str) -> Result<String, PortError> {
             format!("文本字段不是 UTF-8: {error}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClipboardObservation, HistoryPort};
+    use clipboard_domain::SourceApp;
+    use std::path::PathBuf;
+
+    /// 提供测试用的确定性历史时间
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    struct FixedClock(i64);
+
+    impl HistoryClock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+    }
+
+    /// 创建测试历史文件路径
+    ///
+    /// @return 不同测试进程使用的临时路径
+    fn test_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "lumaclip-history-ticket05-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("测试系统时钟应可用")
+                .as_nanos()
+        ))
+    }
+
+    /// 表示顺序和重复值不会改变集合身份
+    #[test]
+    fn representation_set_deduplicates_order_for_identity() {
+        let first = RepresentationSet::new([
+            ContentRepresentation::PlainText("hello".into()),
+            ContentRepresentation::Html("<b>hello</b>".into()),
+            ContentRepresentation::PlainText("hello".into()),
+        ]);
+        let second = RepresentationSet::new([
+            ContentRepresentation::Html("<b>hello</b>".into()),
+            ContentRepresentation::PlainText("hello".into()),
+        ]);
+
+        assert!(first.equivalent_to(&second));
+    }
+
+    /// 搜索应覆盖 URL、文件名、来源应用并支持轻量模糊匹配
+    #[test]
+    fn search_indexes_url_file_name_source_and_fuzzy_text() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
+        history
+            .capture(&ClipboardObservation::new(
+                "https://example.com/docs/rust-guide",
+                Some(SourceApp {
+                    process_name: "browser".into(),
+                    display_name: Some("浏览器".into()),
+                }),
+                1_000,
+            ))
+            .unwrap();
+        history
+            .capture(&ClipboardObservation::new(
+                "/tmp/report-final.txt",
+                Some(SourceApp {
+                    process_name: "code-editor".into(),
+                    display_name: Some("代码编辑器".into()),
+                }),
+                2_000,
+            ))
+            .unwrap();
+
+        let mut query = |text: &str| {
+            history
+                .search(&SearchQuery {
+                    text: text.into(),
+                    offset: 0,
+                    limit: 10,
+                    include_pinned: true,
+                })
+                .unwrap()
+        };
+        assert_eq!(query("example.com").items[0].id, 1);
+        assert_eq!(query("report-final.txt").items[0].id, 2);
+        assert_eq!(query("代码编辑").items[0].id, 2);
+        assert_eq!(query("rsg").items[0].id, 1);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 相关性应优先于最近时间，固定项应排在普通项之前
+    #[test]
+    fn search_prioritizes_relevance_then_pinned_then_recent() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
+        history
+            .capture(&ClipboardObservation::new("rust guide", None, 100))
+            .unwrap();
+        history
+            .capture(&ClipboardObservation::new("rust", None, 50))
+            .unwrap();
+        history.toggle_pinned(1).unwrap();
+        let page = history
+            .search(&SearchQuery {
+                text: "rust".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+
+        assert_eq!(
+            page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 注入的确定性时钟应驱动最近使用排序
+    #[test]
+    fn deterministic_clock_moves_marked_item_to_recent_position() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(9_000)).unwrap();
+        history
+            .capture(&ClipboardObservation::new("first", None, 100))
+            .unwrap();
+        history
+            .capture(&ClipboardObservation::new("second", None, 200))
+            .unwrap();
+        history.mark_used(1).unwrap();
+
+        let page = history
+            .search(&SearchQuery {
+                text: String::new(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(
+            page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(page.items[0].last_used_at_ms, Some(9_000));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 保留清理应删除超龄和超出数量的普通项，但保留固定项
+    #[test]
+    fn retention_cleanup_keeps_pinned_and_applies_age_and_count() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(1_000)).unwrap();
+        history
+            .capture(&ClipboardObservation::new("old", None, 700))
+            .unwrap();
+        history
+            .capture(&ClipboardObservation::new("middle", None, 950))
+            .unwrap();
+        history
+            .capture(&ClipboardObservation::new("new", None, 990))
+            .unwrap();
+        history.toggle_pinned(1).unwrap();
+        history.set_retention_policy(RetentionPolicy::new(2, 20));
+
+        let deleted = history.cleanup_at(1_000).unwrap();
+        assert_eq!(deleted, vec![2]);
+        assert_eq!(
+            history
+                .records()
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Clear History 只清理普通项，Clear All 才会删除固定项
+    #[test]
+    fn clear_history_preserves_pinned_and_clear_all_is_explicit() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(1_000)).unwrap();
+        history
+            .capture(&ClipboardObservation::new("normal", None, 1))
+            .unwrap();
+        history
+            .capture(&ClipboardObservation::new("pinned", None, 2))
+            .unwrap();
+        history.toggle_pinned(2).unwrap();
+
+        assert_eq!(history.clear_history().unwrap(), vec![1]);
+        assert_eq!(
+            history
+                .records()
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(history.clear_all_records().unwrap(), vec![2]);
+        assert!(history.records().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
 }
