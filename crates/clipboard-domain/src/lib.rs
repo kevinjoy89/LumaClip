@@ -1,0 +1,194 @@
+#![forbid(unsafe_code)]
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipRecord {
+    pub id: i64,
+    pub kind: ClipKind,
+    pub preview: String,
+    pub plain_text: Option<String>,
+    pub source_app: Option<SourceApp>,
+    pub created_at_ms: i64,
+    pub last_used_at_ms: Option<i64>,
+    pub pinned: bool,
+    pub sensitive: SensitiveState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipKind {
+    Text,
+    Html,
+    Image,
+    FileUri,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SensitiveState {
+    Normal,
+    Excluded,
+    PendingReview,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceApp {
+    pub process_name: String,
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchQuery {
+    pub text: String,
+    pub offset: u32,
+    pub limit: u32,
+    pub include_pinned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchPage {
+    pub items: Vec<ClipRecord>,
+    pub total: u32,
+    pub next_offset: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiCommand {
+    Search(SearchQuery),
+    Select { id: i64, mode: PasteMode },
+    TogglePinned { id: i64 },
+    Delete { id: i64 },
+    ClearHistory,
+    PauseCapture { paused: bool },
+    ClosePicker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteMode {
+    Default,
+    PlainText,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UiEvent {
+    SearchPage(SearchPage),
+    ClipboardAdded(ClipRecord),
+    ClipboardUpdated(ClipRecord),
+    ClipboardDeleted { id: i64 },
+    PasteCompleted { id: i64 },
+    PasteFailed { id: i64, reason: String },
+    CaptureStateChanged { paused: bool },
+    Error { code: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_command_keeps_pagination_contract() {
+        let command = UiCommand::Search(SearchQuery {
+            text: "rust".into(),
+            offset: 20,
+            limit: 50,
+            include_pinned: true,
+        });
+
+        assert_eq!(
+            command,
+            UiCommand::Search(SearchQuery {
+                text: "rust".into(),
+                offset: 20,
+                limit: 50,
+                include_pinned: true,
+            })
+        );
+    }
+
+    #[test]
+    fn sensitive_state_is_explicit() {
+        let record = ClipRecord {
+            id: 1,
+            kind: ClipKind::Text,
+            preview: "password".into(),
+            plain_text: Some("password".into()),
+            source_app: None,
+            created_at_ms: 0,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: SensitiveState::Excluded,
+        };
+
+        assert_eq!(record.sensitive, SensitiveState::Excluded);
+    }
+}
+
+pub mod fixtures {
+    use super::{ClipKind, ClipRecord, SensitiveState, SourceApp};
+
+    /// Generates deterministic records for framework comparison and performance tests.
+    pub fn generate_records(count: usize) -> Vec<ClipRecord> {
+        (0..count)
+            .map(|index| {
+                let kind = match index % 20 {
+                    0..=13 => ClipKind::Text,
+                    14..=15 => ClipKind::Html,
+                    16 => ClipKind::Image,
+                    _ => ClipKind::FileUri,
+                };
+                let sensitive = if index % 97 == 0 {
+                    SensitiveState::Excluded
+                } else if index % 53 == 0 {
+                    SensitiveState::PendingReview
+                } else {
+                    SensitiveState::Normal
+                };
+                let process_name = match index % 5 {
+                    0 => "code",
+                    1 => "browser",
+                    2 => "terminal",
+                    3 => "design-tool",
+                    _ => "notes",
+                };
+                let preview = match kind {
+                    ClipKind::Text => {
+                        format!("Clipboard item {index} — Rust and TypeScript preview")
+                    }
+                    ClipKind::Html => format!("<p>Clipboard HTML item {index}</p>"),
+                    ClipKind::Image => format!("image://clipboard/{index}"),
+                    ClipKind::FileUri => format!("file:///tmp/clipboard-item-{index}"),
+                };
+
+                ClipRecord {
+                    id: index as i64 + 1,
+                    kind,
+                    plain_text: matches!(kind, ClipKind::Text | ClipKind::Html)
+                        .then(|| preview.clone()),
+                    preview,
+                    source_app: Some(SourceApp {
+                        process_name: process_name.into(),
+                        display_name: None,
+                    }),
+                    created_at_ms: index as i64 * 1_000,
+                    last_used_at_ms: (index % 3 == 0).then_some(index as i64 * 1_000),
+                    pinned: index % 47 == 0,
+                    sensitive,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::{fixtures::generate_records, ClipKind, SensitiveState};
+
+    #[test]
+    fn fixture_count_and_distribution_are_deterministic() {
+        let records = generate_records(10_000);
+        assert_eq!(records.len(), 10_000);
+        assert_eq!(records[0].kind, ClipKind::Text);
+        assert_eq!(records[16].kind, ClipKind::Image);
+        assert!(records
+            .iter()
+            .any(|record| record.sensitive == SensitiveState::Excluded));
+        assert!(records.iter().any(|record| record.pinned));
+    }
+}
