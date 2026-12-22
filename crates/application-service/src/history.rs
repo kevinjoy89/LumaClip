@@ -15,6 +15,7 @@ pub struct PersistentHistory {
     path: PathBuf,
     records: Vec<ClipRecord>,
     next_id: i64,
+    ignored_source_apps: Vec<String>,
 }
 
 impl PersistentHistory {
@@ -39,10 +40,12 @@ impl PersistentHistory {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        let ignored_source_apps = read_ignored_source_apps(&path)?;
         Ok(Self {
             path,
             records,
             next_id,
+            ignored_source_apps,
         })
     }
 
@@ -88,6 +91,34 @@ impl PersistentHistory {
         }
         fs::write(&self.path, encoded).map_err(|error| {
             PortError::new("history_write_failed", format!("写入历史文件失败: {error}"))
+        })
+    }
+
+    /// 将来源应用忽略规则写入独立的本地文件
+    ///
+    /// @return 写入成功时返回 `Ok(())`
+    /// @throws PortError 创建目录或写文件失败时返回
+    fn persist_ignored_source_apps(&self) -> Result<(), PortError> {
+        let path = ignored_source_path(&self.path);
+        let encoded = self
+            .ignored_source_apps
+            .iter()
+            .map(|name| hex_encode(name))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                PortError::new(
+                    "history_write_failed",
+                    format!("创建忽略规则目录失败: {error}"),
+                )
+            })?;
+        }
+        fs::write(path, encoded).map_err(|error| {
+            PortError::new("history_write_failed", format!("写入忽略规则失败: {error}"))
         })
     }
 }
@@ -162,7 +193,15 @@ impl HistoryPort for PersistentHistory {
     }
 
     fn capture(&mut self, observation: &ClipboardObservation) -> Result<CaptureResult, PortError> {
-        if observation.plain_text.is_empty() {
+        if observation.plain_text.is_empty()
+            || observation.sensitive != SensitiveState::Normal
+            || super::contains_sensitive_marker(&observation.plain_text)
+            || observation.source_app.as_ref().is_some_and(|source| {
+                self.ignored_source_apps
+                    .iter()
+                    .any(|name| name == &source.process_name.trim().to_lowercase())
+            })
+        {
             return Ok(CaptureResult::Ignored);
         }
 
@@ -208,6 +247,60 @@ impl HistoryPort for PersistentHistory {
         record.last_used_at_ms = Some(now);
         self.persist()
     }
+
+    fn ignored_source_apps(&mut self) -> Result<Vec<String>, PortError> {
+        Ok(self.ignored_source_apps.clone())
+    }
+
+    fn set_source_app_ignored(
+        &mut self,
+        process_name: &str,
+        ignored: bool,
+    ) -> Result<(), PortError> {
+        let process_name = process_name.trim().to_lowercase();
+        if ignored {
+            if !self
+                .ignored_source_apps
+                .iter()
+                .any(|name| name == &process_name)
+            {
+                self.ignored_source_apps.push(process_name);
+            }
+        } else {
+            self.ignored_source_apps
+                .retain(|name| name != &process_name);
+        }
+        self.persist_ignored_source_apps()
+    }
+}
+
+/// 返回来源应用忽略规则的伴随文件路径
+///
+/// @param history_path 历史文件路径
+/// @return 忽略规则伴随文件路径
+fn ignored_source_path(history_path: &Path) -> PathBuf {
+    let mut path = history_path.as_os_str().to_os_string();
+    path.push(".ignored-sources");
+    PathBuf::from(path)
+}
+
+/// 读取来源应用忽略规则
+///
+/// @param history_path 历史文件路径
+/// @return 已规范化的来源应用进程标识
+/// @throws PortError 忽略规则文件读取或解析失败时返回
+fn read_ignored_source_apps(history_path: &Path) -> Result<Vec<String>, PortError> {
+    let path = ignored_source_path(history_path);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(path).map_err(|error| {
+        PortError::new("history_read_failed", format!("读取忽略规则失败: {error}"))
+    })?;
+    content
+        .lines()
+        .map(|line| hex_decode(line).map(|value| value.trim().to_lowercase()))
+        .collect()
 }
 
 /// 组合历史条目中可用于搜索的文本字段
