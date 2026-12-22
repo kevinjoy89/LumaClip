@@ -4,6 +4,7 @@ use clipboard_domain::{
     ClipKind, ClipRecord, PasteMode, SearchPage, SearchQuery, SensitiveState, SourceApp, UiCommand,
     UiEvent,
 };
+use std::collections::HashSet;
 
 /// 外部端口返回的稳定错误
 ///
@@ -29,6 +30,8 @@ pub struct ClipboardObservation {
     pub source_app: Option<SourceApp>,
     /// 平台观察到变化的时间戳
     pub observed_at_ms: i64,
+    /// 平台或上游规则给出的敏感状态
+    pub sensitive: SensitiveState,
 }
 
 impl ClipboardObservation {
@@ -47,6 +50,28 @@ impl ClipboardObservation {
             plain_text: plain_text.into(),
             source_app,
             observed_at_ms,
+            sensitive: SensitiveState::Normal,
+        }
+    }
+
+    /// 创建一条带有敏感状态的剪切板观察结果
+    ///
+    /// @param plain_text 纯文本内容
+    /// @param source_app 来源应用元数据
+    /// @param observed_at_ms 观察时间戳
+    /// @param sensitive 平台或规则识别出的敏感状态
+    /// @return 可交给应用服务处理的观察结果
+    pub fn with_sensitive_state(
+        plain_text: impl Into<String>,
+        source_app: Option<SourceApp>,
+        observed_at_ms: i64,
+        sensitive: SensitiveState,
+    ) -> Self {
+        Self {
+            plain_text: plain_text.into(),
+            source_app,
+            observed_at_ms,
+            sensitive,
         }
     }
 }
@@ -238,6 +263,29 @@ pub trait HistoryPort: Send {
     fn mark_used_at(&mut self, id: i64, _now_ms: i64) -> Result<(), PortError> {
         self.mark_used(id)
     }
+
+    /// 返回已持久化的来源应用忽略规则
+    ///
+    /// @return 来源应用进程标识列表
+    fn ignored_source_apps(&mut self) -> Result<Vec<String>, PortError> {
+        Ok(Vec::new())
+    }
+
+    /// 更新一个来源应用的持久忽略状态
+    ///
+    /// @param process_name 来源应用进程标识
+    /// @param ignored `true` 表示忽略，`false` 表示恢复采集
+    /// @throws PortError 忽略规则无法持久化时返回
+    fn set_source_app_ignored(
+        &mut self,
+        _process_name: &str,
+        _ignored: bool,
+    ) -> Result<(), PortError> {
+        Err(PortError::new(
+            "source_ignore_unsupported",
+            "当前历史端口不支持来源应用忽略规则",
+        ))
+    }
 }
 
 /// 供 Library 和 Quick Picker 共用的历史应用服务
@@ -353,6 +401,20 @@ impl HistoryService {
     pub fn mark_used(&mut self, id: i64) -> Result<(), PortError> {
         self.port.mark_used(id)
     }
+
+    /// 读取已持久化的来源应用忽略规则
+    pub fn ignored_source_apps(&mut self) -> Result<Vec<String>, PortError> {
+        self.port.ignored_source_apps()
+    }
+
+    /// 更新来源应用忽略规则
+    pub fn set_source_app_ignored(
+        &mut self,
+        process_name: &str,
+        ignored: bool,
+    ) -> Result<(), PortError> {
+        self.port.set_source_app_ignored(process_name, ignored)
+    }
 }
 
 /// Library 使用的共享历史服务类型
@@ -433,6 +495,124 @@ pub trait CapabilitiesPort: Send {
     fn snapshot(&self) -> PlatformCapabilities;
 }
 
+/// 诊断日志端口收到的脱敏记录
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagnosticEvent {
+    /// 稳定的诊断代码
+    pub code: String,
+    /// 不包含剪切板数据的说明
+    pub message: String,
+}
+
+/// 提供脱敏诊断记录能力的外部端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub trait DiagnosticsPort: Send {
+    /// 记录一条不含剪切板数据的诊断信息
+    ///
+    /// @param event 已脱敏的诊断事件
+    fn record(&mut self, event: DiagnosticEvent);
+}
+
+/// 用户通知端口收到的消息
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notification {
+    /// 稳定的通知代码
+    pub code: String,
+    /// 面向用户的通知说明
+    pub message: String,
+}
+
+/// 提供用户通知能力的外部端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub trait NotificationsPort: Send {
+    /// 发送一条不含剪切板数据的用户通知
+    ///
+    /// @param notification 已脱敏的通知
+    fn notify(&mut self, notification: Notification);
+}
+
+/// 提供缩略图生成能力的外部端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub trait ThumbnailPort: Send {
+    /// 为普通剪切板条目生成缩略图
+    ///
+    /// @param observation 普通剪切板观察结果
+    /// @throws PortError 缩略图生成失败时返回
+    fn generate(&mut self, observation: &ClipboardObservation) -> Result<(), PortError>;
+}
+
+/// 提供全局快捷键注册能力的外部端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub trait GlobalHotkeyPort: Send {
+    /// 注册用户指定的全局快捷键
+    ///
+    /// @param shortcut 快捷键描述
+    /// @throws PortError 快捷键冲突或平台能力不可用时返回
+    fn register(&mut self, shortcut: &str) -> Result<(), PortError>;
+}
+
+/// 不执行任何动作的诊断端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Default)]
+struct NoopDiagnostics;
+
+impl DiagnosticsPort for NoopDiagnostics {
+    fn record(&mut self, _event: DiagnosticEvent) {}
+}
+
+/// 不执行任何动作的通知端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Default)]
+struct NoopNotifications;
+
+impl NotificationsPort for NoopNotifications {
+    fn notify(&mut self, _notification: Notification) {}
+}
+
+/// 不执行任何动作的缩略图端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Default)]
+struct NoopThumbnail;
+
+impl ThumbnailPort for NoopThumbnail {
+    fn generate(&mut self, _observation: &ClipboardObservation) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+/// 不执行任何动作的快捷键端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Default)]
+struct NoopGlobalHotkey;
+
+impl GlobalHotkeyPort for NoopGlobalHotkey {
+    fn register(&mut self, _shortcut: &str) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
 /// 平台能力端口的语义别名
 ///
 /// @author LumaClip Contributors
@@ -449,6 +629,11 @@ pub struct ApplicationService {
     foreground: Box<dyn ForegroundWindowPort>,
     auto_paste: Box<dyn AutoPastePort>,
     capabilities: Box<dyn CapabilitiesPort>,
+    diagnostics: Box<dyn DiagnosticsPort>,
+    notifications: Box<dyn NotificationsPort>,
+    thumbnail: Box<dyn ThumbnailPort>,
+    hotkey: Box<dyn GlobalHotkeyPort>,
+    ignored_source_apps: HashSet<String>,
     capture_paused: bool,
     auto_paste_enabled: bool,
     suppressed_writeback: Option<String>,
@@ -477,16 +662,76 @@ impl ApplicationService {
         A: AutoPastePort + 'static,
         K: CapabilitiesPort + 'static,
     {
+        let mut history = history;
+        let ignored_source_apps = history
+            .ignored_source_apps()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| normalize_source_app_name(&name))
+            .collect();
         Self {
             history: HistoryService::new(history),
             clipboard: Box::new(clipboard),
             foreground: Box::new(foreground),
             auto_paste: Box::new(auto_paste),
             capabilities: Box::new(capabilities),
+            diagnostics: Box::new(NoopDiagnostics),
+            notifications: Box::new(NoopNotifications),
+            thumbnail: Box::new(NoopThumbnail),
+            hotkey: Box::new(NoopGlobalHotkey),
+            ignored_source_apps,
             capture_paused: false,
             auto_paste_enabled: true,
             suppressed_writeback: None,
         }
+    }
+
+    /// 注入诊断端口并返回更新后的应用服务
+    ///
+    /// @param diagnostics 诊断日志端口
+    /// @return 使用指定诊断端口的应用服务
+    pub fn with_diagnostics<D>(mut self, diagnostics: D) -> Self
+    where
+        D: DiagnosticsPort + 'static,
+    {
+        self.diagnostics = Box::new(diagnostics);
+        self
+    }
+
+    /// 注入通知端口并返回更新后的应用服务
+    ///
+    /// @param notifications 用户通知端口
+    /// @return 使用指定通知端口的应用服务
+    pub fn with_notifications<N>(mut self, notifications: N) -> Self
+    where
+        N: NotificationsPort + 'static,
+    {
+        self.notifications = Box::new(notifications);
+        self
+    }
+
+    /// 注入缩略图端口并返回更新后的应用服务
+    ///
+    /// @param thumbnail 缩略图端口
+    /// @return 使用指定缩略图端口的应用服务
+    pub fn with_thumbnail<T>(mut self, thumbnail: T) -> Self
+    where
+        T: ThumbnailPort + 'static,
+    {
+        self.thumbnail = Box::new(thumbnail);
+        self
+    }
+
+    /// 注入全局快捷键端口并返回更新后的应用服务
+    ///
+    /// @param hotkey 全局快捷键端口
+    /// @return 使用指定快捷键端口的应用服务
+    pub fn with_hotkey<H>(mut self, hotkey: H) -> Self
+    where
+        H: GlobalHotkeyPort + 'static,
+    {
+        self.hotkey = Box::new(hotkey);
+        self
     }
 
     /// 读取应用启动时的平台能力快照
@@ -494,6 +739,53 @@ impl ApplicationService {
     /// @return 当前平台能力快照
     pub fn capabilities(&self) -> PlatformCapabilities {
         self.capabilities.snapshot()
+    }
+
+    /// 设置来源应用的持久忽略规则
+    ///
+    /// @param process_name 来源应用进程标识
+    /// @param ignored `true` 表示忽略，`false` 表示恢复采集
+    /// @return 成功时返回空事件，失败时返回稳定错误事件
+    pub fn set_source_app_ignored(
+        &mut self,
+        process_name: impl AsRef<str>,
+        ignored: bool,
+    ) -> Vec<UiEvent> {
+        let process_name = normalize_source_app_name(process_name.as_ref());
+        if process_name.is_empty() {
+            return vec![UiEvent::Error {
+                code: "source_app_invalid".into(),
+                message: "来源应用标识不能为空".into(),
+            }];
+        }
+        if let Err(error) = self.history.set_source_app_ignored(&process_name, ignored) {
+            return vec![self.error_event(error)];
+        }
+        if ignored {
+            self.ignored_source_apps.insert(process_name);
+        } else {
+            self.ignored_source_apps.remove(&process_name);
+        }
+        Vec::new()
+    }
+
+    /// 注册全局快捷键并报告冲突
+    ///
+    /// 发生冲突时只返回错误，不会尝试替换为另一个快捷键
+    ///
+    /// @param shortcut 用户要求注册的快捷键
+    /// @return 成功时返回空事件，失败时返回稳定错误事件
+    pub fn register_global_hotkey(&mut self, shortcut: impl AsRef<str>) -> Vec<UiEvent> {
+        if let CapabilityStatus::Unavailable { reason } = self.capabilities().global_hotkey {
+            return vec![UiEvent::Error {
+                code: "hotkey_unavailable".into(),
+                message: reason,
+            }];
+        }
+        match self.hotkey.register(shortcut.as_ref()) {
+            Ok(()) => Vec::new(),
+            Err(error) => vec![self.error_event(error)],
+        }
     }
 
     /// 设置是否在写回剪切板后尝试自动粘贴
@@ -586,6 +878,19 @@ impl ApplicationService {
             return Vec::new();
         }
 
+        if let CapabilityStatus::Unavailable { reason } = self.capabilities().clipboard {
+            return vec![UiEvent::Error {
+                code: "clipboard_unavailable".into(),
+                message: reason,
+            }];
+        }
+
+        if self.is_sensitive(&observation)
+            || self.is_source_ignored(observation.source_app.as_ref())
+        {
+            return Vec::new();
+        }
+
         if let Some(expected) = &self.suppressed_writeback {
             if expected == &observation.plain_text {
                 self.suppressed_writeback = None;
@@ -594,11 +899,15 @@ impl ApplicationService {
             self.suppressed_writeback = None;
         }
 
+        if let Err(error) = self.thumbnail.generate(&observation) {
+            return vec![self.error_event(error)];
+        }
+
         match self.history.capture(&observation) {
             Ok(CaptureResult::Added(record)) => vec![UiEvent::ClipboardAdded(record)],
             Ok(CaptureResult::Updated(record)) => vec![UiEvent::ClipboardUpdated(record)],
             Ok(CaptureResult::Ignored) => Vec::new(),
-            Err(error) => vec![Self::error_event(error)],
+            Err(error) => vec![self.error_event(error)],
         }
     }
 
@@ -609,7 +918,7 @@ impl ApplicationService {
     fn search(&mut self, query: &SearchQuery) -> Vec<UiEvent> {
         match self.history.search(query) {
             Ok(page) => vec![UiEvent::SearchPage(page)],
-            Err(error) => vec![Self::error_event(error)],
+            Err(error) => vec![self.error_event(error)],
         }
     }
 
@@ -627,11 +936,11 @@ impl ApplicationService {
                     message: format!("未找到剪切板条目 {id}"),
                 }]
             }
-            Err(error) => return vec![Self::error_event(error)],
+            Err(error) => return vec![self.error_event(error)],
         };
 
         if let Err(error) = self.clipboard.write(&record, mode) {
-            return vec![Self::error_event(error)];
+            return vec![self.error_event(error)];
         }
 
         self.suppressed_writeback = record.plain_text.clone();
@@ -661,7 +970,7 @@ impl ApplicationService {
     fn toggle_pinned(&mut self, id: i64) -> Vec<UiEvent> {
         match self.history.toggle_pinned(id) {
             Ok(record) => vec![UiEvent::ClipboardUpdated(record)],
-            Err(error) => vec![Self::error_event(error)],
+            Err(error) => vec![self.error_event(error)],
         }
     }
 
@@ -676,7 +985,7 @@ impl ApplicationService {
                 code: "clip_not_found".into(),
                 message: format!("未找到剪切板条目 {id}"),
             }],
-            Err(error) => vec![Self::error_event(error)],
+            Err(error) => vec![self.error_event(error)],
         }
     }
 
@@ -690,7 +999,7 @@ impl ApplicationService {
                 .into_iter()
                 .map(|id| UiEvent::ClipboardDeleted { id })
                 .collect(),
-            Err(error) => vec![Self::error_event(error)],
+            Err(error) => vec![self.error_event(error)],
         }
     }
 
@@ -703,7 +1012,7 @@ impl ApplicationService {
                 .into_iter()
                 .map(|id| UiEvent::ClipboardDeleted { id })
                 .collect(),
-            Err(error) => vec![Self::error_event(error)],
+            Err(error) => vec![self.error_event(error)],
         }
     }
 
@@ -716,7 +1025,7 @@ impl ApplicationService {
                 .into_iter()
                 .map(|id| UiEvent::ClipboardDeleted { id })
                 .collect(),
-            Err(error) => vec![Self::error_event(error)],
+            Err(error) => vec![self.error_event(error)],
         }
     }
 
@@ -740,16 +1049,69 @@ impl ApplicationService {
         }
     }
 
+    /// 判断观察结果是否包含需要排除的敏感内容
+    ///
+    /// @param observation 剪切板观察结果
+    /// @return `true` 表示不应创建任何持久化或派生数据
+    fn is_sensitive(&self, observation: &ClipboardObservation) -> bool {
+        observation.sensitive != SensitiveState::Normal
+            || contains_sensitive_marker(&observation.plain_text)
+    }
+
+    /// 判断来源应用是否命中持久忽略规则
+    ///
+    /// @param source_app 来源应用元数据
+    /// @return `true` 表示不应采集该来源应用内容
+    fn is_source_ignored(&self, source_app: Option<&SourceApp>) -> bool {
+        source_app
+            .map(|source| {
+                self.ignored_source_apps
+                    .contains(&normalize_source_app_name(&source.process_name))
+            })
+            .unwrap_or(false)
+    }
+
     /// 将端口错误转换为稳定 UI 错误事件
     ///
     /// @param error 外部端口错误
     /// @return 稳定错误事件
-    fn error_event(error: PortError) -> UiEvent {
+    fn error_event(&mut self, error: PortError) -> UiEvent {
+        self.diagnostics.record(DiagnosticEvent {
+            code: error.code.clone(),
+            message: "外部端口操作失败".into(),
+        });
         UiEvent::Error {
             code: error.code,
             message: error.message,
         }
     }
+}
+
+/// 规范化来源应用进程标识
+///
+/// @param process_name 原始进程标识
+/// @return 用于忽略规则比较和持久化的标识
+fn normalize_source_app_name(process_name: &str) -> String {
+    process_name.trim().to_lowercase()
+}
+
+/// 识别常见的密码、令牌和授权文本模式
+///
+/// @param text 待判断的纯文本
+/// @return `true` 表示文本应按敏感内容处理
+fn contains_sensitive_marker(text: &str) -> bool {
+    let value = text.to_lowercase();
+    [
+        "password=",
+        "passwd=",
+        "passphrase=",
+        "token=",
+        "secret=",
+        "authorization: bearer ",
+        "private_key",
+    ]
+    .iter()
+    .any(|marker| value.contains(marker))
 }
 
 /// 用于应用服务边界测试的 fake 外部端口
@@ -768,6 +1130,7 @@ pub mod fakes {
         records: Vec<ClipRecord>,
         page: Option<SearchPage>,
         search_error: Option<PortError>,
+        ignored_source_apps: HashSet<String>,
     }
 
     impl FakeHistory {
@@ -865,6 +1228,15 @@ pub mod fakes {
             &mut self,
             observation: &ClipboardObservation,
         ) -> Result<CaptureResult, PortError> {
+            if observation.sensitive != SensitiveState::Normal
+                || contains_sensitive_marker(&observation.plain_text)
+                || observation.source_app.as_ref().is_some_and(|source| {
+                    self.ignored_source_apps
+                        .contains(&normalize_source_app_name(&source.process_name))
+                })
+            {
+                return Ok(CaptureResult::Ignored);
+            }
             if let Some(record) = self.records.iter_mut().find(|record| {
                 record.plain_text.as_deref() == Some(observation.plain_text.as_str())
             }) {
@@ -892,6 +1264,24 @@ pub mod fakes {
             };
             self.records.push(record.clone());
             Ok(CaptureResult::Added(record))
+        }
+
+        fn ignored_source_apps(&mut self) -> Result<Vec<String>, PortError> {
+            Ok(self.ignored_source_apps.iter().cloned().collect())
+        }
+
+        fn set_source_app_ignored(
+            &mut self,
+            process_name: &str,
+            ignored: bool,
+        ) -> Result<(), PortError> {
+            let process_name = normalize_source_app_name(process_name);
+            if ignored {
+                self.ignored_source_apps.insert(process_name);
+            } else {
+                self.ignored_source_apps.remove(&process_name);
+            }
+            Ok(())
         }
     }
 
@@ -1047,6 +1437,92 @@ pub mod fakes {
     impl CapabilitiesPort for FakeCapabilities {
         fn snapshot(&self) -> PlatformCapabilities {
             self.state.clone()
+        }
+    }
+
+    /// 记录脱敏诊断事件的 fake 端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Default)]
+    pub struct FakeDiagnostics {
+        /// 已收到的诊断事件
+        pub events: std::sync::Arc<std::sync::Mutex<Vec<DiagnosticEvent>>>,
+    }
+
+    impl DiagnosticsPort for FakeDiagnostics {
+        fn record(&mut self, event: DiagnosticEvent) {
+            self.events.lock().expect("测试锁不应失败").push(event);
+        }
+    }
+
+    /// 记录用户通知的 fake 端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Default)]
+    pub struct FakeNotifications {
+        /// 已收到的用户通知
+        pub notifications: std::sync::Arc<std::sync::Mutex<Vec<Notification>>>,
+    }
+
+    impl NotificationsPort for FakeNotifications {
+        fn notify(&mut self, notification: Notification) {
+            self.notifications
+                .lock()
+                .expect("测试锁不应失败")
+                .push(notification);
+        }
+    }
+
+    /// 记录缩略图生成调用的 fake 端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Default)]
+    pub struct FakeThumbnail {
+        /// 已收到的观察结果
+        pub observations: std::sync::Arc<std::sync::Mutex<Vec<ClipboardObservation>>>,
+    }
+
+    impl ThumbnailPort for FakeThumbnail {
+        fn generate(&mut self, observation: &ClipboardObservation) -> Result<(), PortError> {
+            self.observations
+                .lock()
+                .expect("测试锁不应失败")
+                .push(observation.clone());
+            Ok(())
+        }
+    }
+
+    /// 记录快捷键注册请求的 fake 端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone)]
+    pub struct FakeGlobalHotkey {
+        /// 已收到的快捷键注册请求
+        pub registrations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        /// 下一次注册响应
+        pub next_result: Result<(), PortError>,
+    }
+
+    impl Default for FakeGlobalHotkey {
+        fn default() -> Self {
+            Self {
+                registrations: Default::default(),
+                next_result: Ok(()),
+            }
+        }
+    }
+
+    impl GlobalHotkeyPort for FakeGlobalHotkey {
+        fn register(&mut self, shortcut: &str) -> Result<(), PortError> {
+            self.registrations
+                .lock()
+                .expect("测试锁不应失败")
+                .push(shortcut.into());
+            self.next_result.clone()
         }
     }
 
@@ -1249,8 +1725,9 @@ pub mod x11;
 #[cfg(test)]
 mod tests {
     use super::fakes::{
-        FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeHistory,
-        FakeMacClipboard, FakeWindowsClipboard, FakeX11Clipboard,
+        FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeDiagnostics, FakeForeground,
+        FakeGlobalHotkey, FakeHistory, FakeMacClipboard, FakeNotifications, FakeThumbnail,
+        FakeWindowsClipboard, FakeX11Clipboard,
     };
     use super::*;
     use crate::history::PersistentHistory;
@@ -1636,6 +2113,144 @@ mod tests {
             .capture(ClipboardObservation::new("after-resume", None, 20))
             .iter()
             .any(|event| matches!(event, UiEvent::ClipboardAdded(_))));
+    }
+
+    #[test]
+    fn sensitive_capture_is_rejected_before_history_thumbnail_notification_or_diagnostic() {
+        let path = test_history_path("sensitive");
+        let diagnostics = FakeDiagnostics::default();
+        let diagnostics_events = Arc::clone(&diagnostics.events);
+        let notifications = FakeNotifications::default();
+        let notification_events = Arc::clone(&notifications.notifications);
+        let thumbnail = FakeThumbnail::default();
+        let thumbnail_observations = Arc::clone(&thumbnail.observations);
+        let history = PersistentHistory::open(&path).unwrap();
+        let mut service = ApplicationService::new(
+            history,
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        )
+        .with_diagnostics(diagnostics)
+        .with_notifications(notifications)
+        .with_thumbnail(thumbnail);
+
+        assert!(service
+            .capture(ClipboardObservation::with_sensitive_state(
+                "password=do-not-store",
+                None,
+                50,
+                SensitiveState::Excluded,
+            ))
+            .is_empty());
+        assert!(diagnostics_events.lock().unwrap().is_empty());
+        assert!(notification_events.lock().unwrap().is_empty());
+        assert!(thumbnail_observations.lock().unwrap().is_empty());
+        drop(service);
+
+        let mut reopened = PersistentHistory::open(&path).unwrap();
+        let page = reopened
+            .search(&SearchQuery {
+                text: "password".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(page.total, 0);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn sensitive_marker_is_rejected_even_without_platform_flag() {
+        let mut history = PersistentHistory::open(test_history_path("marker")).unwrap();
+        let result = history
+            .capture(&ClipboardObservation::new("token=do-not-store", None, 1))
+            .unwrap();
+        assert_eq!(result, CaptureResult::Ignored);
+    }
+
+    #[test]
+    fn ignored_source_app_is_persisted_and_blocks_future_capture() {
+        let path = test_history_path("ignored-source");
+        let source = SourceApp {
+            process_name: "Password.Manager".into(),
+            display_name: Some("密码管理器".into()),
+        };
+        {
+            let history = PersistentHistory::open(&path).unwrap();
+            let mut service = ApplicationService::new(
+                history,
+                FakeClipboard::default(),
+                FakeForeground::default(),
+                FakeAutoPaste::default(),
+                FakeCapabilities::available(),
+            );
+            assert!(service
+                .set_source_app_ignored("password.manager", true)
+                .is_empty());
+            assert!(service
+                .capture(ClipboardObservation::new(
+                    "secret from manager",
+                    Some(source.clone()),
+                    1
+                ))
+                .is_empty());
+        }
+        let mut reopened = PersistentHistory::open(&path).unwrap();
+        let result = reopened
+            .capture(&ClipboardObservation::new(
+                "another secret",
+                Some(source),
+                2,
+            ))
+            .unwrap();
+        assert_eq!(result, CaptureResult::Ignored);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn unavailable_clipboard_reports_only_clipboard_capability_failure() {
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::degraded("clipboard", "剪切板权限不可用"),
+        );
+        assert_eq!(
+            service.capture(ClipboardObservation::new("not captured", None, 1)),
+            vec![UiEvent::Error {
+                code: "clipboard_unavailable".into(),
+                message: "剪切板权限不可用".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn hotkey_conflict_is_reported_without_registering_a_replacement() {
+        let hotkey = FakeGlobalHotkey {
+            next_result: Err(PortError::new("hotkey_conflict", "快捷键已被占用")),
+            ..FakeGlobalHotkey::default()
+        };
+        let registrations = Arc::clone(&hotkey.registrations);
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        )
+        .with_hotkey(hotkey);
+        assert_eq!(
+            service.register_global_hotkey("Cmd+Shift+V"),
+            vec![UiEvent::Error {
+                code: "hotkey_conflict".into(),
+                message: "快捷键已被占用".into(),
+            }]
+        );
+        assert_eq!(registrations.lock().unwrap().as_slice(), &["Cmd+Shift+V"]);
     }
 
     #[test]
