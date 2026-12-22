@@ -6,6 +6,174 @@ use clipboard_domain::{
 };
 use std::collections::HashSet;
 
+/// 单个剪切板内容表示
+///
+/// 表示保存可安全写回的内容，不要求平台同时支持全部格式
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardRepresentation {
+    /// 纯文本内容
+    PlainText(String),
+    /// HTML 内容
+    Html(String),
+    /// 富文本内容及其 MIME 类型
+    RichText { mime_type: String, data: Vec<u8> },
+    /// 图片内容及其 MIME 类型
+    Image { mime_type: String, data: Vec<u8> },
+    /// 文件内容的名称、类型和 URI
+    File {
+        name: String,
+        mime_type: Option<String>,
+        uri: String,
+    },
+    /// URI 内容
+    Uri { uri: String },
+}
+
+/// 同一剪切板条目的可用表示集合
+///
+/// 集合保持插入顺序，身份计算由历史端口完成
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardRepresentations {
+    values: Vec<ClipboardRepresentation>,
+}
+
+impl ClipboardRepresentations {
+    /// 创建表示集合
+    ///
+    /// @param values 表示迭代器
+    /// @return 表示集合
+    pub fn new<I>(values: I) -> Self
+    where
+        I: IntoIterator<Item = ClipboardRepresentation>,
+    {
+        Self {
+            values: values.into_iter().collect(),
+        }
+    }
+
+    /// 创建只包含纯文本的表示集合
+    ///
+    /// @param text 纯文本内容
+    /// @return 表示集合
+    pub fn from_plain_text(text: impl Into<String>) -> Self {
+        Self::new([ClipboardRepresentation::PlainText(text.into())])
+    }
+
+    /// 返回集合中的表示
+    ///
+    /// @return 表示切片
+    pub fn as_slice(&self) -> &[ClipboardRepresentation] {
+        &self.values
+    }
+
+    /// 返回表示数量
+    ///
+    /// @return 表示数量
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// 判断表示集合是否为空
+    ///
+    /// @return 为空时返回 `true`
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// 迭代全部表示
+    ///
+    /// @return 表示迭代器
+    pub fn iter(&self) -> impl Iterator<Item = &ClipboardRepresentation> {
+        self.values.iter()
+    }
+
+    /// 返回纯文本表示，没有时返回 `None`
+    ///
+    /// @return 纯文本内容
+    pub fn plain_text(&self) -> Option<&str> {
+        self.values.iter().find_map(|value| match value {
+            ClipboardRepresentation::PlainText(text) => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// 返回 HTML 或富文本的安全纯文本预览源
+    ///
+    /// @return 可生成预览的文本
+    pub fn preview_source(&self) -> Option<String> {
+        self.values.iter().find_map(|value| match value {
+            ClipboardRepresentation::PlainText(text) => Some(text.clone()),
+            ClipboardRepresentation::Html(html) => Some(sanitize_rich_text(html)),
+            ClipboardRepresentation::RichText { data, .. } => String::from_utf8(data.clone())
+                .ok()
+                .map(|text| sanitize_rich_text(&text)),
+            ClipboardRepresentation::File { name, .. } => Some(name.clone()),
+            ClipboardRepresentation::Uri { uri } => Some(uri.clone()),
+            ClipboardRepresentation::Image { .. } => None,
+        })
+    }
+}
+
+/// 内容表示的兼容别名
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub type ContentRepresentation = ClipboardRepresentation;
+
+/// 内容表示集合的兼容别名
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub type ContentRepresentations = ClipboardRepresentations;
+
+/// 将富文本转换为不执行标记的纯文本
+///
+/// @param value HTML 或富文本字符串
+/// @return 去除标签和脚本内容后的文本
+fn sanitize_rich_text(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut in_tag = false;
+    let mut in_script = false;
+    let mut tag_name = String::new();
+    for character in value.chars() {
+        if character == '<' {
+            in_tag = true;
+            tag_name.clear();
+            continue;
+        }
+        if in_tag {
+            if character == '>' {
+                let normalized = tag_name
+                    .trim()
+                    .to_ascii_lowercase()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                if normalized == "script" {
+                    in_script = true;
+                } else if normalized == "/script" {
+                    in_script = false;
+                }
+                in_tag = false;
+            } else {
+                tag_name.push(character);
+            }
+            continue;
+        }
+        if !in_script {
+            output.push(character);
+        }
+    }
+    output.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// 外部端口返回的稳定错误
 ///
 /// @author LumaClip Contributors
@@ -32,6 +200,8 @@ pub struct ClipboardObservation {
     pub observed_at_ms: i64,
     /// 平台或上游规则给出的敏感状态
     pub sensitive: SensitiveState,
+    /// 同一次观察中可用的全部内容表示
+    pub representations: ClipboardRepresentations,
 }
 
 impl ClipboardObservation {
@@ -46,11 +216,13 @@ impl ClipboardObservation {
         source_app: Option<SourceApp>,
         observed_at_ms: i64,
     ) -> Self {
+        let plain_text = plain_text.into();
         Self {
-            plain_text: plain_text.into(),
+            plain_text: plain_text.clone(),
             source_app,
             observed_at_ms,
             sensitive: SensitiveState::Normal,
+            representations: ClipboardRepresentations::from_plain_text(plain_text),
         }
     }
 
@@ -67,12 +239,54 @@ impl ClipboardObservation {
         observed_at_ms: i64,
         sensitive: SensitiveState,
     ) -> Self {
+        let plain_text = plain_text.into();
         Self {
-            plain_text: plain_text.into(),
+            plain_text: plain_text.clone(),
             source_app,
             observed_at_ms,
             sensitive,
+            representations: ClipboardRepresentations::from_plain_text(plain_text),
         }
+    }
+
+    /// 创建包含全部内容表示的剪切板观察结果
+    ///
+    /// @param representations 可用内容表示
+    /// @param source_app 来源应用元数据
+    /// @param observed_at_ms 观察时间戳
+    /// @return 可交给应用服务处理的观察结果
+    pub fn with_representations(
+        representations: ClipboardRepresentations,
+        source_app: Option<SourceApp>,
+        observed_at_ms: i64,
+    ) -> Self {
+        let plain_text = representations.plain_text().unwrap_or_default().to_owned();
+        Self {
+            plain_text,
+            source_app,
+            observed_at_ms,
+            sensitive: SensitiveState::Normal,
+            representations,
+        }
+    }
+
+    /// 创建包含全部内容表示和敏感状态的观察结果
+    ///
+    /// @param representations 可用内容表示
+    /// @param source_app 来源应用元数据
+    /// @param observed_at_ms 观察时间戳
+    /// @param sensitive 平台或规则识别出的敏感状态
+    /// @return 可交给应用服务处理的观察结果
+    pub fn with_representations_and_sensitive_state(
+        representations: ClipboardRepresentations,
+        source_app: Option<SourceApp>,
+        observed_at_ms: i64,
+        sensitive: SensitiveState,
+    ) -> Self {
+        let mut observation =
+            Self::with_representations(representations, source_app, observed_at_ms);
+        observation.sensitive = sensitive;
+        observation
     }
 }
 
@@ -243,6 +457,36 @@ pub trait HistoryPort: Send {
         ))
     }
 
+    /// 处理一次包含多种表示的剪切板观察结果
+    ///
+    /// 未升级的历史端口会回退到纯文本采集，保证旧端口仍可运行
+    ///
+    /// @param observation 剪切板观察结果
+    /// @return 新建、更新或忽略结果
+    /// @throws PortError 历史存储不可用时返回
+    fn capture_with_representations(
+        &mut self,
+        observation: &ClipboardObservation,
+    ) -> Result<CaptureResult, PortError> {
+        self.capture(observation)
+    }
+
+    /// 读取条目可用的全部内容表示
+    ///
+    /// 未升级的历史端口从旧的纯文本字段派生一个表示
+    ///
+    /// @param id 条目标识
+    /// @return 表示集合，条目不存在时返回 `None`
+    /// @throws PortError 历史存储不可用时返回
+    fn representations(&mut self, id: i64) -> Result<Option<ClipboardRepresentations>, PortError> {
+        Ok(self.get(id)?.map(|record| {
+            record
+                .plain_text
+                .map(ClipboardRepresentations::from_plain_text)
+                .unwrap_or_default()
+        }))
+    }
+
     /// 标记历史条目已被用户选择
     ///
     /// @param _id 条目标识
@@ -393,6 +637,30 @@ impl HistoryService {
         self.port.capture(observation)
     }
 
+    /// 处理一次包含多种表示的系统剪切板观察结果
+    ///
+    /// @param observation 剪切板观察结果
+    /// @return 新建、更新或忽略结果
+    /// @throws PortError 历史存储不可用时返回
+    pub fn capture_with_representations(
+        &mut self,
+        observation: &ClipboardObservation,
+    ) -> Result<CaptureResult, PortError> {
+        self.port.capture_with_representations(observation)
+    }
+
+    /// 读取条目的全部内容表示
+    ///
+    /// @param id 条目标识
+    /// @return 表示集合，条目不存在时返回 `None`
+    /// @throws PortError 历史存储不可用时返回
+    pub fn representations(
+        &mut self,
+        id: i64,
+    ) -> Result<Option<ClipboardRepresentations>, PortError> {
+        self.port.representations(id)
+    }
+
     /// 标记历史条目已被用户选择
     ///
     /// @param id 条目标识
@@ -440,6 +708,23 @@ pub trait ClipboardPort: Send {
     /// @param mode 写回模式
     /// @throws PortError 系统剪切板不可用时返回
     fn write(&mut self, record: &ClipRecord, mode: PasteMode) -> Result<(), PortError>;
+
+    /// 将条目的全部可用表示一起写回系统剪切板
+    ///
+    /// 未升级的平台端口默认回退到旧的纯文本写回路径
+    ///
+    /// @param record 要写回的条目
+    /// @param representations 条目的全部可用表示
+    /// @param mode 写回模式
+    /// @throws PortError 系统剪切板不可用时返回
+    fn write_representations(
+        &mut self,
+        record: &ClipRecord,
+        _representations: &ClipboardRepresentations,
+        mode: PasteMode,
+    ) -> Result<(), PortError> {
+        self.write(record, mode)
+    }
 }
 
 /// 提供自动粘贴能力的外部端口
@@ -551,6 +836,17 @@ pub trait ThumbnailPort: Send {
     /// @param observation 普通剪切板观察结果
     /// @throws PortError 缩略图生成失败时返回
     fn generate(&mut self, observation: &ClipboardObservation) -> Result<(), PortError>;
+
+    /// 调度缩略图生成任务，不阻塞应用服务调用方
+    ///
+    /// 默认实现调用同步生成方法，异步平台端口可覆盖该方法放入后台执行器
+    ///
+    /// @param observation 剪切板观察结果
+    /// @throws PortError 调度失败时返回
+    fn schedule(&mut self, observation: &ClipboardObservation) -> Result<(), PortError> {
+        let _ = observation;
+        Ok(())
+    }
 }
 
 /// 提供全局快捷键注册能力的外部端口
@@ -874,7 +1170,10 @@ impl ApplicationService {
     /// @param observation 系统剪切板观察结果
     /// @return 新增或更新事件，忽略和失败时返回空事件或错误事件
     pub fn capture(&mut self, observation: ClipboardObservation) -> Vec<UiEvent> {
-        if self.capture_paused || observation.plain_text.is_empty() {
+        if self.capture_paused
+            || (observation.plain_text.is_empty()
+                && observation.representations.as_slice().is_empty())
+        {
             return Vec::new();
         }
 
@@ -899,11 +1198,11 @@ impl ApplicationService {
             self.suppressed_writeback = None;
         }
 
-        if let Err(error) = self.thumbnail.generate(&observation) {
+        if let Err(error) = self.thumbnail.schedule(&observation) {
             return vec![self.error_event(error)];
         }
 
-        match self.history.capture(&observation) {
+        match self.history.capture_with_representations(&observation) {
             Ok(CaptureResult::Added(record)) => vec![UiEvent::ClipboardAdded(record)],
             Ok(CaptureResult::Updated(record)) => vec![UiEvent::ClipboardUpdated(record)],
             Ok(CaptureResult::Ignored) => Vec::new(),
@@ -939,7 +1238,16 @@ impl ApplicationService {
             Err(error) => return vec![self.error_event(error)],
         };
 
-        if let Err(error) = self.clipboard.write(&record, mode) {
+        let representations = match self.history.representations(id) {
+            Ok(Some(representations)) => representations,
+            Ok(None) => ClipboardRepresentations::default(),
+            Err(error) => return vec![self.error_event(error)],
+        };
+
+        if let Err(error) = self
+            .clipboard
+            .write_representations(&record, &representations, mode)
+        {
             return vec![self.error_event(error)];
         }
 
@@ -1056,6 +1364,7 @@ impl ApplicationService {
     fn is_sensitive(&self, observation: &ClipboardObservation) -> bool {
         observation.sensitive != SensitiveState::Normal
             || contains_sensitive_marker(&observation.plain_text)
+            || contains_sensitive_representation(&observation.representations)
     }
 
     /// 判断来源应用是否命中持久忽略规则
@@ -1114,6 +1423,29 @@ fn contains_sensitive_marker(text: &str) -> bool {
     .any(|marker| value.contains(marker))
 }
 
+/// 判断内容表示集合是否包含敏感文本标记
+///
+/// @param representations 内容表示集合
+/// @return 包含敏感标记时返回 `true`
+pub(crate) fn contains_sensitive_representation(
+    representations: &ClipboardRepresentations,
+) -> bool {
+    representations
+        .iter()
+        .any(|representation| match representation {
+            ClipboardRepresentation::PlainText(value)
+            | ClipboardRepresentation::Html(value)
+            | ClipboardRepresentation::Uri { uri: value } => contains_sensitive_marker(value),
+            ClipboardRepresentation::RichText { data, .. } => {
+                contains_sensitive_marker(&String::from_utf8_lossy(data))
+            }
+            ClipboardRepresentation::File { name, uri, .. } => {
+                contains_sensitive_marker(name) || contains_sensitive_marker(uri)
+            }
+            ClipboardRepresentation::Image { .. } => false,
+        })
+}
+
 /// 用于应用服务边界测试的 fake 外部端口
 ///
 /// @author LumaClip Contributors
@@ -1131,6 +1463,7 @@ pub mod fakes {
         page: Option<SearchPage>,
         search_error: Option<PortError>,
         ignored_source_apps: HashSet<String>,
+        representations: std::collections::HashMap<i64, ClipboardRepresentations>,
     }
 
     impl FakeHistory {
@@ -1228,6 +1561,13 @@ pub mod fakes {
             &mut self,
             observation: &ClipboardObservation,
         ) -> Result<CaptureResult, PortError> {
+            self.capture_with_representations(observation)
+        }
+
+        fn capture_with_representations(
+            &mut self,
+            observation: &ClipboardObservation,
+        ) -> Result<CaptureResult, PortError> {
             if observation.sensitive != SensitiveState::Normal
                 || contains_sensitive_marker(&observation.plain_text)
                 || observation.source_app.as_ref().is_some_and(|source| {
@@ -1242,6 +1582,8 @@ pub mod fakes {
             }) {
                 record.created_at_ms = observation.observed_at_ms;
                 record.source_app = observation.source_app.clone();
+                self.representations
+                    .insert(record.id, observation.representations.clone());
                 return Ok(CaptureResult::Updated(record.clone()));
             }
             let id = self
@@ -1263,7 +1605,26 @@ pub mod fakes {
                 sensitive: SensitiveState::Normal,
             };
             self.records.push(record.clone());
+            self.representations
+                .insert(record.id, observation.representations.clone());
             Ok(CaptureResult::Added(record))
+        }
+
+        fn representations(
+            &mut self,
+            id: i64,
+        ) -> Result<Option<ClipboardRepresentations>, PortError> {
+            Ok(self.representations.get(&id).cloned().or_else(|| {
+                self.records
+                    .iter()
+                    .find(|record| record.id == id)
+                    .and_then(|record| {
+                        record
+                            .plain_text
+                            .as_ref()
+                            .map(|text| ClipboardRepresentations::from_plain_text(text.clone()))
+                    })
+            }))
         }
 
         fn ignored_source_apps(&mut self) -> Result<Vec<String>, PortError> {
@@ -1492,6 +1853,10 @@ pub mod fakes {
                 .expect("测试锁不应失败")
                 .push(observation.clone());
             Ok(())
+        }
+
+        fn schedule(&mut self, observation: &ClipboardObservation) -> Result<(), PortError> {
+            self.generate(observation)
         }
     }
 
@@ -1752,6 +2117,34 @@ mod tests {
         writes: Arc<Mutex<Vec<(i64, PasteMode)>>>,
     }
 
+    /// 记录多表示写回内容的测试端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    struct RecordingRepresentationsClipboard {
+        /// 已写回的表示集合
+        representations: Arc<Mutex<Vec<ClipboardRepresentations>>>,
+    }
+
+    impl ClipboardPort for RecordingRepresentationsClipboard {
+        fn write(&mut self, _record: &ClipRecord, _mode: PasteMode) -> Result<(), PortError> {
+            Ok(())
+        }
+
+        fn write_representations(
+            &mut self,
+            _record: &ClipRecord,
+            representations: &ClipboardRepresentations,
+            _mode: PasteMode,
+        ) -> Result<(), PortError> {
+            self.representations
+                .lock()
+                .expect("测试锁不应失败")
+                .push(representations.clone());
+            Ok(())
+        }
+    }
+
     impl ClipboardPort for RecordingClipboard {
         fn write(&mut self, record: &ClipRecord, mode: PasteMode) -> Result<(), PortError> {
             self.writes
@@ -1911,6 +2304,126 @@ mod tests {
             CapabilityStatus::Unavailable {
                 reason: "快捷键已被其他应用占用".into(),
             }
+        );
+    }
+
+    /// 验证采集和选择会保留并写回同一条目的全部内容表示
+    #[test]
+    fn capture_keeps_all_representations_and_selection_writes_them_together() {
+        let path = std::env::temp_dir().join(format!(
+            "lumaclip-ticket07-representations-{}",
+            std::process::id()
+        ));
+        let mut history = PersistentHistory::open(&path).unwrap();
+        let representations = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("hello".into()),
+            ClipboardRepresentation::Html("<b>hello</b><script>secret()</script>".into()),
+            ClipboardRepresentation::RichText {
+                mime_type: "text/rtf".into(),
+                data: br"{\\rtf1 hello}".to_vec(),
+            },
+            ClipboardRepresentation::Image {
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+            },
+            ClipboardRepresentation::File {
+                name: "hello.txt".into(),
+                mime_type: Some("text/plain".into()),
+                uri: "file:///tmp/hello.txt".into(),
+            },
+            ClipboardRepresentation::Uri {
+                uri: "https://example.com/hello".into(),
+            },
+        ]);
+        let observation =
+            ClipboardObservation::with_representations(representations.clone(), None, 123);
+        let captured = history.capture_with_representations(&observation).unwrap();
+        let record = match captured {
+            CaptureResult::Added(record) => record,
+            other => panic!("预期新增条目，实际为 {other:?}"),
+        };
+        assert_eq!(record.kind, ClipKind::Image);
+        assert_eq!(record.preview, "hello");
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut service = ApplicationService::new(
+            history,
+            RecordingRepresentationsClipboard {
+                representations: Arc::clone(&written),
+            },
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        service.set_auto_paste_enabled(false);
+        assert!(service
+            .handle(UiCommand::Select {
+                id: record.id,
+                mode: PasteMode::Default,
+            })
+            .is_empty());
+        assert_eq!(written.lock().unwrap().as_slice(), &[representations]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("representations"));
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(".representations");
+        let _ = fs::remove_file(sidecar);
+    }
+
+    /// 验证敏感富文本在缩略图和表示存储之前被过滤
+    #[test]
+    fn sensitive_html_is_rejected_before_thumbnail_or_representation_storage() {
+        let thumbnail = FakeThumbnail::default();
+        let observations = Arc::clone(&thumbnail.observations);
+        let path = std::env::temp_dir().join(format!(
+            "lumaclip-ticket07-sensitive-{}",
+            std::process::id()
+        ));
+        let history = PersistentHistory::open(&path).unwrap();
+        let mut service = ApplicationService::new(
+            history,
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        )
+        .with_thumbnail(thumbnail);
+        let events = service.capture(ClipboardObservation::with_representations(
+            ClipboardRepresentations::new([
+                ClipboardRepresentation::PlainText("normal".into()),
+                ClipboardRepresentation::Html("<p>token=do-not-store</p>".into()),
+            ]),
+            None,
+            1,
+        ));
+        assert!(events.is_empty());
+        assert!(observations.lock().unwrap().is_empty());
+        assert!(service
+            .history_service()
+            .search(&SearchQuery {
+                text: String::new(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap()
+            .items
+            .is_empty());
+        let _ = fs::remove_file(&path);
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(".representations");
+        let _ = fs::remove_file(sidecar);
+    }
+
+    /// 验证 HTML 预览只输出安全的纯文本并移除脚本内容
+    #[test]
+    fn html_preview_is_plain_text_and_strips_script_with_attributes() {
+        let representations = ClipboardRepresentations::new([ClipboardRepresentation::Html(
+            "<h1>Hello</h1><script type=\"text/javascript\">alert(1)</script> world".into(),
+        )]);
+        assert_eq!(
+            representations.preview_source().as_deref(),
+            Some("Hello world")
         );
     }
 

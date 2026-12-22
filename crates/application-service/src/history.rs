@@ -1,6 +1,10 @@
-use super::{CaptureResult, ClipboardObservation, HistoryPort, PortError};
+use super::{
+    CaptureResult, ClipboardObservation, ClipboardRepresentation, ClipboardRepresentations,
+    HistoryPort, PortError,
+};
 use clipboard_domain::{ClipKind, ClipRecord, SearchPage, SearchQuery, SensitiveState, SourceApp};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -166,6 +170,7 @@ pub struct PersistentHistory {
     clock: Box<dyn HistoryClock>,
     retention: RetentionPolicy,
     ignored_source_apps: Vec<String>,
+    representations: HashMap<i64, ClipboardRepresentations>,
 }
 
 impl PersistentHistory {
@@ -204,6 +209,22 @@ impl PersistentHistory {
             .unwrap_or(0)
             .saturating_add(1);
         let ignored_source_apps = read_ignored_source_apps(&path)?;
+        let mut representations: HashMap<i64, ClipboardRepresentations> = records
+            .iter()
+            .filter_map(|record| {
+                record.plain_text.as_ref().map(|text| {
+                    (
+                        record.id,
+                        ClipboardRepresentations::from_plain_text(text.clone()),
+                    )
+                })
+            })
+            .collect();
+        for (id, values) in read_representations(&path)? {
+            if records.iter().any(|record| record.id == id) {
+                representations.insert(id, values);
+            }
+        }
         Ok(Self {
             path,
             records,
@@ -211,6 +232,7 @@ impl PersistentHistory {
             clock: Box::new(clock),
             retention: RetentionPolicy::default(),
             ignored_source_apps,
+            representations,
         })
     }
 
@@ -314,6 +336,9 @@ impl PersistentHistory {
         }
         self.records
             .retain(|record| !delete_ids.contains(&record.id));
+        for id in &delete_ids {
+            self.representations.remove(id);
+        }
         self.persist()?;
         Ok(delete_ids)
     }
@@ -338,6 +363,7 @@ impl PersistentHistory {
             .collect::<Vec<_>>();
         if !deleted.is_empty() {
             self.records.clear();
+            self.representations.clear();
             self.persist()?;
         }
         Ok(deleted)
@@ -360,6 +386,33 @@ impl PersistentHistory {
         }
         fs::write(&self.path, encoded).map_err(|error| {
             PortError::new("history_write_failed", format!("写入历史文件失败: {error}"))
+        })?;
+        self.persist_representations()
+    }
+
+    /// 将内容表示写入独立伴随文件，避免改变旧历史文件的字段契约
+    ///
+    /// @return 写入成功时返回 `Ok(())`
+    /// @throws PortError 创建目录或写文件失败时返回
+    fn persist_representations(&self) -> Result<(), PortError> {
+        let path = representations_path(&self.path);
+        let encoded = self
+            .representations
+            .iter()
+            .filter(|(id, _)| self.records.iter().any(|record| record.id == **id))
+            .map(|(id, values)| format!("{}|{}", id, encode_representations(values)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(|error| {
+                PortError::new("history_write_failed", format!("创建表示目录失败: {error}"))
+            })?;
+        }
+        fs::write(path, encoded).map_err(|error| {
+            PortError::new("history_write_failed", format!("写入表示失败: {error}"))
         })
     }
 
@@ -458,6 +511,7 @@ impl HistoryPort for PersistentHistory {
         let before = self.records.len();
         self.records.retain(|record| record.id != id);
         if self.records.len() != before {
+            self.representations.remove(&id);
             self.persist()?;
             Ok(true)
         } else {
@@ -475,6 +529,9 @@ impl HistoryPort for PersistentHistory {
                 true
             }
         });
+        for id in &deleted {
+            self.representations.remove(id);
+        }
         if !deleted.is_empty() {
             self.persist()?;
         }
@@ -489,12 +546,18 @@ impl HistoryPort for PersistentHistory {
             .map(|record| record.id)
             .collect::<Vec<_>>();
         self.records.retain(|record| record.pinned);
+        for id in &deleted {
+            self.representations.remove(id);
+        }
         self.persist()?;
         Ok(deleted)
     }
 
     fn clear_all(&mut self) -> Result<Vec<i64>, PortError> {
-        self.clear_all_records()
+        let deleted = self.clear_all_records()?;
+        self.representations.clear();
+        self.persist_representations()?;
+        Ok(deleted)
     }
 
     fn retention_cleanup(&mut self) -> Result<Vec<i64>, PortError> {
@@ -502,9 +565,17 @@ impl HistoryPort for PersistentHistory {
     }
 
     fn capture(&mut self, observation: &ClipboardObservation) -> Result<CaptureResult, PortError> {
-        if observation.plain_text.is_empty()
+        self.capture_with_representations(observation)
+    }
+
+    fn capture_with_representations(
+        &mut self,
+        observation: &ClipboardObservation,
+    ) -> Result<CaptureResult, PortError> {
+        if (observation.plain_text.is_empty() && observation.representations.as_slice().is_empty())
             || observation.sensitive != SensitiveState::Normal
             || super::contains_sensitive_marker(&observation.plain_text)
+            || super::contains_sensitive_representation(&observation.representations)
             || observation.source_app.as_ref().is_some_and(|source| {
                 self.ignored_source_apps
                     .iter()
@@ -514,14 +585,33 @@ impl HistoryPort for PersistentHistory {
             return Ok(CaptureResult::Ignored);
         }
 
-        if let Some(record) = self.records.iter_mut().find(|record| {
-            record.kind == ClipKind::Text
-                && record.plain_text.as_deref() == Some(observation.plain_text.as_str())
-        }) {
+        let incoming_identity = representations_identity(&observation.representations);
+        let existing_id = self.records.iter().find_map(|record| {
+            let identity = self
+                .representations
+                .get(&record.id)
+                .map(representations_identity)
+                .or_else(|| {
+                    record.plain_text.as_ref().map(|text| {
+                        representations_identity(&ClipboardRepresentations::from_plain_text(
+                            text.clone(),
+                        ))
+                    })
+                });
+            (identity.as_deref() == Some(incoming_identity.as_str())).then_some(record.id)
+        });
+        if let Some(record) = self
+            .records
+            .iter_mut()
+            .find(|record| Some(record.id) == existing_id)
+        {
             record.created_at_ms = observation.observed_at_ms;
-            record.preview = preview(&observation.plain_text);
+            record.preview =
+                representation_preview(&observation.representations, &observation.plain_text);
             record.source_app = observation.source_app.clone();
             let updated = record.clone();
+            self.representations
+                .insert(record.id, observation.representations.clone());
             self.persist()?;
             self.cleanup_at(observation.observed_at_ms)?;
             return Ok(CaptureResult::Updated(updated));
@@ -529,9 +619,10 @@ impl HistoryPort for PersistentHistory {
 
         let record = ClipRecord {
             id: self.next_id,
-            kind: ClipKind::Text,
-            preview: preview(&observation.plain_text),
-            plain_text: Some(observation.plain_text.clone()),
+            kind: representation_kind(&observation.representations),
+            preview: representation_preview(&observation.representations, &observation.plain_text),
+            plain_text: (!observation.plain_text.is_empty())
+                .then(|| observation.plain_text.clone()),
             source_app: observation.source_app.clone(),
             created_at_ms: observation.observed_at_ms,
             last_used_at_ms: None,
@@ -540,6 +631,8 @@ impl HistoryPort for PersistentHistory {
         };
         self.next_id = self.next_id.saturating_add(1);
         self.records.push(record.clone());
+        self.representations
+            .insert(record.id, observation.representations.clone());
         self.persist()?;
         self.cleanup_at(observation.observed_at_ms)?;
         Ok(CaptureResult::Added(record))
@@ -583,6 +676,20 @@ impl HistoryPort for PersistentHistory {
         }
         self.persist_ignored_source_apps()
     }
+
+    fn representations(&mut self, id: i64) -> Result<Option<ClipboardRepresentations>, PortError> {
+        Ok(self.representations.get(&id).cloned().or_else(|| {
+            self.records
+                .iter()
+                .find(|record| record.id == id)
+                .and_then(|record| {
+                    record
+                        .plain_text
+                        .as_ref()
+                        .map(|text| ClipboardRepresentations::from_plain_text(text.clone()))
+                })
+        }))
+    }
 }
 
 /// 返回来源应用忽略规则的伴随文件路径
@@ -593,6 +700,192 @@ fn ignored_source_path(history_path: &Path) -> PathBuf {
     let mut path = history_path.as_os_str().to_os_string();
     path.push(".ignored-sources");
     PathBuf::from(path)
+}
+
+/// 返回内容表示伴随文件路径
+///
+/// @param history_path 历史文件路径
+/// @return 内容表示伴随文件路径
+fn representations_path(history_path: &Path) -> PathBuf {
+    let mut path = history_path.as_os_str().to_os_string();
+    path.push(".representations");
+    PathBuf::from(path)
+}
+
+/// 生成全部表示集合的稳定身份
+///
+/// @param representations 内容表示集合
+/// @return 与顺序无关的身份字符串
+fn representations_identity(representations: &ClipboardRepresentations) -> String {
+    let mut values = representations
+        .as_slice()
+        .iter()
+        .map(|value| match value {
+            ClipboardRepresentation::PlainText(text) => format!("text:{}", hex_encode(text)),
+            ClipboardRepresentation::Html(html) => format!("html:{}", hex_encode(html)),
+            ClipboardRepresentation::RichText { mime_type, data } => {
+                format!("rich:{}:{}", hex_encode(mime_type), hex_encode_bytes(data))
+            }
+            ClipboardRepresentation::Image { mime_type, data } => {
+                format!("image:{}:{}", hex_encode(mime_type), hex_encode_bytes(data))
+            }
+            ClipboardRepresentation::File {
+                name,
+                mime_type,
+                uri,
+            } => format!(
+                "file:{}:{}:{}",
+                hex_encode(name),
+                mime_type.as_deref().map(hex_encode).unwrap_or_default(),
+                hex_encode(uri)
+            ),
+            ClipboardRepresentation::Uri { uri } => format!("uri:{}", hex_encode(uri)),
+        })
+        .collect::<Vec<_>>();
+    values.sort_unstable();
+    values.dedup();
+    values.join("\u{1f}")
+}
+
+/// 根据表示集合选择兼容的历史内容类型
+///
+/// @param representations 内容表示集合
+/// @return 历史内容类型
+fn representation_kind(representations: &ClipboardRepresentations) -> ClipKind {
+    if representations
+        .as_slice()
+        .iter()
+        .any(|value| matches!(value, ClipboardRepresentation::Image { .. }))
+    {
+        ClipKind::Image
+    } else if representations.as_slice().iter().any(|value| {
+        matches!(
+            value,
+            ClipboardRepresentation::File { .. } | ClipboardRepresentation::Uri { .. }
+        )
+    }) {
+        ClipKind::FileUri
+    } else if representations.as_slice().iter().any(|value| {
+        matches!(
+            value,
+            ClipboardRepresentation::Html(_) | ClipboardRepresentation::RichText { .. }
+        )
+    }) {
+        ClipKind::Html
+    } else {
+        ClipKind::Text
+    }
+}
+
+/// 从表示集合生成安全且有限的列表预览
+///
+/// @param representations 内容表示集合
+/// @param fallback 兼容旧观察结果的纯文本
+/// @return 纯文本预览
+fn representation_preview(representations: &ClipboardRepresentations, fallback: &str) -> String {
+    let source = representations
+        .preview_source()
+        .unwrap_or_else(|| fallback.to_owned());
+    preview(&source)
+}
+
+/// 将表示集合编码为伴随文件文本
+///
+/// @param representations 内容表示集合
+/// @return 表示编码
+fn encode_representations(representations: &ClipboardRepresentations) -> String {
+    representations
+        .as_slice()
+        .iter()
+        .map(|value| match value {
+            ClipboardRepresentation::PlainText(text) => format!("p,{}", hex_encode(text)),
+            ClipboardRepresentation::Html(html) => format!("h,{}", hex_encode(html)),
+            ClipboardRepresentation::RichText { mime_type, data } => {
+                format!("r,{},{}", hex_encode(mime_type), hex_encode_bytes(data))
+            }
+            ClipboardRepresentation::Image { mime_type, data } => {
+                format!("i,{},{}", hex_encode(mime_type), hex_encode_bytes(data))
+            }
+            ClipboardRepresentation::File {
+                name,
+                mime_type,
+                uri,
+            } => format!(
+                "f,{},{},{}",
+                hex_encode(name),
+                mime_type.as_deref().map(hex_encode).unwrap_or_default(),
+                hex_encode(uri)
+            ),
+            ClipboardRepresentation::Uri { uri } => format!("u,{}", hex_encode(uri)),
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// 读取表示伴随文件
+///
+/// @param history_path 历史文件路径
+/// @return 已保存的表示集合
+/// @throws PortError 文件读取或解析失败时返回
+fn read_representations(
+    history_path: &Path,
+) -> Result<Vec<(i64, ClipboardRepresentations)>, PortError> {
+    let path = representations_path(history_path);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(path)
+        .map_err(|error| PortError::new("history_read_failed", format!("读取表示失败: {error}")))?;
+    content
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let (id, encoded) = line
+                .split_once('|')
+                .ok_or_else(|| PortError::new("history_decode_failed", "表示字段缺少条目标识"))?;
+            let id = id.parse().map_err(|error| {
+                PortError::new(
+                    "history_decode_failed",
+                    format!("表示条目标识无效: {error}"),
+                )
+            })?;
+            Ok((id, decode_representations(encoded)?))
+        })
+        .collect()
+}
+
+/// 解码表示集合
+///
+/// @param value 表示编码
+/// @return 表示集合
+/// @throws PortError 编码无效时返回
+fn decode_representations(value: &str) -> Result<ClipboardRepresentations, PortError> {
+    let mut values = Vec::new();
+    for item in value.split(';').filter(|item| !item.is_empty()) {
+        let fields = item.split(',').collect::<Vec<_>>();
+        let decode = |field: &str| hex_decode(field);
+        let representation = match fields.as_slice() {
+            ["p", text] => ClipboardRepresentation::PlainText(decode(text)?),
+            ["h", html] => ClipboardRepresentation::Html(decode(html)?),
+            ["r", mime, data] => ClipboardRepresentation::RichText {
+                mime_type: decode(mime)?,
+                data: hex_decode_bytes(data)?,
+            },
+            ["i", mime, data] => ClipboardRepresentation::Image {
+                mime_type: decode(mime)?,
+                data: hex_decode_bytes(data)?,
+            },
+            ["f", name, mime, uri] => ClipboardRepresentation::File {
+                name: decode(name)?,
+                mime_type: (!mime.is_empty()).then(|| decode(mime)).transpose()?,
+                uri: decode(uri)?,
+            },
+            ["u", uri] => ClipboardRepresentation::Uri { uri: decode(uri)? },
+            _ => return Err(PortError::new("history_decode_failed", "表示编码无效")),
+        };
+        values.push(representation);
+    }
+    Ok(ClipboardRepresentations::new(values))
 }
 
 /// 读取来源应用忽略规则
@@ -944,11 +1237,39 @@ fn parse_sensitive(value: &str) -> Result<SensitiveState, PortError> {
 /// @param value 原始文本
 /// @return 十六进制编码
 fn hex_encode(value: &str) -> String {
-    value
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex_encode_bytes(value.as_bytes())
+}
+
+/// 将二进制内容编码为十六进制文本
+///
+/// @param value 二进制内容
+/// @return 十六进制编码
+fn hex_encode_bytes(value: &[u8]) -> String {
+    value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// 将十六进制文本还原为二进制内容
+///
+/// @param value 十六进制编码
+/// @return 二进制内容
+/// @throws PortError 编码无效时返回
+fn hex_decode_bytes(value: &str) -> Result<Vec<u8>, PortError> {
+    if !value.len().is_multiple_of(2) {
+        return Err(PortError::new(
+            "history_decode_failed",
+            "十六进制字段长度无效",
+        ));
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            PortError::new(
+                "history_decode_failed",
+                format!("十六进制字段无效: {error}"),
+            )
+        })
 }
 
 /// 将十六进制文本还原为 UTF-8 文本
@@ -1028,6 +1349,42 @@ mod tests {
         ]);
 
         assert!(first.equivalent_to(&second));
+    }
+
+    /// 验证富内容表示可跨重启恢复并继续去重
+    #[test]
+    fn persistent_representations_survive_restart_and_deduplicate() {
+        let path = test_path();
+        let representations = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("hello".into()),
+            ClipboardRepresentation::Html("<b>hello</b>".into()),
+            ClipboardRepresentation::Image {
+                mime_type: "image/png".into(),
+                data: vec![9, 8, 7],
+            },
+        ]);
+        {
+            let mut history = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
+            let observation =
+                ClipboardObservation::with_representations(representations.clone(), None, 100);
+            let first = history.capture_with_representations(&observation).unwrap();
+            assert!(matches!(first, CaptureResult::Added(_)));
+        }
+        let mut reopened = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
+        let restored = reopened.representations(1).unwrap().unwrap();
+        assert_eq!(restored, representations);
+        let second = reopened
+            .capture_with_representations(&ClipboardObservation::with_representations(
+                representations,
+                None,
+                200,
+            ))
+            .unwrap();
+        assert!(matches!(second, CaptureResult::Updated(_)));
+        let _ = std::fs::remove_file(&path);
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(".representations");
+        let _ = std::fs::remove_file(sidecar);
     }
 
     /// 搜索应覆盖 URL、文件名、来源应用并支持轻量模糊匹配
