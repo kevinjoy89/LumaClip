@@ -1,6 +1,14 @@
-use crate::{FocusTarget, GpuiResidentShell, Locale, StringKey, ThemeMode};
+use crate::{
+    FocusTarget, GpuiResidentShell, Locale, ResidentEvent, ResidentRuntime, ResidentRuntimeReport,
+    ShellInput, ShellView, StringKey, ThemeMode,
+};
 use gpui::{div, prelude::*, px, rgb, size, AnyElement, App, Context, Render, Window};
 use gpui_platform::application;
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::time::Duration;
+
+#[cfg(feature = "native-tray")]
+use crate::NativeTray;
 
 /// 当前原生窗口呈现的页面。
 ///
@@ -354,11 +362,44 @@ pub struct ResidentRoot {
 impl ResidentRoot {
     /// 从常驻壳状态创建页面根视图。
     pub fn from_shell(shell: &GpuiResidentShell) -> Self {
+        Self::from_view(shell.view())
+    }
+
+    /// 从常驻壳的只读快照创建页面根视图。
+    pub fn from_view(view: &ShellView) -> Self {
         Self {
-            surface: UiSurface::from_shell(shell),
-            quick_picker: QuickPickerRoot::from_shell(shell),
-            library: LibraryRoot::from_shell(shell),
-            settings: SettingsRoot::from_shell(shell),
+            surface: if view.library_visible {
+                UiSurface::Library
+            } else if view.settings_visible {
+                UiSurface::Settings
+            } else {
+                UiSurface::QuickPicker
+            },
+            quick_picker: QuickPickerRoot {
+                visible: view.quick_picker_visible,
+                empty: view.quick_picker_empty,
+                search_text: view.ui.picker.search_text.clone(),
+                result_count: view.ui.picker.results.len(),
+                focused: view.ui.focus(),
+                locale: view.ui.locale,
+                theme: view.ui.theme_mode,
+            },
+            library: LibraryRoot {
+                visible: view.library_visible,
+                search_text: view.library.search_text.clone(),
+                result_count: view.library.results.len(),
+                clear_all_confirmation_pending: view.library.clear_all_confirmation_pending,
+                locale: view.ui.locale,
+                theme: view.ui.theme_mode,
+            },
+            settings: SettingsRoot {
+                visible: view.settings_visible,
+                auto_paste_enabled: view.auto_paste_enabled,
+                capture_paused: view.capture_paused,
+                locale: view.ui.locale,
+                theme: view.ui.theme_mode,
+                reduced_motion: view.ui.motion.reduced,
+            },
         }
     }
 }
@@ -373,15 +414,130 @@ impl Render for ResidentRoot {
     }
 }
 
-/// 启动真实 GPUI 常驻窗口宿主
+/// 负责把业务事件循环接到真实 GPUI 应用线程的根实体。
+struct NativeResidentView {
+    runtime: ResidentRuntime,
+    root: ResidentRoot,
+    processed_events: usize,
+    report_sender: Option<SyncSender<ResidentRuntimeReport>>,
+    #[cfg(feature = "native-tray")]
+    _tray: Option<NativeTray>,
+}
+
+impl NativeResidentView {
+    fn new(
+        runtime: ResidentRuntime,
+        report_sender: SyncSender<ResidentRuntimeReport>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root = ResidentRoot::from_view(runtime.view());
+        #[cfg(feature = "native-tray")]
+        let tray = match NativeTray::new() {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                eprintln!("system tray unavailable: {}", error);
+                None
+            }
+        };
+        let mut view = Self {
+            runtime,
+            root,
+            processed_events: 0,
+            report_sender: Some(report_sender),
+            #[cfg(feature = "native-tray")]
+            _tray: tray,
+        };
+        view.start_event_pump(cx);
+        view
+    }
+
+    fn start_event_pump(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+            let Some((running, visible)) = this
+                .update(cx, |view, cx| {
+                    let result = view.poll_events();
+                    cx.notify();
+                    result
+                })
+                .ok()
+            else {
+                break;
+            };
+
+            cx.update(|app| {
+                if !running {
+                    app.quit();
+                } else if visible {
+                    app.activate(true);
+                } else {
+                    app.hide();
+                }
+            });
+            if !running {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn poll_events(&mut self) -> (bool, bool) {
+        let hotkey_count = lumaclip_application::native_hotkey::drain_pressed_event_count();
+        for _ in 0..hotkey_count {
+            self.runtime
+                .dispatch(ResidentEvent::Input(ShellInput::GlobalHotkey));
+            self.processed_events += 1;
+        }
+
+        #[cfg(feature = "native-tray")]
+        for command in NativeTray::poll_commands() {
+            self.runtime.dispatch(ResidentEvent::Tray(command));
+            self.processed_events += 1;
+        }
+
+        self.processed_events += self.runtime.dispatch_pending();
+        self.root = ResidentRoot::from_view(self.runtime.view());
+        let running = self.runtime.view().running;
+        if !running {
+            if let Some(sender) = self.report_sender.take() {
+                let _ = sender.send(ResidentRuntimeReport {
+                    processed_events: self.processed_events,
+                    view: self.runtime.view().clone(),
+                });
+            }
+        }
+        let view = self.runtime.view();
+        (
+            running,
+            view.quick_picker_visible || view.library_visible || view.settings_visible,
+        )
+    }
+}
+
+impl Render for NativeResidentView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        match self.root.surface {
+            UiSurface::QuickPicker => self.root.quick_picker.element(),
+            UiSurface::Library => self.root.library.element(),
+            UiSurface::Settings => self.root.settings.element(),
+        }
+    }
+}
+
+/// 启动真实 GPUI 常驻窗口宿主，并接入统一的 `ResidentRuntime` 事件循环。
 ///
-/// 该入口创建 GPUI `Application` 并挂载 Quick Picker 根窗口。窗口初始隐藏，
-/// 根视图的 `show`、`hide` 方法为全局快捷键和托盘适配器保留显示切换 seam
+/// 外部平台线程通过 `ResidentRuntimeHandle` 投递事件；GPUI 主线程负责轮询
+/// 全局快捷键、托盘菜单并驱动窗口显示状态。窗口初始隐藏，Quick Picker、Library
+/// 或 Settings 打开时由应用线程激活。
 ///
-/// @param shell 已组装的常驻壳
-pub fn run_native(shell: GpuiResidentShell) {
-    let root = ResidentRoot::from_shell(&shell);
+/// @param runtime 已组装的常驻事件循环
+/// @return 托盘退出后常驻循环的处理报告
+pub fn run_native_runtime(runtime: ResidentRuntime) -> ResidentRuntimeReport {
+    let (report_sender, report_receiver) = sync_channel(1);
     application().run(move |cx: &mut App| {
+        let view = cx.new(|cx| NativeResidentView::new(runtime, report_sender, cx));
         cx.open_window(
             gpui::WindowOptions {
                 show: false,
@@ -392,10 +548,22 @@ pub fn run_native(shell: GpuiResidentShell) {
                 )),
                 ..Default::default()
             },
-            move |_, cx| cx.new(|_| root),
+            move |_, _| view.clone(),
         )
         .detach_and_log_err(cx);
     });
+    report_receiver
+        .recv()
+        .expect("GPUI 宿主退出时必须返回常驻运行报告")
+}
+
+/// 启动一个没有外部平台生产者的 GPUI 常驻壳。
+///
+/// 该兼容入口保留给最小集成测试；实际桌面二进制应创建 `ResidentRuntime` 并持有
+/// `ResidentRuntimeHandle`，以便接入剪切板监听线程。
+pub fn run_native(shell: GpuiResidentShell) -> ResidentRuntimeReport {
+    let (runtime, _handle) = ResidentRuntime::channel(shell);
+    run_native_runtime(runtime)
 }
 
 #[cfg(test)]

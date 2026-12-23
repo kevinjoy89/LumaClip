@@ -6,7 +6,10 @@ mod ui;
 mod native;
 
 #[cfg(feature = "native-gpui")]
-pub use native::{run_native, LibraryRoot, QuickPickerRoot, ResidentRoot, SettingsRoot, UiSurface};
+pub use native::{
+    run_native, run_native_runtime, LibraryRoot, QuickPickerRoot, ResidentRoot, SettingsRoot,
+    UiSurface,
+};
 
 #[cfg(feature = "native-tray")]
 mod tray;
@@ -201,6 +204,24 @@ impl ResidentRuntime {
             processed_events,
             view: self.shell.view().clone(),
         }
+    }
+
+    /// 在宿主线程非阻塞地消费当前已到达的事件。
+    ///
+    /// 原生 GPUI 宿主不能在 UI 线程阻塞等待；它通过定时任务调用此方法，
+    /// 将剪切板监听、快捷键和托盘事件仍然汇聚到同一个业务 seam。
+    ///
+    /// @return 本次实际处理的事件数量
+    pub fn dispatch_pending(&mut self) -> usize {
+        let mut processed_events = 0;
+        while let Ok(event) = self.receiver.try_recv() {
+            processed_events += 1;
+            self.dispatch(event);
+            if !self.shell.view().running {
+                break;
+            }
+        }
+        processed_events
     }
 
     /// 同步处理一个事件，不等待通道

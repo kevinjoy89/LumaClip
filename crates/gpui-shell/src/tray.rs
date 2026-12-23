@@ -1,7 +1,7 @@
 use crate::TrayCommand;
 use tray_icon::{
     menu::{Menu, MenuEvent, MenuItem},
-    TrayIcon, TrayIconBuilder,
+    Icon, TrayIcon, TrayIconBuilder,
 };
 
 const OPEN_HISTORY: &str = "lumaclip.open-history";
@@ -73,8 +73,15 @@ impl NativeTray {
         .map_err(|error| NativeTrayError {
             message: format!("创建托盘菜单失败: {error}"),
         })?;
+        let icon =
+            Icon::from_rgba([0x5B, 0x8F, 0xFF, 0xFF].repeat(16 * 16), 16, 16).map_err(|error| {
+                NativeTrayError {
+                    message: format!("创建托盘图标失败: {error}"),
+                }
+            })?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
+            .with_icon(icon)
             .with_tooltip("LumaClip")
             .build()
             .map_err(|error| NativeTrayError {

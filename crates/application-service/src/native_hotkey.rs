@@ -5,7 +5,7 @@
 
 use crate::{GlobalHotkeyPort, PortError};
 use global_hotkey::{
-    hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyEventReceiver, GlobalHotKeyManager,
+    hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyEventReceiver, GlobalHotKeyManager, HotKeyState,
 };
 
 /// 基于 `global-hotkey` 的系统全局快捷键端口
@@ -28,6 +28,17 @@ pub struct NativeGlobalHotkey {
 /// @return 当前队列中已到达的快捷键事件
 pub fn drain_events() -> Vec<GlobalHotKeyEvent> {
     event_receiver().try_iter().collect()
+}
+
+/// 读取当前队列中已按下的快捷键事件数量。
+///
+/// 释放事件不会触发业务命令，宿主可以据此把系统事件转换为一次
+/// `ShellInput::GlobalHotkey`，避免一次按键开关两次选择器。
+pub fn drain_pressed_event_count() -> usize {
+    drain_events()
+        .into_iter()
+        .filter(|event| event.state() == HotKeyState::Pressed)
+        .count()
 }
 
 /// 返回 global-hotkey 的共享事件接收端
