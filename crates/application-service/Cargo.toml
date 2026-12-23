@@ -8,11 +8,16 @@ description = "LumaClip application service and external capability ports"
 [features]
 default = []
 native-hotkey = ["dep:global-hotkey"]
+wayland-portal = ["dep:ashpd", "dep:futures-util", "dep:tokio"]
 
 [dependencies]
 clipboard-domain = { path = "../clipboard-domain" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 global-hotkey = { version = "=0.6.2", optional = true }
+rusqlite = { version = "=0.32.1", features = ["bundled"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSPasteboard"] }
-rusqlite = { version = "=0.32.1", features = ["bundled"] }
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "=0.14.3", default-features = false, features = ["tokio", "global_shortcuts"], optional = true }
+futures-util = { version = "=0.3.34", optional = true }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt-multi-thread", "time"], optional = true }

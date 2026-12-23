@@ -425,8 +425,8 @@ impl WaylandCapabilities {
 
     /// 从当前进程环境探测 Wayland 命令边界
     ///
-    /// data-control 仅在会话和 `wl-clipboard` 命令都存在时启用，GlobalShortcuts
-    /// portal 默认保持明确降级，等待宿主接入 D-Bus portal
+    /// data-control 仅在会话和 `wl-clipboard` 命令都存在时启用
+    /// 该无宿主探针不持有 GlobalShortcuts 会话，因此保留明确降级状态
     ///
     /// @return 当前 Wayland 会话的能力快照
     pub fn from_process() -> Self {
@@ -777,6 +777,30 @@ pub mod native {
     };
     use crate::{ClipboardRepresentation, ClipboardRepresentations, GlobalHotkeyPort, PortError};
 
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    use ashpd::desktop::{
+        global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut},
+        CreateSessionOptions,
+    };
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    use futures_util::StreamExt;
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{sync_channel, SyncSender},
+    };
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    use std::thread;
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    use std::time::Duration;
+
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    const PORTAL_SHORTCUT_ID: &str = "open-history";
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    const PORTAL_APP_ID: &str = "org.lumaclip.LumaClip";
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    static PORTAL_PRESSED_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
     /// 通过 `wl-paste` 和 `wl-copy` 接入 Wayland data-control 剪切板
     ///
     /// 该实现使用 wl-clipboard 命令，不链接协议生成库；协议能力和全局快捷键状态仍由 compositor 探针提供
@@ -921,9 +945,198 @@ pub mod native {
     /// Wayland 原生剪切板边界的兼容别名
     pub type WaylandNativeBoundary = WaylandCommandClipboard;
 
-    /// Wayland 全局快捷键降级边界
+    /// 将应用快捷键格式转换为 XDG GlobalShortcuts 格式
     ///
-    /// 在宿主接入 XDG GlobalShortcuts portal 前明确返回不可用
+    /// @param shortcut 应用内部的快捷键描述
+    /// @return XDG 规范快捷键，或稳定的解析错误
+    pub fn normalize_portal_shortcut(shortcut: &str) -> Result<String, PortError> {
+        let mut modifiers = Vec::new();
+        let mut key = None;
+        for token in shortcut.split('+') {
+            let token = token.trim();
+            if token.is_empty() {
+                return Err(PortError::new(
+                    "hotkey_invalid",
+                    "Wayland 快捷键包含空白按键片段",
+                ));
+            }
+            let normalized = token.to_ascii_lowercase();
+            let modifier = match normalized.as_str() {
+                "cmdorctrl" | "ctrl" | "control" => Some("CTRL"),
+                "shift" => Some("SHIFT"),
+                "alt" | "option" => Some("ALT"),
+                "logo" | "meta" | "super" | "cmd" | "command" => Some("LOGO"),
+                _ => None,
+            };
+            if let Some(modifier) = modifier {
+                if modifiers.contains(&modifier) {
+                    return Err(PortError::new(
+                        "hotkey_invalid",
+                        "Wayland 快捷键包含重复修饰键",
+                    ));
+                }
+                modifiers.push(modifier);
+            } else {
+                if key.is_some() {
+                    return Err(PortError::new(
+                        "hotkey_invalid",
+                        "Wayland 快捷键只能包含一个主按键",
+                    ));
+                }
+                key = Some(token.to_owned());
+            }
+        }
+        let key =
+            key.ok_or_else(|| PortError::new("hotkey_invalid", "Wayland 快捷键缺少主按键"))?;
+        let key = if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() {
+            key.to_ascii_lowercase()
+        } else {
+            key
+        };
+        if modifiers.is_empty() {
+            Ok(key)
+        } else {
+            Ok(format!("{}+{key}", modifiers.join("+")))
+        }
+    }
+
+    /// 读取 Wayland portal 快捷键事件并清空队列
+    ///
+    /// @return 当前已按下的 portal 快捷键数量
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    pub fn drain_portal_pressed_event_count() -> usize {
+        PORTAL_PRESSED_EVENTS.swap(0, Ordering::AcqRel)
+    }
+
+    /// 通过 XDG GlobalShortcuts portal 注册 Wayland 快捷键
+    ///
+    /// 该端口保留 portal 会话和 Activated 事件流，并将按下事件压入宿主轮询队列
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    #[derive(Default)]
+    pub struct WaylandPortalGlobalHotkey {
+        registered: bool,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    impl GlobalHotkeyPort for WaylandPortalGlobalHotkey {
+        fn register(&mut self, shortcut: &str) -> Result<(), PortError> {
+            if self.registered {
+                return Ok(());
+            }
+            let trigger = normalize_portal_shortcut(shortcut)?;
+            let (sender, receiver) = sync_channel(1);
+            thread::Builder::new()
+                .name("lumaclip-wayland-portal".into())
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            let _ = sender.send(Err(format!("无法创建 portal 运行时: {error}")));
+                            return;
+                        }
+                    };
+                    runtime.block_on(portal_event_loop(trigger, sender));
+                })
+                .map_err(|error| {
+                    PortError::new(
+                        "hotkey_unavailable",
+                        format!("无法启动 Wayland GlobalShortcuts 线程: {error}"),
+                    )
+                })?;
+            match receiver.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(())) => {
+                    self.registered = true;
+                    Ok(())
+                }
+                Ok(Err(reason)) => Err(PortError::new("hotkey_unavailable", reason)),
+                Err(error) => Err(PortError::new(
+                    "hotkey_unavailable",
+                    format!("Wayland GlobalShortcuts portal 注册超时: {error}"),
+                )),
+            }
+        }
+    }
+
+    /// 建立 portal 会话并消费 Activated 信号
+    ///
+    /// @param trigger XDG 规范快捷键
+    /// @param ready 注册结果发送端
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    async fn portal_event_loop(trigger: String, ready: SyncSender<Result<(), String>>) {
+        if let Ok(app_id) = PORTAL_APP_ID.parse::<ashpd::AppID>() {
+            if let Err(error) = ashpd::register_host_app(app_id).await {
+                eprintln!("Wayland host app 注册不可用: {error}");
+            }
+        }
+        let portal = match GlobalShortcuts::new().await {
+            Ok(portal) => portal,
+            Err(error) => {
+                let _ = ready.send(Err(format!("GlobalShortcuts portal 不可用: {error}")));
+                return;
+            }
+        };
+        let session = match portal.create_session(CreateSessionOptions::default()).await {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = ready.send(Err(format!("无法创建 GlobalShortcuts 会话: {error}")));
+                return;
+            }
+        };
+        let request = match portal
+            .bind_shortcuts(
+                &session,
+                &[NewShortcut::new(PORTAL_SHORTCUT_ID, "打开 LumaClip 历史")
+                    .preferred_trigger(Some(trigger.as_str()))],
+                None,
+                BindShortcutsOptions::default(),
+            )
+            .await
+        {
+            Ok(request) => request,
+            Err(error) => {
+                let _ = ready.send(Err(format!("无法绑定 GlobalShortcuts 快捷键: {error}")));
+                return;
+            }
+        };
+        let bound = match request.response() {
+            Ok(bound) => bound,
+            Err(error) => {
+                let _ = ready.send(Err(format!("GlobalShortcuts 绑定被拒绝: {error}")));
+                return;
+            }
+        };
+        if !bound
+            .shortcuts()
+            .iter()
+            .any(|shortcut| shortcut.id() == PORTAL_SHORTCUT_ID)
+        {
+            let _ = ready.send(Err(
+                "GlobalShortcuts 未返回 open-history 绑定，保留手动打开路径".into(),
+            ));
+            return;
+        }
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
+        let Ok(mut activated) = portal.receive_activated().await else {
+            return;
+        };
+        while let Some(event) = activated.next().await {
+            if event.shortcut_id() == PORTAL_SHORTCUT_ID {
+                PORTAL_PRESSED_EVENTS.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// 未启用 GlobalShortcuts portal 时的 Wayland 全局快捷键降级边界
+    ///
+    /// 该边界用于命令行 seam 或未启用 portal 依赖的构建
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-23
@@ -934,7 +1147,7 @@ pub mod native {
         fn register(&mut self, _shortcut: &str) -> Result<(), PortError> {
             Err(PortError::new(
                 "hotkey_unavailable",
-                "Wayland GlobalShortcuts portal 尚未接入，请手动打开历史",
+                "当前构建未启用 Wayland GlobalShortcuts portal，请手动打开历史",
             ))
         }
     }
@@ -1020,5 +1233,35 @@ mod tests {
             }
         );
         assert!(!capabilities.is_manual_copy_only());
+    }
+
+    /// 默认快捷键应转换为 XDG portal 使用的修饰键和小写字母
+    #[test]
+    fn portal_shortcut_normalization_uses_xdg_tokens() {
+        assert_eq!(
+            native::normalize_portal_shortcut("CmdOrCtrl+Shift+V").unwrap(),
+            "CTRL+SHIFT+v"
+        );
+        assert_eq!(
+            native::normalize_portal_shortcut("Alt+F1").unwrap(),
+            "ALT+F1"
+        );
+    }
+
+    /// portal 快捷键应拒绝重复修饰键和多个主按键
+    #[test]
+    fn portal_shortcut_normalization_rejects_ambiguous_input() {
+        assert_eq!(
+            native::normalize_portal_shortcut("Ctrl+Ctrl+V")
+                .unwrap_err()
+                .code,
+            "hotkey_invalid"
+        );
+        assert_eq!(
+            native::normalize_portal_shortcut("Ctrl+V+L")
+                .unwrap_err()
+                .code,
+            "hotkey_invalid"
+        );
     }
 }

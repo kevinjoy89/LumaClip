@@ -21,6 +21,7 @@ LumaClip 的核心历史和搜索逻辑在 Rust 服务层运行，平台适配�
 Wayland 使用能力探测，不承诺所有 compositor 行为一致。
 
 - Tier B 需要 compositor 提供 data-control，并且 GlobalShortcuts portal 可用
+- `lumaclip-native` 在纯 Wayland 会话中通过 `ashpd 0.14.3` 注册 `GlobalShortcuts`；portal 返回空绑定、权限拒绝或 D-Bus 不可用时降级
 - 缺少 data-control 时保留手动复制路径，并显示剪切板后台能力不可用
 - 缺少 GlobalShortcuts portal 时保留手动打开路径，并显示快捷键不可用
 - 自动粘贴和前台窗口恢复按 compositor 与权限单独报告

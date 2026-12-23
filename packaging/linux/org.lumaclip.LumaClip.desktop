@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=LumaClip
+Comment=本地优先的剪切板历史管理器
+Exec=lumaclip-native
+TryExec=lumaclip-native
+Terminal=false
+NoDisplay=true
+Categories=Utility;
+StartupNotify=false

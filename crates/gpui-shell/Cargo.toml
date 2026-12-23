@@ -14,9 +14,11 @@ native-gpui = [
     "gpui_platform/runtime_shaders",
     "native-hotkey",
     "native-tray",
+    "wayland-portal",
 ]
 native-hotkey = ["lumaclip-application/native-hotkey"]
 native-tray = ["dep:tray-icon", "tray-icon/ksni"]
+wayland-portal = ["lumaclip-application/wayland-portal"]
 
 [dependencies]
 clipboard-domain = { path = "../clipboard-domain" }

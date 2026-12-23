@@ -18,6 +18,17 @@ use std::time::Duration;
 const DEFAULT_GLOBAL_HOTKEY: &str = "CmdOrCtrl+Shift+V";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--version") | Some("-V") => {
+            println!("lumaclip-native {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Some("--help") | Some("-h") => {
+            println!("用法：lumaclip-native [--version|--help]");
+            return Ok(());
+        }
+        _ => {}
+    }
     let history_path = std::env::var_os("LUMACLIP_HISTORY")
         .map(PathBuf::from)
         .unwrap_or_else(default_history_path);
@@ -33,7 +44,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             PersistentHistory::open(recovery_path)
         })
         .map_err(|error| format!("unable to open history ({}): {}", error.code, error.message))?;
-    let mut hotkey = lumaclip_application::native_hotkey::NativeGlobalHotkey::new();
+    let mut hotkey = native_hotkey();
     let hotkey_status = match hotkey.register(DEFAULT_GLOBAL_HOTKEY) {
         Ok(()) => CapabilityStatus::Available,
         Err(error) => {
@@ -215,6 +226,47 @@ fn native_observation_source() -> Box<dyn ClipboardObservationPort> {
     Box::new(IdleObservationSource)
 }
 
+/// 创建当前平台的全局快捷键端口
+///
+/// 纯 Wayland 会话优先使用 XDG GlobalShortcuts portal，其他平台继续使用系统快捷键库
+///
+/// @return 全局快捷键端口
+fn native_hotkey() -> NativeHotkeyPort {
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return NativeHotkeyPort::new(
+            lumaclip_application::wayland::native::WaylandPortalGlobalHotkey::default(),
+        );
+    }
+    NativeHotkeyPort::new(lumaclip_application::native_hotkey::NativeGlobalHotkey::new())
+}
+
+/// 统一包装不同平台的全局快捷键实现
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+struct NativeHotkeyPort {
+    inner: Box<dyn GlobalHotkeyPort>,
+}
+
+impl NativeHotkeyPort {
+    /// 包装一个平台全局快捷键端口
+    ///
+    /// @param inner 平台全局快捷键端口
+    /// @return 可交给应用服务的快捷键端口
+    fn new(inner: impl GlobalHotkeyPort + 'static) -> Self {
+        Self {
+            inner: Box::new(inner),
+        }
+    }
+}
+
+impl GlobalHotkeyPort for NativeHotkeyPort {
+    fn register(&mut self, shortcut: &str) -> Result<(), PortError> {
+        self.inner.register(shortcut)
+    }
+}
+
 #[derive(Default)]
 struct IdleObservationSource;
 
@@ -276,8 +328,12 @@ fn native_capabilities(hotkey: CapabilityStatus) -> PlatformCapabilities {
     #[cfg(target_os = "linux")]
     {
         let mut capabilities = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            lumaclip_application::wayland::WaylandCapabilities::from_process()
-                .platform_capabilities()
+            let detected = lumaclip_application::wayland::WaylandCapabilities::from_process();
+            lumaclip_application::wayland::WaylandCapabilities::from_current_environment(
+                detected.data_control.clone(),
+                hotkey.clone(),
+            )
+            .platform_capabilities()
         } else {
             lumaclip_application::x11::X11Capabilities::from_environment().platform_capabilities()
         };

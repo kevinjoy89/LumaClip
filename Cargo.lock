@@ -204,6 +204,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "serde",
+ "tokio",
  "zbus 6.6.0",
 ]
 
@@ -2714,11 +2715,14 @@ dependencies = [
 name = "lumaclip-application"
 version = "0.1.0"
 dependencies = [
+ "ashpd",
  "clipboard-domain",
+ "futures-util",
  "global-hotkey",
  "image",
  "objc2-app-kit 0.3.2",
  "rusqlite",
+ "tokio",
 ]
 
 [[package]]

@@ -237,6 +237,34 @@ pub enum StringKey {
     Pin,
     /// 删除操作
     Delete,
+    /// 设置页面名称
+    Settings,
+    /// 语言字段
+    Language,
+    /// 主题字段
+    Theme,
+    /// 关闭自动粘贴
+    DisableAutoPaste,
+    /// 开启自动粘贴
+    EnableAutoPaste,
+    /// 恢复采集
+    ResumeCapture,
+    /// 暂停采集
+    PauseCapture,
+    /// 关闭减少动效
+    DisableReducedMotion,
+    /// 开启减少动效
+    EnableReducedMotion,
+    /// 跟随系统主题
+    SystemTheme,
+    /// 浅色主题
+    LightTheme,
+    /// 深色主题
+    DarkTheme,
+    /// 简体中文语言
+    SimplifiedChinese,
+    /// 英语语言
+    English,
 }
 
 /// 本地化文本访问器
@@ -286,6 +314,34 @@ impl Localizer {
             (Locale::EnUs, StringKey::Pin) => "Pin item",
             (Locale::ZhCn, StringKey::Delete) => "删除条目",
             (Locale::EnUs, StringKey::Delete) => "Delete item",
+            (Locale::ZhCn, StringKey::Settings) => "设置",
+            (Locale::EnUs, StringKey::Settings) => "Settings",
+            (Locale::ZhCn, StringKey::Language) => "语言",
+            (Locale::EnUs, StringKey::Language) => "Language",
+            (Locale::ZhCn, StringKey::Theme) => "主题",
+            (Locale::EnUs, StringKey::Theme) => "Theme",
+            (Locale::ZhCn, StringKey::DisableAutoPaste) => "关闭自动粘贴",
+            (Locale::EnUs, StringKey::DisableAutoPaste) => "Disable automatic paste",
+            (Locale::ZhCn, StringKey::EnableAutoPaste) => "开启自动粘贴",
+            (Locale::EnUs, StringKey::EnableAutoPaste) => "Enable automatic paste",
+            (Locale::ZhCn, StringKey::ResumeCapture) => "恢复采集",
+            (Locale::EnUs, StringKey::ResumeCapture) => "Resume capture",
+            (Locale::ZhCn, StringKey::PauseCapture) => "暂停采集",
+            (Locale::EnUs, StringKey::PauseCapture) => "Pause capture",
+            (Locale::ZhCn, StringKey::DisableReducedMotion) => "关闭减少动效",
+            (Locale::EnUs, StringKey::DisableReducedMotion) => "Disable reduced motion",
+            (Locale::ZhCn, StringKey::EnableReducedMotion) => "开启减少动效",
+            (Locale::EnUs, StringKey::EnableReducedMotion) => "Enable reduced motion",
+            (Locale::ZhCn, StringKey::SystemTheme) => "跟随系统主题",
+            (Locale::EnUs, StringKey::SystemTheme) => "Use system theme",
+            (Locale::ZhCn, StringKey::LightTheme) => "浅色主题",
+            (Locale::EnUs, StringKey::LightTheme) => "Light theme",
+            (Locale::ZhCn, StringKey::DarkTheme) => "深色主题",
+            (Locale::EnUs, StringKey::DarkTheme) => "Dark theme",
+            (Locale::ZhCn, StringKey::SimplifiedChinese) => "简体中文",
+            (Locale::EnUs, StringKey::SimplifiedChinese) => "Simplified Chinese",
+            (Locale::ZhCn, StringKey::English) => "英语",
+            (Locale::EnUs, StringKey::English) => "English",
         }
     }
 }

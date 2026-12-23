@@ -63,6 +63,12 @@ pub enum TrayCommand {
     OpenSettings,
     /// 设置是否启用自动粘贴
     SetAutoPaste { enabled: bool },
+    /// 设置界面主题
+    SetTheme(ThemeMode),
+    /// 设置界面语言
+    SetLocale(Locale),
+    /// 设置是否减少动效
+    SetReducedMotion { enabled: bool },
     /// 请求清空全部历史并显示确认状态
     RequestClearAll,
     /// 确认清空全部历史
@@ -531,6 +537,18 @@ impl GpuiResidentShell {
                 self.set_auto_paste_enabled(enabled);
                 Vec::new()
             }
+            TrayCommand::SetTheme(mode) => {
+                self.set_theme_mode(mode);
+                Vec::new()
+            }
+            TrayCommand::SetLocale(locale) => {
+                self.set_locale(locale);
+                Vec::new()
+            }
+            TrayCommand::SetReducedMotion { enabled } => {
+                self.set_reduced_motion(enabled);
+                Vec::new()
+            }
             TrayCommand::RequestClearAll => {
                 let events = self.service.handle(UiCommand::ClearAll);
                 self.apply_events(&events);
@@ -685,6 +703,26 @@ mod tests {
         shell.handle_tray(TrayCommand::SetAutoPaste { enabled: false });
 
         assert!(!shell.view().auto_paste_enabled);
+    }
+
+    #[test]
+    fn settings_commands_update_theme_locale_and_motion_state() {
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::SetTheme(ThemeMode::Dark));
+        shell.handle_tray(TrayCommand::SetLocale(Locale::EnUs));
+        shell.handle_tray(TrayCommand::SetReducedMotion { enabled: true });
+
+        assert_eq!(shell.ui_state().theme_mode, ThemeMode::Dark);
+        assert_eq!(shell.ui_state().locale, Locale::EnUs);
+        assert!(shell.ui_state().motion.reduced);
     }
 
     #[test]

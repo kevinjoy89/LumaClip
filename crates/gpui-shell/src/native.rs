@@ -1,6 +1,6 @@
 use crate::{
     FocusTarget, GpuiResidentShell, Locale, ResidentEvent, ResidentRuntime, ResidentRuntimeReport,
-    ShellInput, ShellView, StringKey, ThemeMode,
+    ShellInput, ShellView, StringKey, ThemeMode, TrayCommand,
 };
 use clipboard_domain::ClipRecord;
 use gpui::{
@@ -563,6 +563,150 @@ impl NativeResidentView {
         cx.notify();
     }
 
+    /// 将设置页的操作投递到常驻壳并刷新渲染快照
+    ///
+    /// @param command 设置页产生的托盘命令
+    /// @param cx 当前视图上下文
+    fn dispatch_tray(&mut self, command: TrayCommand, cx: &mut Context<Self>) {
+        self.runtime.dispatch(ResidentEvent::Tray(command));
+        self.root = ResidentRoot::from_view(self.runtime.view());
+        self.processed_events += 1;
+        cx.notify();
+    }
+
+    /// 构造设置页中的可访问按钮
+    ///
+    /// @param id GPUI 元素标识
+    /// @param label 按钮可见文本
+    /// @param command 点击后投递的托盘命令
+    /// @param cx 当前视图上下文
+    /// @return 绑定了点击行为的设置按钮
+    fn settings_button(
+        &self,
+        id: &'static str,
+        label: String,
+        command: TrayCommand,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut button = div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .p_2()
+            .cursor_pointer()
+            .bg(rgb(0xFFFFFF))
+            .child(label);
+        button = button.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| this.dispatch_tray(command.clone(), cx)),
+        );
+        button
+    }
+
+    /// 构造设置页并绑定自动粘贴、暂停、主题、语言和动效控制
+    ///
+    /// @param cx 当前视图上下文
+    /// @return 可呈现的设置页元素
+    fn settings_element(&self, cx: &mut Context<Self>) -> AnyElement {
+        let settings = &self.root.settings;
+        let localizer = crate::Localizer::new(settings.locale);
+        let language = match settings.locale {
+            Locale::ZhCn => localizer.text(StringKey::SimplifiedChinese),
+            Locale::EnUs => localizer.text(StringKey::English),
+        };
+        let theme = match settings.theme {
+            ThemeMode::System => localizer.text(StringKey::SystemTheme),
+            ThemeMode::Light => localizer.text(StringKey::LightTheme),
+            ThemeMode::Dark => localizer.text(StringKey::DarkTheme),
+        };
+        let auto_paste_label = if settings.auto_paste_enabled {
+            localizer.text(StringKey::DisableAutoPaste)
+        } else {
+            localizer.text(StringKey::EnableAutoPaste)
+        };
+        let pause_label = if settings.capture_paused {
+            localizer.text(StringKey::ResumeCapture)
+        } else {
+            localizer.text(StringKey::PauseCapture)
+        };
+        let motion_label = if settings.reduced_motion {
+            localizer.text(StringKey::DisableReducedMotion)
+        } else {
+            localizer.text(StringKey::EnableReducedMotion)
+        };
+        div()
+            .size_full()
+            .when(settings.visible, |root| {
+                root.flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .bg(rgb(0xF4F5F7))
+                    .text_color(rgb(0x1D2025))
+                    .child(localizer.text(StringKey::Settings))
+                    .child(format!(
+                        "{}: {}; {}: {}",
+                        localizer.text(StringKey::Language),
+                        language,
+                        localizer.text(StringKey::Theme),
+                        theme
+                    ))
+                    .child(self.settings_button(
+                        "settings-auto-paste",
+                        auto_paste_label.into(),
+                        TrayCommand::SetAutoPaste {
+                            enabled: !settings.auto_paste_enabled,
+                        },
+                        cx,
+                    ))
+                    .child(self.settings_button(
+                        "settings-pause-capture",
+                        pause_label.into(),
+                        TrayCommand::PauseCapture,
+                        cx,
+                    ))
+                    .child(self.settings_button(
+                        "settings-motion",
+                        motion_label.into(),
+                        TrayCommand::SetReducedMotion {
+                            enabled: !settings.reduced_motion,
+                        },
+                        cx,
+                    ))
+                    .child(self.settings_button(
+                        "settings-theme-system",
+                        localizer.text(StringKey::SystemTheme).into(),
+                        TrayCommand::SetTheme(ThemeMode::System),
+                        cx,
+                    ))
+                    .child(self.settings_button(
+                        "settings-theme-light",
+                        localizer.text(StringKey::LightTheme).into(),
+                        TrayCommand::SetTheme(ThemeMode::Light),
+                        cx,
+                    ))
+                    .child(self.settings_button(
+                        "settings-theme-dark",
+                        localizer.text(StringKey::DarkTheme).into(),
+                        TrayCommand::SetTheme(ThemeMode::Dark),
+                        cx,
+                    ))
+                    .child(self.settings_button(
+                        "settings-locale-zh",
+                        localizer.text(StringKey::SimplifiedChinese).into(),
+                        TrayCommand::SetLocale(Locale::ZhCn),
+                        cx,
+                    ))
+                    .child(self.settings_button(
+                        "settings-locale-en",
+                        localizer.text(StringKey::English).into(),
+                        TrayCommand::SetLocale(Locale::EnUs),
+                        cx,
+                    ))
+            })
+            .into_any_element()
+    }
+
     /// 构造快速选择器的 GPUI 元素，并为列表条目绑定点击行为
     ///
     /// @param cx 当前视图上下文
@@ -767,6 +911,13 @@ impl NativeResidentView {
             self.processed_events += 1;
         }
 
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        for _ in lumaclip_application::wayland::native::drain_portal_pressed_event_count() {
+            self.runtime
+                .dispatch(ResidentEvent::Input(ShellInput::GlobalHotkey));
+            self.processed_events += 1;
+        }
+
         #[cfg(feature = "native-tray")]
         for command in NativeTray::poll_commands() {
             self.runtime.dispatch(ResidentEvent::Tray(command));
@@ -803,7 +954,7 @@ impl Render for NativeResidentView {
         let content = match self.root.surface {
             UiSurface::QuickPicker => self.quick_picker_element(cx),
             UiSurface::Library => self.library_element(cx),
-            UiSurface::Settings => self.root.settings.element(),
+            UiSurface::Settings => self.settings_element(cx),
         };
         div()
             .size_full()
