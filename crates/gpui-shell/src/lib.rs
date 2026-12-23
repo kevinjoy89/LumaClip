@@ -3,8 +3,9 @@
 mod ui;
 
 pub use ui::{
-    ColorScheme, FocusTarget, KeyInput, Locale, Localizer, MotionPolicy, PickerAction,
-    PointerInput, QuickPickerState, SemanticNode, StringKey, ThemeMode, UiState, VisualTokens,
+    ColorScheme, FocusTarget, KeyInput, LibraryState, Locale, Localizer, MotionPolicy,
+    PickerAction, PointerInput, QuickPickerState, SemanticNode, StringKey, ThemeMode, UiState,
+    VisualTokens,
 };
 
 use clipboard_domain::{UiCommand, UiEvent};
@@ -14,7 +15,7 @@ use lumaclip_application::{ApplicationService, PlatformCapabilities};
 ///
 /// @author LumaClip Contributors
 /// @since 2026-12-22
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ShellInput {
     /// 全局快捷键输入
     GlobalHotkey,
@@ -24,6 +25,8 @@ pub enum ShellInput {
     Key(KeyInput),
     /// 快速选择器中的鼠标输入
     Pointer(PointerInput),
+    /// 搜索框一次提交的文本输入
+    TextInput(String),
 }
 
 /// 托盘菜单发出的常驻操作
@@ -34,10 +37,18 @@ pub enum ShellInput {
 pub enum TrayCommand {
     /// 打开快速选择器
     OpenHistory,
+    /// 打开完整 Library 页面
+    OpenLibrary,
     /// 切换暂停采集状态
     PauseCapture,
     /// 打开设置界面
     OpenSettings,
+    /// 请求清空全部历史并显示确认状态
+    RequestClearAll,
+    /// 确认清空全部历史
+    ConfirmClearAll,
+    /// 取消清空全部历史
+    CancelClearAll,
     /// 退出常驻进程
     Quit,
 }
@@ -58,12 +69,16 @@ pub struct ShellView {
     pub quick_picker_empty: bool,
     /// 设置界面是否可见
     pub settings_visible: bool,
+    /// Library 页面是否可见
+    pub library_visible: bool,
     /// 当前是否暂停采集
     pub capture_paused: bool,
     /// 当前平台能力状态
     pub capabilities: PlatformCapabilities,
     /// 视觉、焦点、语义和列表交互状态
     pub ui: UiState,
+    /// Library 页面状态
+    pub library: LibraryState,
 }
 
 /// GPUI 常驻壳的状态边界
@@ -75,6 +90,7 @@ pub struct ShellView {
 pub struct GpuiResidentShell {
     service: ApplicationService,
     view: ShellView,
+    hotkey_registered: bool,
 }
 
 impl GpuiResidentShell {
@@ -91,10 +107,13 @@ impl GpuiResidentShell {
                 quick_picker_visible: false,
                 quick_picker_empty: true,
                 settings_visible: false,
+                library_visible: false,
                 capture_paused: false,
                 capabilities,
                 ui: UiState::default(),
+                library: LibraryState::default(),
             },
+            hotkey_registered: false,
         }
     }
 
@@ -140,9 +159,21 @@ impl GpuiResidentShell {
     pub fn handle_input(&mut self, input: ShellInput) -> Vec<UiEvent> {
         match input {
             ShellInput::GlobalHotkey => {
+                if !self.hotkey_registered {
+                    let registration = self.service.register_global_hotkey("CmdOrCtrl+Shift+V");
+                    if registration
+                        .iter()
+                        .any(|event| matches!(event, UiEvent::Error { .. }))
+                    {
+                        self.apply_events(&registration);
+                        return registration;
+                    }
+                    self.hotkey_registered = true;
+                }
                 let was_visible = self.view.quick_picker_visible;
                 self.view.quick_picker_visible = true;
                 self.view.settings_visible = false;
+                self.view.library_visible = false;
                 if was_visible {
                     Vec::new()
                 } else {
@@ -172,6 +203,19 @@ impl GpuiResidentShell {
             }
             ShellInput::Key(key) => self.handle_picker_key(key),
             ShellInput::Pointer(pointer) => self.handle_picker_pointer(pointer),
+            ShellInput::TextInput(text) => {
+                self.view.library.set_search_text(text.clone());
+                let events =
+                    self.service
+                        .handle(UiCommand::Search(clipboard_domain::SearchQuery {
+                            text,
+                            offset: 0,
+                            limit: 100,
+                            include_pinned: true,
+                        }));
+                self.apply_events(&events);
+                events
+            }
         }
     }
 
@@ -231,6 +275,7 @@ impl GpuiResidentShell {
                 let was_visible = self.view.quick_picker_visible;
                 self.view.quick_picker_visible = true;
                 self.view.settings_visible = false;
+                self.view.library_visible = false;
                 if was_visible {
                     Vec::new()
                 } else {
@@ -248,6 +293,21 @@ impl GpuiResidentShell {
                     events
                 }
             }
+            TrayCommand::OpenLibrary => {
+                self.view.library_visible = true;
+                self.view.quick_picker_visible = false;
+                self.view.settings_visible = false;
+                let events =
+                    self.service
+                        .handle(UiCommand::Search(clipboard_domain::SearchQuery {
+                            text: self.view.library.search_text.clone(),
+                            offset: 0,
+                            limit: 100,
+                            include_pinned: true,
+                        }));
+                self.apply_events(&events);
+                events
+            }
             TrayCommand::PauseCapture => {
                 let events = self.service.handle(UiCommand::PauseCapture {
                     paused: !self.view.capture_paused,
@@ -258,12 +318,29 @@ impl GpuiResidentShell {
             TrayCommand::OpenSettings => {
                 self.view.settings_visible = true;
                 self.view.quick_picker_visible = false;
+                self.view.library_visible = false;
                 Vec::new()
+            }
+            TrayCommand::RequestClearAll => {
+                let events = self.service.handle(UiCommand::ClearAll);
+                self.apply_events(&events);
+                events
+            }
+            TrayCommand::ConfirmClearAll => {
+                let events = self.service.handle(UiCommand::ConfirmClearAll);
+                self.apply_events(&events);
+                events
+            }
+            TrayCommand::CancelClearAll => {
+                let events = self.service.handle(UiCommand::CancelClearAll);
+                self.apply_events(&events);
+                events
             }
             TrayCommand::Quit => {
                 self.view.running = false;
                 self.view.quick_picker_visible = false;
                 self.view.settings_visible = false;
+                self.view.library_visible = false;
                 Vec::new()
             }
         }
@@ -281,6 +358,7 @@ impl GpuiResidentShell {
                 self.view.quick_picker_empty = page.items.is_empty();
             }
             self.view.ui.apply_event(event);
+            self.view.library.apply_event(event);
         }
     }
 }
@@ -379,6 +457,54 @@ mod tests {
     }
 
     #[test]
+    fn library_search_input_updates_shared_results_and_text() {
+        let record = test_ui_record(4, "editor result");
+        let service = ApplicationService::new(
+            FakeHistory::with_page(SearchPage {
+                total: 1,
+                items: vec![record.clone()],
+                next_offset: None,
+            }),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::TextInput("editor".into()));
+
+        assert!(shell.view().library_visible);
+        assert_eq!(shell.view().library.search_text, "editor");
+        assert_eq!(shell.view().library.results, vec![record]);
+    }
+
+    #[test]
+    fn clear_all_requires_explicit_confirmation_in_library() {
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        assert_eq!(
+            shell.handle_tray(TrayCommand::RequestClearAll),
+            vec![UiEvent::ClearAllConfirmationRequired]
+        );
+        assert!(shell.view().library.clear_all_confirmation_pending);
+
+        assert_eq!(
+            shell.handle_tray(TrayCommand::CancelClearAll),
+            vec![UiEvent::ClearAllConfirmationCancelled]
+        );
+        assert!(!shell.view().library.clear_all_confirmation_pending);
+    }
+
+    #[test]
     fn luma_clip_tokens_resolve_system_light_and_dark_themes() {
         let light = VisualTokens::for_theme(ThemeMode::Light);
         let dark = VisualTokens::for_theme(ThemeMode::Dark);
@@ -473,6 +599,11 @@ mod tests {
         assert!(semantic.description.contains("文本"));
     }
 
+    /// 创建 UI 测试使用的普通文本条目
+    ///
+    /// @param id 条目标识
+    /// @param preview 条目预览文本
+    /// @return 可用于 UI 状态测试的条目
     fn test_ui_record(id: i64, preview: &str) -> ClipRecord {
         ClipRecord {
             id,

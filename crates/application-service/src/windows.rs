@@ -1,5 +1,7 @@
-use super::{ApplicationService, ClipboardObservation, ClipboardPort, PortError};
-use clipboard_domain::{ClipRecord, PasteMode, SourceApp, UiEvent};
+use super::{
+    ApplicationService, ClipboardObservation, ClipboardPort, ClipboardRepresentations, PortError,
+};
+use clipboard_domain::{ClipRecord, PasteMode, SensitiveState, SourceApp, UiEvent};
 
 /// Windows 剪切板观察到的一次文本快照
 ///
@@ -15,6 +17,10 @@ pub struct WindowsClipboardSnapshot {
     pub plain_text: Option<String>,
     /// 产生此次变化的来源应用
     pub source_app: Option<SourceApp>,
+    /// 同次观察中可用的全部内容表示
+    pub representations: ClipboardRepresentations,
+    /// 平台识别出的敏感状态
+    pub sensitive: SensitiveState,
     /// 观察到变化时的时间戳
     pub observed_at_ms: i64,
 }
@@ -33,10 +39,13 @@ impl WindowsClipboardSnapshot {
         source_app: Option<SourceApp>,
         observed_at_ms: i64,
     ) -> Self {
+        let plain_text = plain_text.into();
         Self {
             sequence,
-            plain_text: Some(plain_text.into()),
+            plain_text: Some(plain_text.clone()),
             source_app,
+            representations: ClipboardRepresentations::from_plain_text(plain_text),
+            sensitive: SensitiveState::Normal,
             observed_at_ms,
         }
     }
@@ -52,6 +61,33 @@ impl WindowsClipboardSnapshot {
             sequence,
             plain_text: None,
             source_app,
+            representations: ClipboardRepresentations::default(),
+            sensitive: SensitiveState::Normal,
+            observed_at_ms,
+        }
+    }
+
+    /// 创建包含多表示和敏感状态的 Windows 快照
+    ///
+    /// @param sequence 剪切板变化序号
+    /// @param representations 可用内容表示
+    /// @param source_app 来源应用元数据
+    /// @param observed_at_ms 观察时间戳
+    /// @param sensitive 平台识别出的敏感状态
+    /// @return 可交给 Windows 采集循环的快照
+    pub fn with_representations(
+        sequence: u64,
+        representations: ClipboardRepresentations,
+        source_app: Option<SourceApp>,
+        observed_at_ms: i64,
+        sensitive: SensitiveState,
+    ) -> Self {
+        Self {
+            sequence,
+            plain_text: representations.plain_text().map(str::to_owned),
+            source_app,
+            representations,
+            sensitive,
             observed_at_ms,
         }
     }
@@ -75,6 +111,28 @@ pub trait WindowsClipboardApi: Send {
     /// @param text 要写入的纯文本
     /// @throws PortError 平台 API 写入失败时返回
     fn write_text(&mut self, text: &str) -> Result<(), PortError>;
+
+    /// 写入剪切板中的全部可用表示
+    ///
+    /// 默认实现回退到纯文本，原生集成可覆盖以保留 HTML、图片和文件表示
+    ///
+    /// @param representations 要写回的表示集合
+    /// @param _mode 写回模式
+    /// @throws PortError 平台 API 写入失败时返回
+    fn write_representations(
+        &mut self,
+        representations: &ClipboardRepresentations,
+        _mode: PasteMode,
+    ) -> Result<(), PortError> {
+        let text = representations
+            .plain_text()
+            .map(str::to_owned)
+            .or_else(|| representations.preview_source())
+            .ok_or_else(|| {
+                PortError::new("plain_text_unavailable", "剪切板表示中没有可写回的纯文本")
+            })?;
+        self.write_text(&text)
+    }
 }
 
 /// Windows 文本剪切板端口适配器
@@ -130,6 +188,18 @@ where
             PasteMode::Default | PasteMode::PlainText => self.api.write_text(text),
         }
     }
+
+    fn write_representations(
+        &mut self,
+        record: &ClipRecord,
+        representations: &ClipboardRepresentations,
+        mode: PasteMode,
+    ) -> Result<(), PortError> {
+        if representations.is_empty() {
+            return self.write(record, mode);
+        }
+        self.api.write_representations(representations, mode)
+    }
 }
 
 /// Windows 文本采集循环
@@ -169,14 +239,22 @@ where
             return Ok(Vec::new());
         }
         self.last_sequence = Some(snapshot.sequence);
-        let Some(plain_text) = snapshot.plain_text else {
-            return Ok(Vec::new());
+        let representations = if snapshot.representations.is_empty() {
+            match snapshot.plain_text {
+                Some(plain_text) => ClipboardRepresentations::from_plain_text(plain_text),
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            snapshot.representations
         };
-        Ok(service.capture(ClipboardObservation::new(
-            plain_text,
-            snapshot.source_app,
-            snapshot.observed_at_ms,
-        )))
+        Ok(service.capture(
+            ClipboardObservation::with_representations_and_sensitive_state(
+                representations,
+                snapshot.source_app,
+                snapshot.observed_at_ms,
+                snapshot.sensitive,
+            ),
+        ))
     }
 
     /// 返回已消费的最后变化序号

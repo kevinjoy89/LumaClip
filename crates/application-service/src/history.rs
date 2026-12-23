@@ -384,9 +384,7 @@ impl PersistentHistory {
                 PortError::new("history_write_failed", format!("创建历史目录失败: {error}"))
             })?;
         }
-        fs::write(&self.path, encoded).map_err(|error| {
-            PortError::new("history_write_failed", format!("写入历史文件失败: {error}"))
-        })?;
+        atomic_write(&self.path, encoded, "写入历史文件失败")?;
         self.persist_representations()
     }
 
@@ -411,9 +409,7 @@ impl PersistentHistory {
                 PortError::new("history_write_failed", format!("创建表示目录失败: {error}"))
             })?;
         }
-        fs::write(path, encoded).map_err(|error| {
-            PortError::new("history_write_failed", format!("写入表示失败: {error}"))
-        })
+        atomic_write(&path, encoded, "写入表示失败")
     }
 
     /// 将来源应用忽略规则写入独立的本地文件
@@ -439,10 +435,29 @@ impl PersistentHistory {
                 )
             })?;
         }
-        fs::write(path, encoded).map_err(|error| {
-            PortError::new("history_write_failed", format!("写入忽略规则失败: {error}"))
-        })
+        atomic_write(&path, encoded, "写入忽略规则失败")
     }
+}
+
+/// 通过同目录临时文件和原子替换写入持久化内容
+///
+/// 同目录替换避免进程中断时留下半截主文件；临时文件名包含进程和时间，避免并行实例互相覆盖。
+///
+/// @param path 目标文件路径
+/// @param contents 待写入内容
+/// @param context 面向用户的错误上下文
+/// @return 写入并替换成功时返回 `Ok(())`
+/// @throws PortError 文件系统写入或替换失败时返回
+fn atomic_write(path: &Path, contents: String, context: &str) -> Result<(), PortError> {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temporary = path.with_extension(format!("tmp.{}.{}", std::process::id(), stamp));
+    fs::write(&temporary, contents)
+        .map_err(|error| PortError::new("history_write_failed", format!("{context}: {error}")))?;
+    fs::rename(&temporary, path)
+        .map_err(|error| PortError::new("history_write_failed", format!("{context}: {error}")))
 }
 
 impl HistoryPort for PersistentHistory {
@@ -463,10 +478,9 @@ impl HistoryPort for PersistentHistory {
             })
             .collect::<Vec<_>>();
         matches.sort_by(|(left_score, left), (right_score, right)| {
-            right
-                .pinned
-                .cmp(&left.pinned)
-                .then_with(|| right_score.cmp(left_score))
+            right_score
+                .cmp(left_score)
+                .then_with(|| right.pinned.cmp(&left.pinned))
                 .then_with(|| compare_recent(left, right))
         });
 
@@ -572,11 +586,12 @@ impl HistoryPort for PersistentHistory {
         &mut self,
         observation: &ClipboardObservation,
     ) -> Result<CaptureResult, PortError> {
+        let source_app = super::normalize_source_app(observation.source_app.clone());
         if (observation.plain_text.is_empty() && observation.representations.as_slice().is_empty())
             || observation.sensitive != SensitiveState::Normal
             || super::contains_sensitive_marker(&observation.plain_text)
             || super::contains_sensitive_representation(&observation.representations)
-            || observation.source_app.as_ref().is_some_and(|source| {
+            || source_app.as_ref().is_some_and(|source| {
                 self.ignored_source_apps
                     .iter()
                     .any(|name| name == &source.process_name.trim().to_lowercase())
@@ -608,7 +623,7 @@ impl HistoryPort for PersistentHistory {
             record.created_at_ms = observation.observed_at_ms;
             record.preview =
                 representation_preview(&observation.representations, &observation.plain_text);
-            record.source_app = observation.source_app.clone();
+            record.source_app = source_app.clone();
             let updated = record.clone();
             self.representations
                 .insert(record.id, observation.representations.clone());
@@ -623,7 +638,7 @@ impl HistoryPort for PersistentHistory {
             preview: representation_preview(&observation.representations, &observation.plain_text),
             plain_text: (!observation.plain_text.is_empty())
                 .then(|| observation.plain_text.clone()),
-            source_app: observation.source_app.clone(),
+            source_app,
             created_at_ms: observation.observed_at_ms,
             last_used_at_ms: None,
             pinned: false,
@@ -1463,7 +1478,7 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// 相关性应优先于最近时间，固定项应排在普通项之前
+    /// 相关性应优先于固定状态和最近时间
     #[test]
     fn search_prioritizes_relevance_then_pinned_then_recent() {
         let path = test_path();
@@ -1486,7 +1501,7 @@ mod tests {
 
         assert_eq!(
             page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
-            [1, 2]
+            [2, 1]
         );
         let _ = std::fs::remove_file(path);
     }
