@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "LumaClip application service and external capability ports"
 
+[features]
+default = []
+native-hotkey = ["dep:global-hotkey"]
+
 [dependencies]
 clipboard-domain = { path = "../clipboard-domain" }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+global-hotkey = { version = "=0.6.2", optional = true }
