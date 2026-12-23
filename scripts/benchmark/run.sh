@@ -13,14 +13,14 @@ echo "benchmark.samples=$sample_count"
 
 # 先编译测试二进制，再测运行阶段，避免把首次构建时间混入搜索指标。
 CARGO_TARGET_DIR="$target_dir" cargo test -p lumaclip-application \
-  history::tests::search_handles_10k_deterministic_fixture --no-run >/dev/null
+  history::tests::search_handles_10k_deterministic_fixture --no-run --locked >/dev/null
 
 for ((sample = 1; sample <= sample_count; sample++)); do
   echo "benchmark.sample=$sample"
   output_file="$(mktemp "${TMPDIR:-/tmp}/lumaclip-benchmark.XXXXXX")"
   started_ns="$(date +%s%N)"
   if CARGO_TARGET_DIR="$target_dir" cargo test -p lumaclip-application \
-    history::tests::search_handles_10k_deterministic_fixture -- --nocapture >"$output_file" 2>&1; then
+    history::tests::search_handles_10k_deterministic_fixture --locked -- --nocapture >"$output_file" 2>&1; then
     finished_ns="$(date +%s%N)"
     elapsed_ms="$(( (finished_ns - started_ns) / 1000000 ))"
     echo "benchmark.search_10k_ms=$elapsed_ms"

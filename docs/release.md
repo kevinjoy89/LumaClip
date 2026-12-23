@@ -6,9 +6,9 @@
 
 ```text
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-cargo build --workspace --all-features
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo build --workspace --all-features --locked
 ```
 
 ## 发布产物
@@ -24,7 +24,7 @@ $env:LUMACLIP_VERSION = "0.1.0"
 ./scripts/release/package.ps1
 ```
 
-脚本要求 release 构建产物中存在 `lumaclip` 或 `lumaclip.exe`，找不到可执行文件会失败，不会生成伪安装包。GitHub Actions 的 `Release artifacts` workflow 在版本 tag 或手动触发时为三种 CI 系统分别生成归档。安装验证必须从干净目录解压，运行 `bin/lumaclip --version`，然后移除解压目录即可完成卸载。
+脚本要求 release 构建产物中存在 `lumaclip-native` 或 `lumaclip-native.exe`，找不到可执行文件会失败，不会生成伪安装包；CI seam 的 `lumaclip` 不会进入发布包。每个归档旁边都会生成同名 `.sha256` 校验文件。Linux 归档还包含 `share/applications/org.lumaclip.LumaClip.desktop`，供安装时注册 XDG host app。GitHub Actions 的 `Release artifacts` workflow 在版本 tag 或手动触发时为三种 CI 系统分别生成归档。安装验证必须从干净目录解压，运行 `bin/lumaclip-native --version`，然后移除解压目录即可完成卸载。
 
 ## 性能检查
 
