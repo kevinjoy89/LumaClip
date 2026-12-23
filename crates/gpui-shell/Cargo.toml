@@ -5,6 +5,22 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "LumaClip GPUI resident shell state boundary"
 
+[features]
+default = []
+native-gpui = [
+    "dep:gpui",
+    "dep:gpui_platform",
+    "gpui_platform/multithreaded",
+    "gpui_platform/runtime_shaders",
+]
+
 [dependencies]
 clipboard-domain = { path = "../clipboard-domain" }
 lumaclip-application = { path = "../application-service" }
+gpui = { version = "=0.3.0", default-features = false, optional = true }
+gpui_platform = { version = "=0.3.0", default-features = false, optional = true }
+
+[[bin]]
+name = "lumaclip-native"
+path = "src/bin/lumaclip_native.rs"
+required-features = ["native-gpui"]

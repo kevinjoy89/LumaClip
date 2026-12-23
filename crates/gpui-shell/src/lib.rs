@@ -2,6 +2,12 @@
 
 mod ui;
 
+#[cfg(feature = "native-gpui")]
+mod native;
+
+#[cfg(feature = "native-gpui")]
+pub use native::{run_native, QuickPickerRoot};
+
 pub use ui::{
     ColorScheme, FocusTarget, KeyInput, LibraryState, Locale, Localizer, MotionPolicy,
     PickerAction, PointerInput, QuickPickerState, SemanticNode, StringKey, ThemeMode, UiState,
