@@ -1072,15 +1072,16 @@ fn encode_sensitive_state(value: SensitiveState) -> i64 {
         SensitiveState::PendingReview => 2,
     }
 }
-fn sqlite_representation(
-    value: &ClipboardRepresentation,
-) -> (
+
+type SqliteRepresentation = (
     &'static str,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<Vec<u8>>,
-) {
+);
+
+fn sqlite_representation(value: &ClipboardRepresentation) -> SqliteRepresentation {
     match value {
         ClipboardRepresentation::PlainText(text) => {
             ("plain", None, None, None, Some(text.as_bytes().to_vec()))
