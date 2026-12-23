@@ -1540,10 +1540,7 @@ mod tests {
         assert!(!page.items.is_empty());
         assert!(page.next_offset.is_some());
         let elapsed = started.elapsed();
-        eprintln!(
-            "benchmark.search_10k_ms={}",
-            elapsed.as_secs_f64() * 1_000.0
-        );
+        eprintln!("test.search_10k_ms={}", elapsed.as_secs_f64() * 1_000.0);
         assert!(elapsed < Duration::from_secs(2));
         let _ = std::fs::remove_file(path);
     }

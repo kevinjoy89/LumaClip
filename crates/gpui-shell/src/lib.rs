@@ -528,7 +528,8 @@ mod tests {
     use super::*;
     use clipboard_domain::{ClipKind, ClipRecord, SearchPage, SensitiveState, SourceApp};
     use lumaclip_application::fakes::{
-        FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeHistory,
+        FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeGlobalHotkey,
+        FakeHistory,
     };
 
     #[test]
@@ -539,7 +540,8 @@ mod tests {
             FakeForeground::default(),
             FakeAutoPaste::default(),
             FakeCapabilities::available(),
-        );
+        )
+        .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
 
         shell.handle_input(ShellInput::GlobalHotkey);
@@ -557,7 +559,8 @@ mod tests {
             FakeForeground::default(),
             FakeAutoPaste::default(),
             FakeCapabilities::available(),
-        );
+        )
+        .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
         shell.handle_input(ShellInput::GlobalHotkey);
 
@@ -576,7 +579,8 @@ mod tests {
             FakeForeground::default(),
             FakeAutoPaste::default(),
             FakeCapabilities::available(),
-        );
+        )
+        .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
 
         let events = shell.handle_tray(TrayCommand::PauseCapture);
@@ -595,7 +599,8 @@ mod tests {
             FakeForeground::default(),
             FakeAutoPaste::default(),
             FakeCapabilities::available(),
-        );
+        )
+        .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
 
         shell.handle_tray(TrayCommand::OpenSettings);
@@ -754,7 +759,8 @@ mod tests {
             FakeForeground::default(),
             FakeAutoPaste::default(),
             FakeCapabilities::available(),
-        );
+        )
+        .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
         shell.handle_input(ShellInput::GlobalHotkey);
         shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
@@ -779,7 +785,8 @@ mod tests {
             FakeForeground::default(),
             FakeAutoPaste::default(),
             FakeCapabilities::available(),
-        );
+        )
+        .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
         shell.handle_input(ShellInput::GlobalHotkey);
         shell.handle_input(ShellInput::Pointer(PointerInput::SelectResult { index: 0 }));

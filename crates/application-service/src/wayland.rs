@@ -743,7 +743,7 @@ pub mod native {
         }
 
         fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
-            write("wl-copy", &["--foreground"], text)
+            write("wl-copy", &[], text)
         }
     }
 

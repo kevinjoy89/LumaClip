@@ -4,8 +4,9 @@
 //! 边界。真实桌面集成只需要把同样的 `ResidentEvent` 投递给 `ResidentRuntimeHandle`。
 
 use lumaclip_application::{
-    fakes::FakeAutoPaste, fakes::FakeCapabilities, fakes::FakeClipboard, fakes::FakeForeground,
-    history::PersistentHistory, ApplicationService,
+    fakes::{FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground},
+    history::PersistentHistory,
+    ApplicationService, ClipboardPort,
 };
 use lumaclip_gpui_shell::{
     GpuiResidentShell, ResidentEvent, ResidentRuntime, ShellInput, TrayCommand,
@@ -15,6 +16,19 @@ use std::path::PathBuf;
 use std::thread;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(argument) = std::env::args().nth(1) {
+        match argument.as_str() {
+            "--version" | "-V" => {
+                println!("LumaClip {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            "--help" | "-h" => {
+                println!("LumaClip resident shell\n\nstdin commands: open, library, search <text>, pause, settings, clear, confirm, cancel, hotkey, escape, quit");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let history_path = std::env::var_os("LUMACLIP_HISTORY")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("lumaclip.history"));
@@ -22,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| format!("unable to open history ({}): {}", error.code, error.message))?;
     let service = ApplicationService::new(
         history,
-        FakeClipboard::default(),
+        native_clipboard(),
         FakeForeground::default(),
         FakeAutoPaste::default(),
         FakeCapabilities::available(),
@@ -54,6 +68,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         report.processed_events, report.view.running
     );
     Ok(())
+}
+
+fn native_clipboard() -> Box<dyn ClipboardPort> {
+    #[cfg(windows)]
+    {
+        return Box::new(
+            lumaclip_application::windows::WindowsTextClipboardAdapter::new(
+                lumaclip_application::windows::native::WindowsNativeBoundary::default(),
+            ),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Box::new(lumaclip_application::macos::MacTextClipboardAdapter::new(
+            lumaclip_application::macos::native::MacNativeBoundary::default(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Box::new(
+                lumaclip_application::wayland::WaylandTextClipboardAdapter::new(
+                    lumaclip_application::wayland::native::WaylandNativeBoundary::default(),
+                ),
+            );
+        }
+        return Box::new(lumaclip_application::x11::X11TextClipboardAdapter::new(
+            lumaclip_application::x11::native::X11NativeBoundary::default(),
+        ));
+    }
+    #[allow(unreachable_code)]
+    Box::new(FakeClipboard::default())
 }
 
 fn parse_event(line: &str) -> Option<ResidentEvent> {

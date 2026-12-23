@@ -727,6 +727,24 @@ pub trait ClipboardPort: Send {
     }
 }
 
+impl<T> ClipboardPort for Box<T>
+where
+    T: ClipboardPort + ?Sized,
+{
+    fn write(&mut self, record: &ClipRecord, mode: PasteMode) -> Result<(), PortError> {
+        (**self).write(record, mode)
+    }
+
+    fn write_representations(
+        &mut self,
+        record: &ClipRecord,
+        representations: &ClipboardRepresentations,
+        mode: PasteMode,
+    ) -> Result<(), PortError> {
+        (**self).write_representations(record, representations, mode)
+    }
+}
+
 /// 提供自动粘贴能力的外部端口
 ///
 /// @author LumaClip Contributors
@@ -943,7 +961,7 @@ impl ThumbnailPort for NonBlockingThumbnailScheduler {
     }
 }
 
-/// 不执行任何动作的快捷键端口
+/// 未接入桌面快捷键后端时明确报告不可用
 ///
 /// @author LumaClip Contributors
 /// @since 2026-12-23
@@ -952,7 +970,10 @@ struct NoopGlobalHotkey;
 
 impl GlobalHotkeyPort for NoopGlobalHotkey {
     fn register(&mut self, _shortcut: &str) -> Result<(), PortError> {
-        Ok(())
+        Err(PortError::new(
+            "hotkey_unavailable",
+            "当前进程未接入系统全局快捷键后端",
+        ))
     }
 }
 

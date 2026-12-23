@@ -2,10 +2,10 @@
 
 `lumaclip-gpui-shell` 暴露 `ResidentRuntime` 和 `ResidentRuntimeHandle` 作为单一事件边界：GPUI 窗口、系统托盘、全局快捷键和剪切板监听线程都向 `ResidentRuntimeHandle` 投递 `ResidentEvent`，由一个事件循环顺序驱动 `GpuiResidentShell` 和 `ApplicationService`。
 
-仓库同时提供 `lumaclip-shell` 可执行程序。它用 stdin 模拟平台事件源，便于在没有桌面会话或 GPUI 依赖的 CI 环境中验证常驻生命周期：
+仓库同时提供 `lumaclip` 可执行程序。它用 stdin 模拟平台事件源，便于在没有桌面会话或 GPUI 依赖的 CI 环境中验证常驻生命周期：
 
 ```text
-printf 'library\nsearch hello\nquit\n' | cargo run -p lumaclip-gpui-shell --bin lumaclip-shell
+printf 'library\nsearch hello\nquit\n' | cargo run -p lumaclip-gpui-shell --bin lumaclip
 ```
 
 可用命令包括 `open`、`library`、`search <text>`、`pause`、`settings`、`clear`、`confirm`、`cancel`、`hotkey`、`escape` 和 `quit`。历史文件路径可通过 `LUMACLIP_HISTORY` 指定。
