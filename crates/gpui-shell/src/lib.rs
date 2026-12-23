@@ -10,6 +10,7 @@ pub use ui::{
 
 use clipboard_domain::{UiCommand, UiEvent};
 use lumaclip_application::{ApplicationService, PlatformCapabilities};
+use std::sync::mpsc::{self, Receiver, Sender};
 
 /// 常驻壳接收的输入事件
 ///
@@ -79,6 +80,130 @@ pub struct ShellView {
     pub ui: UiState,
     /// Library 页面状态
     pub library: LibraryState,
+}
+
+/// 常驻进程事件循环接收的外部事件
+///
+/// 原生 GPUI、托盘和平台监听器只负责把事件投递到这个边界，业务行为仍由壳和应用服务完成。
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResidentEvent {
+    /// 来自键盘或平台快捷键的输入
+    Input(ShellInput),
+    /// 来自系统托盘的命令
+    Tray(TrayCommand),
+    /// 来自后台采集线程的应用服务事件
+    Service(UiEvent),
+}
+
+/// 常驻事件循环的发送端
+///
+/// 该句柄可以安全地克隆给 GPUI、托盘和剪切板监听线程。
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone)]
+pub struct ResidentRuntimeHandle {
+    sender: Sender<ResidentEvent>,
+}
+
+impl ResidentRuntimeHandle {
+    /// 投递一个常驻事件
+    ///
+    /// @param event 待处理事件
+    /// @return 投递成功时返回 `Ok(())`，运行时已关闭时返回错误
+    pub fn send(&self, event: ResidentEvent) -> Result<(), ResidentRuntimeError> {
+        self.sender
+            .send(event)
+            .map_err(|_| ResidentRuntimeError::Closed)
+    }
+}
+
+/// 常驻事件循环的稳定错误
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentRuntimeError {
+    /// 运行时接收端已经关闭
+    Closed,
+}
+
+/// 常驻事件循环退出后的可观察结果
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResidentRuntimeReport {
+    /// 运行时实际处理的事件数量
+    pub processed_events: usize,
+    /// 退出时的壳状态快照
+    pub view: ShellView,
+}
+
+/// GPUI、托盘与平台监听器共用的常驻事件循环
+///
+/// 该类型不直接依赖操作系统 API；各平台集成通过 `ResidentRuntimeHandle` 投递事件。
+/// 在接入真实 GPUI `Application` 时，事件循环仍可作为业务 seam，避免 UI 线程直接访问应用服务端口。
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub struct ResidentRuntime {
+    shell: GpuiResidentShell,
+    receiver: Receiver<ResidentEvent>,
+}
+
+impl ResidentRuntime {
+    /// 创建常驻事件循环及其发送端
+    ///
+    /// @param shell 已组装的常驻壳
+    /// @return 事件循环和可克隆的发送端
+    pub fn channel(shell: GpuiResidentShell) -> (Self, ResidentRuntimeHandle) {
+        let (sender, receiver) = mpsc::channel();
+        (Self { shell, receiver }, ResidentRuntimeHandle { sender })
+    }
+
+    /// 运行事件循环，直到收到退出托盘命令或通道关闭
+    ///
+    /// @return 退出时的处理统计和壳状态
+    pub fn run(mut self) -> ResidentRuntimeReport {
+        let mut processed_events = 0;
+        while self.shell.view().running {
+            let Ok(event) = self.receiver.recv() else {
+                break;
+            };
+            processed_events += 1;
+            self.dispatch(event);
+        }
+        ResidentRuntimeReport {
+            processed_events,
+            view: self.shell.view().clone(),
+        }
+    }
+
+    /// 同步处理一个事件，不等待通道
+    ///
+    /// @param event 待处理事件
+    /// @return 由事件产生的 UI 事件
+    pub fn dispatch(&mut self, event: ResidentEvent) -> Vec<UiEvent> {
+        match event {
+            ResidentEvent::Input(input) => self.shell.handle_input(input),
+            ResidentEvent::Tray(command) => self.shell.handle_tray(command),
+            ResidentEvent::Service(event) => {
+                self.shell.apply_events(std::slice::from_ref(&event));
+                vec![event]
+            }
+        }
+    }
+
+    /// 读取当前壳状态
+    ///
+    /// @return 当前状态快照
+    pub fn view(&self) -> &ShellView {
+        self.shell.view()
+    }
 }
 
 /// GPUI 常驻壳的状态边界
@@ -502,6 +627,32 @@ mod tests {
             vec![UiEvent::ClearAllConfirmationCancelled]
         );
         assert!(!shell.view().library.clear_all_confirmation_pending);
+    }
+
+    #[test]
+    fn resident_runtime_processes_tray_and_input_events_until_quit() {
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let shell = GpuiResidentShell::new(service);
+        let (runtime, handle) = ResidentRuntime::channel(shell);
+        handle
+            .send(ResidentEvent::Tray(TrayCommand::OpenLibrary))
+            .unwrap();
+        handle
+            .send(ResidentEvent::Input(ShellInput::TextInput("foo".into())))
+            .unwrap();
+        handle.send(ResidentEvent::Tray(TrayCommand::Quit)).unwrap();
+
+        let report = runtime.run();
+
+        assert_eq!(report.processed_events, 3);
+        assert!(!report.view.running);
+        assert!(!report.view.library_visible);
     }
 
     #[test]
