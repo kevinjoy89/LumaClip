@@ -3,19 +3,23 @@
 //! 该二进制使用 stdin 作为平台事件源，验证 GPUI/托盘/剪切板监听器应接入的统一事件
 //! 边界。真实桌面集成只需要把同样的 `ResidentEvent` 投递给 `ResidentRuntimeHandle`。
 
-#[cfg(target_os = "linux")]
-use lumaclip_application::PortError;
 use lumaclip_application::{
     fakes::{FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground},
     history::PersistentHistory,
-    ApplicationService, AutoPastePort, ClipboardPort, ForegroundWindowPort,
+    ApplicationService, AutoPastePort, ClipboardObservationPort, ClipboardPort,
+    ForegroundWindowPort, PortError,
 };
 use lumaclip_gpui_shell::{
     GpuiResidentShell, ResidentEvent, ResidentRuntime, ShellInput, TrayCommand,
 };
 use std::io::{self, BufRead};
 use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread;
+use std::time::Duration;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(argument) = std::env::args().nth(1) {
@@ -61,8 +65,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let shell = GpuiResidentShell::new(service);
     let (runtime, handle) = ResidentRuntime::channel(shell);
+    let capture_handle = handle.clone();
+    let capture_running = Arc::new(AtomicBool::new(true));
+    let capture_running_thread = Arc::clone(&capture_running);
+    let capture_thread = thread::spawn(move || {
+        let mut source = native_observation_source();
+        while capture_running_thread.load(Ordering::Relaxed) {
+            match source.next_observation() {
+                Ok(Some(observation)) => {
+                    if capture_handle
+                        .send(ResidentEvent::Capture(observation))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Err(error) => {
+                    eprintln!(
+                        "clipboard observer unavailable ({}): {}",
+                        error.code, error.message
+                    );
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+    });
     let runtime_thread = thread::spawn(move || runtime.run());
 
+    let mut quit_requested = false;
     for line in io::stdin().lock().lines() {
         let line = line?;
         let Some(event) = parse_event(&line) else {
@@ -73,14 +104,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if line.trim() == "quit" {
+            quit_requested = true;
             break;
         }
     }
+    if !quit_requested {
+        let _ = handle.send(ResidentEvent::Tray(TrayCommand::Quit));
+    }
     drop(handle);
+    capture_running.store(false, Ordering::Relaxed);
 
     let report = runtime_thread
         .join()
         .map_err(|_| "resident runtime thread panicked")?;
+    capture_thread
+        .join()
+        .map_err(|_| "clipboard observer thread panicked")?;
     eprintln!(
         "LumaClip resident runtime stopped after {} events (running={})",
         report.processed_events, report.view.running
@@ -187,6 +226,45 @@ fn native_auto_paste() -> Box<dyn AutoPastePort> {
     }
     #[allow(unreachable_code)]
     Box::new(FakeAutoPaste::default())
+}
+
+fn native_observation_source() -> Box<dyn ClipboardObservationPort> {
+    #[cfg(windows)]
+    {
+        return Box::new(lumaclip_application::windows::WindowsTextCapture::new(
+            lumaclip_application::windows::native::WindowsNativeBoundary::default(),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Box::new(lumaclip_application::macos::MacTextCapture::new(
+            lumaclip_application::macos::native::MacNativeBoundary::default(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Box::new(lumaclip_application::wayland::WaylandTextCapture::new(
+                lumaclip_application::wayland::native::WaylandNativeBoundary::default(),
+            ));
+        }
+        return Box::new(lumaclip_application::x11::X11TextCapture::new(
+            lumaclip_application::x11::native::X11NativeBoundary::default(),
+        ));
+    }
+    #[allow(unreachable_code)]
+    Box::new(IdleObservationSource)
+}
+
+#[derive(Default)]
+struct IdleObservationSource;
+
+impl ClipboardObservationPort for IdleObservationSource {
+    fn next_observation(
+        &mut self,
+    ) -> Result<Option<lumaclip_application::ClipboardObservation>, PortError> {
+        Ok(None)
+    }
 }
 
 #[cfg(target_os = "linux")]

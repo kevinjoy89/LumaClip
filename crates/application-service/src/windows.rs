@@ -1,5 +1,6 @@
 use super::{
-    ApplicationService, ClipboardObservation, ClipboardPort, ClipboardRepresentations, PortError,
+    ApplicationService, ClipboardObservation, ClipboardObservationPort, ClipboardPort,
+    ClipboardRepresentations, PortError,
 };
 use clipboard_domain::{ClipRecord, PasteMode, SensitiveState, SourceApp, UiEvent};
 
@@ -228,26 +229,25 @@ where
         }
     }
 
-    /// 轮询一次剪切板变化并交给应用服务
+    /// 读取一次尚未消费的剪切板变化
     ///
-    /// @param service 应用服务
-    /// @return 应用服务产生的 UI 事件
+    /// @return 尚未消费的剪切板观察结果
     /// @throws PortError 平台观察 API 失败时返回
-    pub fn poll(&mut self, service: &mut ApplicationService) -> Result<Vec<UiEvent>, PortError> {
+    pub fn next_observation(&mut self) -> Result<Option<ClipboardObservation>, PortError> {
         let snapshot = self.adapter.next_change()?;
         if self.last_sequence == Some(snapshot.sequence) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         self.last_sequence = Some(snapshot.sequence);
         let representations = if snapshot.representations.is_empty() {
             match snapshot.plain_text {
                 Some(plain_text) => ClipboardRepresentations::from_plain_text(plain_text),
-                None => return Ok(Vec::new()),
+                None => return Ok(None),
             }
         } else {
             snapshot.representations
         };
-        Ok(service.capture(
+        Ok(Some(
             ClipboardObservation::with_representations_and_sensitive_state(
                 representations,
                 snapshot.source_app,
@@ -255,6 +255,18 @@ where
                 snapshot.sensitive,
             ),
         ))
+    }
+
+    /// 轮询一次剪切板变化并交给应用服务
+    ///
+    /// @param service 应用服务
+    /// @return 应用服务产生的 UI 事件
+    /// @throws PortError 平台观察 API 失败时返回
+    pub fn poll(&mut self, service: &mut ApplicationService) -> Result<Vec<UiEvent>, PortError> {
+        Ok(self
+            .next_observation()?
+            .map(|observation| service.capture(observation))
+            .unwrap_or_default())
     }
 
     /// 返回已消费的最后变化序号
@@ -269,6 +281,15 @@ where
     /// @return 可用于应用服务构造函数的剪切板端口
     pub fn into_clipboard_port(self) -> WindowsTextClipboardAdapter<A> {
         self.adapter
+    }
+}
+
+impl<A> ClipboardObservationPort for WindowsTextCapture<A>
+where
+    A: WindowsClipboardApi,
+{
+    fn next_observation(&mut self) -> Result<Option<ClipboardObservation>, PortError> {
+        self.next_observation()
     }
 }
 

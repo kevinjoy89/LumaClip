@@ -290,6 +290,20 @@ impl ClipboardObservation {
     }
 }
 
+/// 提供后台剪切板观察结果的端口
+///
+/// 平台监听线程只负责读取和去重快照，应用服务仍在常驻事件循环线程中执行敏感过滤、持久化和 UI 事件映射。
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub trait ClipboardObservationPort: Send {
+    /// 读取下一条尚未消费的观察结果
+    ///
+    /// @return 有变化时返回观察结果，没有变化时返回 `None`
+    /// @throws PortError 平台剪切板读取失败时返回
+    fn next_observation(&mut self) -> Result<Option<ClipboardObservation>, PortError>;
+}
+
 /// 处理一次剪切板观察结果后的持久化结果
 ///
 /// @author LumaClip Contributors

@@ -10,4 +10,4 @@ printf 'library\nsearch hello\nquit\n' | cargo run -p lumaclip-gpui-shell --bin 
 
 可用命令包括 `open`、`library`、`search <text>`、`pause`、`settings`、`clear`、`confirm`、`cancel`、`hotkey`、`escape` 和 `quit`。历史文件路径可通过 `LUMACLIP_HISTORY` 指定。
 
-该适配器是可执行的事件循环和测试 seam，不伪装成操作系统原生 GPUI 集成。接入真实桌面版本时，平台代码替换 stdin 事件源，并保留相同的 `ResidentEvent` 合约；当前二进制会选择本机纯文本剪切板、前台窗口和自动粘贴命令适配器（Wayland 对后两者明确降级），但未注册系统全局快捷键。
+该适配器是可执行的事件循环和测试 seam，不伪装成操作系统原生 GPUI 集成。接入真实桌面版本时，平台代码替换 stdin 事件源，并保留相同的 `ResidentEvent` 合约；当前二进制会在后台线程通过 `ClipboardObservationPort` 轮询本机纯文本剪切板，并把变化投递为 `ResidentEvent::Capture`，同时选择前台窗口和自动粘贴命令适配器（Wayland 对后两者明确降级），但未注册系统全局快捷键。

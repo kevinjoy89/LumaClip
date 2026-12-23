@@ -9,7 +9,7 @@ pub use ui::{
 };
 
 use clipboard_domain::{UiCommand, UiEvent};
-use lumaclip_application::{ApplicationService, PlatformCapabilities};
+use lumaclip_application::{ApplicationService, ClipboardObservation, PlatformCapabilities};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 /// 常驻壳接收的输入事件
@@ -100,6 +100,8 @@ pub enum ResidentEvent {
     Tray(TrayCommand),
     /// 来自后台采集线程的应用服务事件
     Service(UiEvent),
+    /// 来自后台剪切板观察线程的原始变化
+    Capture(ClipboardObservation),
 }
 
 /// 常驻事件循环的发送端
@@ -199,6 +201,7 @@ impl ResidentRuntime {
                 self.shell.apply_events(std::slice::from_ref(&event));
                 vec![event]
             }
+            ResidentEvent::Capture(observation) => self.shell.handle_capture(observation),
         }
     }
 
@@ -288,6 +291,16 @@ impl GpuiResidentShell {
     pub fn set_auto_paste_enabled(&mut self, enabled: bool) {
         self.service.set_auto_paste_enabled(enabled);
         self.view.auto_paste_enabled = enabled;
+    }
+
+    /// 处理后台剪切板观察结果并同步服务事件
+    ///
+    /// @param observation 平台观察线程投递的剪切板变化
+    /// @return 应用服务产生的 UI 事件
+    pub fn handle_capture(&mut self, observation: ClipboardObservation) -> Vec<UiEvent> {
+        let events = self.service.capture(observation);
+        self.apply_events(&events);
+        events
     }
 
     /// 处理全局快捷键或选择器键盘输入
@@ -698,6 +711,27 @@ mod tests {
         assert_eq!(report.processed_events, 3);
         assert!(!report.view.running);
         assert!(!report.view.library_visible);
+    }
+
+    #[test]
+    fn resident_runtime_routes_clipboard_observation_through_application_service() {
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let shell = GpuiResidentShell::new(service);
+        let (mut runtime, _) = ResidentRuntime::channel(shell);
+
+        let events = runtime.dispatch(ResidentEvent::Capture(ClipboardObservation::new(
+            "captured from observer",
+            None,
+            1_700_000_000_000,
+        )));
+
+        assert!(matches!(events.as_slice(), [UiEvent::ClipboardAdded(_)]));
     }
 
     #[test]
