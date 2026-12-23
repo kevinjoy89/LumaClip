@@ -194,7 +194,7 @@ impl PersistentHistory {
         C: HistoryClock + 'static,
     {
         let path = path.into();
-        let records = if path.exists() {
+        let mut records = if path.exists() {
             let bytes = fs::read(&path).map_err(|error| {
                 PortError::new("history_read_failed", format!("读取历史文件失败: {error}"))
             })?;
@@ -202,6 +202,9 @@ impl PersistentHistory {
         } else {
             Vec::new()
         };
+        for record in &mut records {
+            record.source_app = super::normalize_source_app(record.source_app.take());
+        }
         let next_id = records
             .iter()
             .map(|record| record.id)
@@ -1411,6 +1414,52 @@ mod tests {
         assert!(matches!(second, CaptureResult::Updated(_)));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(sidecar);
+    }
+
+    /// 历史恢复时也必须清理旧版本可能保存的来源应用路径
+    #[test]
+    fn reopening_history_normalizes_legacy_source_paths() {
+        let path = test_path();
+        let legacy = ClipRecord {
+            id: 1,
+            kind: ClipKind::Text,
+            preview: "legacy".into(),
+            plain_text: Some("legacy".into()),
+            source_app: Some(SourceApp {
+                process_name: "/Applications/Editor.app/Contents/MacOS/Editor --flag".into(),
+                display_name: Some("  Editor  ".into()),
+            }),
+            created_at_ms: 1,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: SensitiveState::Normal,
+        };
+        std::fs::write(&path, encode_records(&[legacy])).unwrap();
+
+        let mut reopened = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
+        let page = reopened
+            .search(&SearchQuery {
+                text: "editor".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(
+            page.items[0].source_app.as_ref().unwrap().process_name,
+            "Editor"
+        );
+        assert_eq!(
+            page.items[0]
+                .source_app
+                .as_ref()
+                .unwrap()
+                .display_name
+                .as_deref(),
+            Some("Editor")
+        );
+
+        let _ = std::fs::remove_file(path);
     }
 
     /// 搜索应覆盖 URL、文件名、来源应用并支持轻量模糊匹配
