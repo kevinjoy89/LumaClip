@@ -1416,6 +1416,23 @@ mod tests {
         let _ = std::fs::remove_file(sidecar);
     }
 
+    /// 损坏的历史文件必须返回可展示的稳定解码错误
+    #[test]
+    fn corrupted_history_reports_stable_decode_error() {
+        let path = test_path();
+        std::fs::write(&path, "not|a|valid|history").unwrap();
+
+        let error = match PersistentHistory::open(&path) {
+            Ok(_) => panic!("损坏历史应拒绝打开"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.code, "history_decode_failed");
+        assert!(!error.message.is_empty());
+
+        let _ = std::fs::remove_file(path);
+    }
+
     /// 历史恢复时也必须清理旧版本可能保存的来源应用路径
     #[test]
     fn reopening_history_normalizes_legacy_source_paths() {
@@ -1458,7 +1475,6 @@ mod tests {
                 .as_deref(),
             Some("Editor")
         );
-
         let _ = std::fs::remove_file(path);
     }
 
@@ -1523,7 +1539,12 @@ mod tests {
             .unwrap();
         assert!(!page.items.is_empty());
         assert!(page.next_offset.is_some());
-        assert!(started.elapsed() < Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        eprintln!(
+            "benchmark.search_10k_ms={}",
+            elapsed.as_secs_f64() * 1_000.0
+        );
+        assert!(elapsed < Duration::from_secs(2));
         let _ = std::fs::remove_file(path);
     }
 

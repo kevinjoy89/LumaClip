@@ -26,7 +26,9 @@ Wayland 使用能力探测，不承诺所有 compositor 行为一致。
 
 ## 权限和数据
 
+- 默认数据目录：Windows 为 `%LOCALAPPDATA%\\LumaClip`，macOS 为 `~/Library/Application Support/LumaClip`，Linux 为 `$XDG_DATA_HOME/LumaClip`，未设置 `XDG_DATA_HOME` 时为 `~/.local/share/LumaClip`
 - 数据目录只保存本地历史及表示伴随文件
 - 退出应用或删除历史时，普通历史、表示文件和来源应用忽略规则可以一起删除
 - 敏感内容在持久化前被拒绝，不进入历史、表示、缩略图、通知或诊断信息
 - 日志只记录错误代码、耗时和能力状态，不记录剪切板正文、图片字节或文件路径
+- 卸载后如需删除全部本地数据，先退出常驻进程，再删除上述数据目录；这一步不会影响系统剪切板

@@ -17,3 +17,13 @@
 | 空闲 | 常驻状态无输入时的资源采样 |
 
 每次发布记录操作系统、Rust toolchain、构建模式、fixture 数量、样本数和中位数。基准失败时先检查平台权限和构建模式，再比较服务层结果。
+
+## 可执行入口
+
+应用服务的 10,000 条搜索门槛由确定性测试覆盖，并通过脚本输出结构化指标：
+
+```bash
+LUMACLIP_BENCHMARK_SAMPLES=5 scripts/benchmark/run.sh
+```
+
+脚本会打印 `benchmark.system`、`benchmark.rustc`、`benchmark.fixture_count`、`benchmark.samples` 和每次测试的 `benchmark.search_10k_ms`。它只测应用服务 seam，不把编译时间误当作运行时指标。原生发布候选还必须在三种系统上补测 hotkey-to-first-frame、滚动、空闲进程/线程和权限差异，并将结果附在版本说明中。
