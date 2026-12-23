@@ -423,6 +423,37 @@ impl WaylandCapabilities {
         Self::probe(&probe)
     }
 
+    /// 从当前进程环境探测 Wayland 命令边界
+    ///
+    /// data-control 仅在会话和 `wl-clipboard` 命令都存在时启用，GlobalShortcuts
+    /// portal 默认保持明确降级，等待宿主接入 D-Bus portal
+    ///
+    /// @return 当前 Wayland 会话的能力快照
+    pub fn from_process() -> Self {
+        let environment = WaylandEnvironment::from_process();
+        let data_control = if !environment.is_wayland() {
+            CapabilityStatus::Unavailable {
+                reason: "当前进程不是 Wayland 会话".into(),
+            }
+        } else if crate::native_command::command_available("wl-paste")
+            && crate::native_command::command_available("wl-copy")
+        {
+            CapabilityStatus::Available
+        } else {
+            CapabilityStatus::Unavailable {
+                reason: "未找到 wl-paste 或 wl-copy，保留手动复制路径".into(),
+            }
+        };
+        let global_shortcuts_portal = CapabilityStatus::Unavailable {
+            reason: "Wayland GlobalShortcuts portal 尚未接入，保留手动打开路径".into(),
+        };
+        Self::probe(&FakeWaylandProbe {
+            environment,
+            data_control,
+            global_shortcuts_portal,
+        })
+    }
+
     /// 将 Wayland 能力映射为应用服务通用能力
     ///
     /// @return 应用服务可消费的平台能力快照
@@ -742,6 +773,7 @@ pub type WaylandTextCaptureRunner<A> = WaylandTextCapture<A>;
 pub mod native {
     use super::{WaylandClipboardApi, WaylandClipboardSnapshot};
     use crate::native_command::{capture, now_ms, sequence, write};
+    use crate::{GlobalHotkeyPort, PortError};
 
     /// 通过 `wl-paste` 和 `wl-copy` 接入 Wayland data-control 剪切板
     ///
@@ -769,6 +801,24 @@ pub mod native {
 
     /// Wayland 原生剪切板边界的兼容别名
     pub type WaylandNativeBoundary = WaylandCommandClipboard;
+
+    /// Wayland 全局快捷键降级边界
+    ///
+    /// 在宿主接入 XDG GlobalShortcuts portal 前明确返回不可用
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct WaylandUnavailableGlobalHotkey;
+
+    impl GlobalHotkeyPort for WaylandUnavailableGlobalHotkey {
+        fn register(&mut self, _shortcut: &str) -> Result<(), PortError> {
+            Err(PortError::new(
+                "hotkey_unavailable",
+                "Wayland GlobalShortcuts portal 尚未接入，请手动打开历史",
+            ))
+        }
+    }
 }
 
 #[cfg(test)]

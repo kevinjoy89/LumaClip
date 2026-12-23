@@ -4,10 +4,11 @@
 //! 边界。真实桌面集成只需要把同样的 `ResidentEvent` 投递给 `ResidentRuntimeHandle`。
 
 use lumaclip_application::{
-    fakes::{FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground},
+    fakes::{FakeAutoPaste, FakeClipboard, FakeForeground},
     history::PersistentHistory,
     ApplicationService, AutoPastePort, ClipboardObservationPort, ClipboardPort,
-    ForegroundWindowPort, PortError,
+    ForegroundWindowPort, GlobalHotkeyPort, PlatformCapabilities, PortError, StaticCapabilities,
+    UnavailableGlobalHotkey,
 };
 use lumaclip_gpui_shell::{
     GpuiResidentShell, ResidentEvent, ResidentRuntime, ShellInput, TrayCommand,
@@ -61,8 +62,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         native_clipboard(),
         native_foreground(),
         native_auto_paste(),
-        FakeCapabilities::available(),
-    );
+        StaticCapabilities::new(native_capabilities()),
+    )
+    .with_hotkey(native_hotkey());
     let shell = GpuiResidentShell::new(service);
     let (runtime, handle) = ResidentRuntime::channel(shell);
     let capture_handle = handle.clone();
@@ -204,6 +206,67 @@ fn native_clipboard() -> Box<dyn ClipboardPort> {
     }
     #[allow(unreachable_code)]
     Box::new(FakeClipboard::default())
+}
+
+fn native_capabilities() -> PlatformCapabilities {
+    #[cfg(windows)]
+    {
+        return lumaclip_application::windows::native::WindowsCapabilities::from_environment()
+            .platform_capabilities();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let clipboard = lumaclip_application::macos::native::MacNativeBoundary::default();
+        return clipboard.capabilities().platform_capabilities_with_hotkey(
+            lumaclip_application::CapabilityStatus::Unavailable {
+                reason: "macOS 原生热键端口等待宿主消息循环接入".into(),
+            },
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return lumaclip_application::wayland::WaylandCapabilities::from_process()
+                .platform_capabilities();
+        }
+        return lumaclip_application::x11::X11Capabilities::from_environment()
+            .platform_capabilities();
+    }
+    #[allow(unreachable_code)]
+    PlatformCapabilities {
+        clipboard: lumaclip_application::CapabilityStatus::Unavailable {
+            reason: "当前平台未接入剪切板边界".into(),
+        },
+        global_hotkey: lumaclip_application::CapabilityStatus::Unavailable {
+            reason: "当前平台未接入全局快捷键边界".into(),
+        },
+        auto_paste: lumaclip_application::CapabilityStatus::Unavailable {
+            reason: "当前平台未接入自动粘贴边界".into(),
+        },
+        foreground_window: lumaclip_application::CapabilityStatus::Unavailable {
+            reason: "当前平台未接入前台窗口边界".into(),
+        },
+    }
+}
+
+fn native_hotkey() -> Box<dyn GlobalHotkeyPort> {
+    #[cfg(windows)]
+    {
+        return Box::new(lumaclip_application::windows::native::WindowsCommandGlobalHotkey);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Box::new(lumaclip_application::macos::native::MacCommandGlobalHotkey);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Box::new(lumaclip_application::wayland::native::WaylandUnavailableGlobalHotkey);
+        }
+        return Box::new(lumaclip_application::x11::native::X11CommandGlobalHotkey);
+    }
+    #[allow(unreachable_code)]
+    Box::new(UnavailableGlobalHotkey)
 }
 
 fn native_foreground() -> Box<dyn ForegroundWindowPort> {
