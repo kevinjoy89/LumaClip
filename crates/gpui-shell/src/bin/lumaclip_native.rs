@@ -3,11 +3,13 @@
 use clipboard_domain::{ClipRecord, PasteMode};
 use lumaclip_application::history::PersistentHistory;
 use lumaclip_application::{
-    ApplicationService, AutoPastePort, CapabilitiesPort, ClipboardPort, ForegroundWindowPort,
-    PlatformCapabilities, PortError,
+    ApplicationService, AutoPastePort, CapabilityStatus, ClipboardPort, ForegroundWindowPort,
+    GlobalHotkeyPort, PlatformCapabilities, PortError, StaticCapabilities,
 };
 use lumaclip_gpui_shell::{run_native, GpuiResidentShell};
 use std::path::PathBuf;
+
+const DEFAULT_GLOBAL_HOTKEY: &str = "CmdOrCtrl+Shift+V";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let history_path = std::env::var_os("LUMACLIP_HISTORY")
@@ -25,13 +27,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             PersistentHistory::open(recovery_path)
         })
         .map_err(|error| format!("unable to open history ({}): {}", error.code, error.message))?;
+    let mut hotkey = lumaclip_application::native_hotkey::NativeGlobalHotkey::new();
+    let hotkey_status = match hotkey.register(DEFAULT_GLOBAL_HOTKEY) {
+        Ok(()) => CapabilityStatus::Available,
+        Err(error) => {
+            eprintln!(
+                "global hotkey unavailable ({}): {}",
+                error.code, error.message
+            );
+            CapabilityStatus::Unavailable {
+                reason: error.message,
+            }
+        }
+    };
     let service = ApplicationService::new(
         history,
         native_clipboard(),
         native_foreground(),
         native_auto_paste(),
-        NativeCapabilities::current(),
-    );
+        StaticCapabilities::new(native_capabilities(hotkey_status)),
+    )
+    .with_hotkey(hotkey);
     run_native(GpuiResidentShell::new(service));
     Ok(())
 }
@@ -145,24 +161,50 @@ fn default_history_path() -> PathBuf {
     PathBuf::from("lumaclip.history")
 }
 
-struct NativeCapabilities {
-    state: PlatformCapabilities,
-}
-
-impl NativeCapabilities {
-    /// 读取当前平台能力的初始快照
-    ///
-    /// @return 平台能力端口
-    fn current() -> Self {
-        Self {
-            state: PlatformCapabilities::available(),
-        }
+/// 探测 native GPUI 宿主启动时的平台能力。
+///
+/// 全局快捷键状态由启动阶段的真实注册结果覆盖；其他能力沿用各平台边界的探测结果。
+///
+/// @param hotkey 全局快捷键注册结果
+/// @return 当前平台能力快照
+fn native_capabilities(hotkey: CapabilityStatus) -> PlatformCapabilities {
+    #[cfg(windows)]
+    {
+        let mut capabilities =
+            lumaclip_application::windows::WindowsCapabilities::from_environment()
+                .platform_capabilities();
+        capabilities.global_hotkey = hotkey;
+        return capabilities;
     }
-}
-
-impl CapabilitiesPort for NativeCapabilities {
-    fn snapshot(&self) -> PlatformCapabilities {
-        self.state.clone()
+    #[cfg(target_os = "macos")]
+    {
+        return lumaclip_application::macos::native::MacCommandClipboard
+            .capabilities()
+            .platform_capabilities_with_hotkey(hotkey);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut capabilities = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            lumaclip_application::wayland::WaylandCapabilities::from_process()
+                .platform_capabilities()
+        } else {
+            lumaclip_application::x11::X11Capabilities::from_environment().platform_capabilities()
+        };
+        capabilities.global_hotkey = hotkey;
+        return capabilities;
+    }
+    #[allow(unreachable_code)]
+    PlatformCapabilities {
+        clipboard: CapabilityStatus::Unavailable {
+            reason: "当前平台未接入剪切板边界".into(),
+        },
+        global_hotkey: hotkey,
+        auto_paste: CapabilityStatus::Unavailable {
+            reason: "当前平台未接入自动粘贴边界".into(),
+        },
+        foreground_window: CapabilityStatus::Unavailable {
+            reason: "当前平台未接入前台窗口边界".into(),
+        },
     }
 }
 

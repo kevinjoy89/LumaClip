@@ -5,7 +5,3 @@ members = [
     "crates/application-service",
     "crates/gpui-shell",
 ]
-
-[patch.crates-io]
-gpui = { path = "vendor/crates/gpui-0.3.0" }
-gpui-macros = { path = "vendor/crates/gpui-macros" }

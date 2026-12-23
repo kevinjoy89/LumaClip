@@ -12,7 +12,9 @@ native-gpui = [
     "dep:gpui_platform",
     "gpui_platform/multithreaded",
     "gpui_platform/runtime_shaders",
+    "native-hotkey",
 ]
+native-hotkey = ["lumaclip-application/native-hotkey"]
 
 [dependencies]
 clipboard-domain = { path = "../clipboard-domain" }
