@@ -720,13 +720,35 @@ pub type WaylandTextCaptureRunner<A> = WaylandTextCapture<A>;
 /// @author LumaClip Contributors
 /// @since 2026-12-23
 pub mod native {
-    /// Wayland 原生适配器占位模块
+    use super::{WaylandClipboardApi, WaylandClipboardSnapshot};
+    use crate::native_command::{capture, now_ms, sequence, write};
+
+    /// 通过 `wl-paste` 和 `wl-copy` 接入 Wayland data-control 剪切板
     ///
-    /// 原生协议实现由桌面集成层通过 `WaylandClipboardApi` 注入
+    /// 该实现使用 wl-clipboard 命令，不链接协议生成库；协议能力和全局快捷键状态仍由 compositor 探针提供
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-23
-    pub struct WaylandNativeBoundary;
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct WaylandCommandClipboard;
+
+    impl WaylandClipboardApi for WaylandCommandClipboard {
+        fn next_change(&mut self) -> Result<WaylandClipboardSnapshot, crate::PortError> {
+            let text = capture("wl-paste", &["--no-newline"])?;
+            Ok(WaylandClipboardSnapshot::text(
+                sequence(&text),
+                text,
+                now_ms(),
+            ))
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
+            write("wl-copy", &["--foreground"], text)
+        }
+    }
+
+    /// Wayland 原生剪切板边界的兼容别名
+    pub type WaylandNativeBoundary = WaylandCommandClipboard;
 }
 
 #[cfg(test)]

@@ -10,6 +10,10 @@ LumaClip 的核心历史和搜索逻辑在 Rust 服务层运行，平台适配�
 | macOS | Tier A 文本闭环 | 由注册结果决定 | 需要 Accessibility 权限 | 可用时显示进程标识 | 完整基线 |
 | Linux X11 | Tier A 文本闭环 | 由 X11 环境决定 | 由窗口能力决定 | 可用时显示，缺失时为空 | 完整基线 |
 
+核心 crate 同时提供不依赖额外 Rust 平台库的命令行适配器：Windows 使用系统 `powershell.exe`，macOS 使用 `pbpaste`/`pbcopy`，X11 优先使用 `xclip` 并回退到 `xsel`，Wayland 使用 `wl-paste`/`wl-copy`。命令不可用时返回稳定的剪切板能力错误，应用服务仍可保留手动复制和历史浏览能力。
+
+这些轻量适配器提供纯文本监听与写回；HTML、图片、文件和来源应用元数据仍由平台原生集成通过对应 trait 注入，以便在目标系统上使用完整格式协议而不把系统 SDK 引入核心 crate。
+
 ## Wayland
 
 Wayland 使用能力探测，不承诺所有 compositor 行为一致。
