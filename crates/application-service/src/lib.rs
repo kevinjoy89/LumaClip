@@ -4,7 +4,21 @@ use clipboard_domain::{
     ClipKind, ClipRecord, PasteMode, SearchPage, SearchQuery, SensitiveState, SourceApp, UiCommand,
     UiEvent,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+
+/// 单个剪切板观察对象允许保留的最大数据量
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub const MAX_CLIPBOARD_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+
+/// 剪切板对象超过单项大小限制时使用的稳定错误代码
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub const CLIPBOARD_SIZE_LIMIT_ERROR_CODE: &str = "clipboard_size_limit_exceeded";
 
 /// 单个剪切板内容表示
 ///
@@ -287,6 +301,52 @@ impl ClipboardObservation {
             Self::with_representations(representations, source_app, observed_at_ms);
         observation.sensitive = sensitive;
         observation
+    }
+
+    /// 计算观察对象中全部内容表示占用的数据量
+    ///
+    /// @return 内容表示占用的字节数
+    pub fn size_bytes(&self) -> usize {
+        if self.representations.is_empty() {
+            return self.plain_text.len();
+        }
+        self.representations
+            .iter()
+            .fold(0usize, |size, representation| {
+                size.saturating_add(representation_size_bytes(representation))
+            })
+    }
+
+    /// 判断观察对象是否超过单项大小限制
+    ///
+    /// @return 超过限制时返回 `true`
+    pub fn exceeds_size_limit(&self) -> bool {
+        self.size_bytes() > MAX_CLIPBOARD_OBJECT_BYTES
+    }
+}
+
+/// 计算单个内容表示占用的数据量
+///
+/// @param representation 内容表示
+/// @return 内容表示占用的字节数
+fn representation_size_bytes(representation: &ClipboardRepresentation) -> usize {
+    match representation {
+        ClipboardRepresentation::PlainText(text) | ClipboardRepresentation::Html(text) => {
+            text.len()
+        }
+        ClipboardRepresentation::RichText { mime_type, data }
+        | ClipboardRepresentation::Image { mime_type, data } => {
+            mime_type.len().saturating_add(data.len())
+        }
+        ClipboardRepresentation::File {
+            name,
+            mime_type,
+            uri,
+        } => name
+            .len()
+            .saturating_add(mime_type.as_deref().unwrap_or_default().len())
+            .saturating_add(uri.len()),
+        ClipboardRepresentation::Uri { uri } => uri.len(),
     }
 }
 
@@ -907,6 +967,186 @@ pub trait ThumbnailPort: Send {
     }
 }
 
+/// 已生成的图片缩略图缓存项
+///
+/// 缓存只保存已经通过应用服务敏感内容检查的图片派生数据
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbnailArtifact {
+    /// 缩略图编码格式
+    pub mime_type: String,
+    /// 编码后的缩略图数据
+    pub data: Vec<u8>,
+    /// 缩略图宽度
+    pub width: u32,
+    /// 缩略图高度
+    pub height: u32,
+}
+
+/// 图片缩略图缓存
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Default)]
+pub struct ThumbnailCache {
+    entries: Arc<Mutex<HashMap<String, ThumbnailArtifact>>>,
+}
+
+impl ThumbnailCache {
+    /// 创建空的缩略图缓存
+    ///
+    /// @return 新的缩略图缓存
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 为图片观察结果计算稳定缓存键
+    ///
+    /// @param observation 图片剪切板观察结果
+    /// @return 图片存在时返回缓存键，否则返回 `None`
+    pub fn key(observation: &ClipboardObservation) -> Option<String> {
+        observation
+            .representations
+            .iter()
+            .find_map(|representation| {
+                let ClipboardRepresentation::Image { mime_type, data } = representation else {
+                    return None;
+                };
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                mime_type.hash(&mut hasher);
+                data.hash(&mut hasher);
+                Some(format!("image:{:016x}", hasher.finish()))
+            })
+    }
+
+    /// 读取已经生成的缩略图
+    ///
+    /// @param key 缩略图缓存键
+    /// @return 命中时返回缩略图，否则返回 `None`
+    pub fn get(&self, key: &str) -> Option<ThumbnailArtifact> {
+        self.entries.lock().ok()?.get(key).cloned()
+    }
+
+    /// 写入一项已经生成的缩略图
+    ///
+    /// @param key 缩略图缓存键
+    /// @param artifact 缩略图派生数据
+    fn insert(&self, key: String, artifact: ThumbnailArtifact) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.insert(key, artifact);
+        }
+    }
+}
+
+/// 在后台线程生成 PNG 缩略图并写入内存缓存的缩略图端口
+///
+/// 调度调用只向有界队列投递观察结果，图片解码和缩放不会阻塞采集线程
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub struct AsyncThumbnailStore {
+    sender: std::sync::mpsc::SyncSender<ClipboardObservation>,
+    cache: ThumbnailCache,
+}
+
+impl AsyncThumbnailStore {
+    /// 创建后台缩略图 worker
+    ///
+    /// @param capacity 待处理任务的最大数量
+    /// @return 可生成并缓存缩略图的端口
+    pub fn new(capacity: usize) -> Self {
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<ClipboardObservation>(capacity.max(1));
+        let cache = ThumbnailCache::new();
+        let worker_cache = cache.clone();
+        std::thread::spawn(move || {
+            while let Ok(observation) = receiver.recv() {
+                if should_skip_thumbnail(&observation) {
+                    continue;
+                }
+                let Some(key) = ThumbnailCache::key(&observation) else {
+                    continue;
+                };
+                let Some(data) = observation
+                    .representations
+                    .iter()
+                    .find_map(|representation| match representation {
+                        ClipboardRepresentation::Image { data, .. } => Some(data),
+                        _ => None,
+                    })
+                else {
+                    continue;
+                };
+                let Ok(image) = image::load_from_memory(data) else {
+                    continue;
+                };
+                let image = image.thumbnail(256, 256);
+                let dimensions = image::GenericImageView::dimensions(&image);
+                let mut encoded = Vec::new();
+                if image
+                    .write_to(
+                        &mut std::io::Cursor::new(&mut encoded),
+                        image::ImageFormat::Png,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                worker_cache.insert(
+                    key,
+                    ThumbnailArtifact {
+                        mime_type: "image/png".into(),
+                        data: encoded,
+                        width: dimensions.0,
+                        height: dimensions.1,
+                    },
+                );
+            }
+        });
+        Self { sender, cache }
+    }
+
+    /// 返回与 worker 共享的缩略图缓存
+    ///
+    /// @return 与后台 worker 共享的缓存
+    pub fn cache(&self) -> ThumbnailCache {
+        self.cache.clone()
+    }
+}
+
+impl ThumbnailPort for AsyncThumbnailStore {
+    fn generate(&mut self, observation: &ClipboardObservation) -> Result<(), PortError> {
+        let _ = observation;
+        Ok(())
+    }
+
+    fn schedule(&mut self, observation: &ClipboardObservation) -> Result<(), PortError> {
+        if should_skip_thumbnail(observation) {
+            return Ok(());
+        }
+        self.sender.try_send(observation.clone()).map_err(|error| {
+            let message = match error {
+                std::sync::mpsc::TrySendError::Full(_) => "缩略图后台队列已满",
+                std::sync::mpsc::TrySendError::Disconnected(_) => "缩略图后台队列已关闭",
+            };
+            PortError::new("thumbnail_schedule_failed", message)
+        })
+    }
+}
+
+/// 判断观察结果是否不应进入缩略图队列
+///
+/// @param observation 剪切板观察结果
+/// @return 敏感、超大或不适合生成缩略图时返回 `true`
+fn should_skip_thumbnail(observation: &ClipboardObservation) -> bool {
+    observation.sensitive != SensitiveState::Normal
+        || observation.exceeds_size_limit()
+        || contains_sensitive_marker(&observation.plain_text)
+        || contains_sensitive_representation(&observation.representations)
+}
+
 /// 提供全局快捷键注册能力的外部端口
 ///
 /// @author LumaClip Contributors
@@ -1000,6 +1240,9 @@ impl ThumbnailPort for NonBlockingThumbnailScheduler {
 
     fn schedule(&mut self, observation: &ClipboardObservation) -> Result<(), PortError> {
         use std::sync::mpsc::TrySendError;
+        if should_skip_thumbnail(observation) {
+            return Ok(());
+        }
         self.sender.try_send(observation.clone()).map_err(|error| {
             let message = match error {
                 TrySendError::Full(_) => "缩略图后台队列已满".to_owned(),
@@ -1323,6 +1566,13 @@ impl ApplicationService {
             || self.is_source_ignored(observation.source_app.as_ref())
         {
             return Vec::new();
+        }
+
+        if observation.exceeds_size_limit() {
+            return vec![UiEvent::Error {
+                code: CLIPBOARD_SIZE_LIMIT_ERROR_CODE.into(),
+                message: "剪切板对象超过单项大小限制".into(),
+            }];
         }
 
         if let Some(expected) = &self.suppressed_writeback {
@@ -2347,6 +2597,7 @@ mod tests {
         X11Capabilities, X11CapabilityTier, X11ClipboardSnapshot, X11SourceAppStatus,
         X11TextCapture, X11TextClipboardAdapter,
     };
+    use image::GenericImageView;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::sync::{Arc, Mutex};
@@ -2713,6 +2964,114 @@ mod tests {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(".representations");
         let _ = fs::remove_file(sidecar);
+    }
+
+    #[test]
+    fn asynchronous_thumbnail_store_generates_a_bounded_png_thumbnail() {
+        let mut source = image::RgbaImage::new(640, 480);
+        for pixel in source.pixels_mut() {
+            *pixel = image::Rgba([12, 34, 56, 255]);
+        }
+        let mut encoded = Vec::new();
+        image::DynamicImage::ImageRgba8(source)
+            .write_to(
+                &mut std::io::Cursor::new(&mut encoded),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let observation = ClipboardObservation::with_representations(
+            ClipboardRepresentations::new([ClipboardRepresentation::Image {
+                mime_type: "image/png".into(),
+                data: encoded,
+            }]),
+            None,
+            1,
+        );
+        let store = AsyncThumbnailStore::new(1);
+        let cache = store.cache();
+        let key = ThumbnailCache::key(&observation).unwrap();
+        let mut port = store;
+
+        port.schedule(&observation).unwrap();
+        let artifact = (0..100).find_map(|_| {
+            let artifact = cache.get(&key);
+            if artifact.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            artifact
+        });
+
+        let artifact = artifact.expect("后台 worker 应生成缩略图");
+        let decoded = image::load_from_memory(&artifact.data).unwrap();
+        assert_eq!(artifact.mime_type, "image/png");
+        assert_eq!((artifact.width, artifact.height), decoded.dimensions());
+        assert!(artifact.width <= 256);
+        assert!(artifact.height <= 256);
+    }
+
+    #[test]
+    fn asynchronous_thumbnail_store_does_not_cache_sensitive_images() {
+        let observation = ClipboardObservation::with_representations_and_sensitive_state(
+            ClipboardRepresentations::new([ClipboardRepresentation::Image {
+                mime_type: "image/png".into(),
+                data: vec![0, 1, 2, 3],
+            }]),
+            None,
+            1,
+            SensitiveState::Excluded,
+        );
+        let store = AsyncThumbnailStore::new(1);
+        let cache = store.cache();
+        let key = ThumbnailCache::key(&observation).unwrap();
+        let mut port = store;
+
+        port.schedule(&observation).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+
+        assert!(cache.get(&key).is_none());
+    }
+
+    #[test]
+    fn oversized_observation_is_rejected_before_history_or_thumbnail_schedule() {
+        let path = test_history_path("oversized-observation");
+        let thumbnail = FakeThumbnail::default();
+        let observations = Arc::clone(&thumbnail.observations);
+        let history = PersistentHistory::open(&path).unwrap();
+        let mut service = ApplicationService::new(
+            history,
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        )
+        .with_thumbnail(thumbnail);
+
+        let observation = ClipboardObservation::new(
+            "x".repeat(MAX_CLIPBOARD_OBJECT_BYTES.saturating_add(1)),
+            None,
+            1,
+        );
+        assert!(observation.exceeds_size_limit());
+        assert_eq!(
+            service.capture(observation),
+            vec![UiEvent::Error {
+                code: CLIPBOARD_SIZE_LIMIT_ERROR_CODE.into(),
+                message: "剪切板对象超过单项大小限制".into(),
+            }]
+        );
+        assert!(observations.lock().unwrap().is_empty());
+        assert!(service
+            .history_service()
+            .search(&SearchQuery {
+                text: String::new(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap()
+            .items
+            .is_empty());
+        let _ = fs::remove_file(path);
     }
 
     /// 验证 HTML 预览只输出安全的纯文本并移除脚本内容
