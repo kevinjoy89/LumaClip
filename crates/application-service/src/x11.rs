@@ -421,13 +421,41 @@ pub type X11TextCaptureRunner<A> = X11TextCapture<A>;
 /// @since 2026-12-23
 #[cfg(target_os = "linux")]
 pub mod native {
-    /// Linux X11 原生适配器占位模块
+    use super::{X11ClipboardApi, X11ClipboardSnapshot};
+    use crate::native_command::{capture, now_ms, sequence, write};
+
+    /// 通过 `xclip` 接入 Linux X11 剪切板
     ///
-    /// 该模块不链接 X11 库，便于在没有开发头文件的环境中构建核心 crate
+    /// 该实现使用桌面常见的 `xclip` 命令，不链接 X11 开发库；来源应用和丰富表示由上层 X11 集成继续扩展
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-23
-    pub struct X11NativeBoundary;
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct X11CommandClipboard;
+
+    impl X11ClipboardApi for X11CommandClipboard {
+        fn next_change(&mut self) -> Result<X11ClipboardSnapshot, crate::PortError> {
+            let text =
+                capture("xclip", &["-selection", "clipboard", "-o"]).or_else(|xclip_error| {
+                    capture("xsel", &["--clipboard", "--output"]).map_err(|_| xclip_error)
+                })?;
+            Ok(X11ClipboardSnapshot::text(
+                sequence(&text),
+                text,
+                None,
+                now_ms(),
+            ))
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
+            write("xclip", &["-selection", "clipboard", "-in"], text).or_else(|xclip_error| {
+                write("xsel", &["--clipboard", "--input"], text).map_err(|_| xclip_error)
+            })
+        }
+    }
+
+    /// Linux X11 原生剪切板边界的兼容别名
+    pub type X11NativeBoundary = X11CommandClipboard;
 }
 
 /// 非 Linux 构建的 X11 适配器边界

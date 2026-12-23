@@ -345,13 +345,36 @@ where
 /// @since 2026-12-23
 #[cfg(target_os = "macos")]
 pub mod native {
-    /// macOS 原生适配器占位模块
+    use super::{MacClipboardApi, MacClipboardSnapshot};
+    use crate::native_command::{capture, now_ms, sequence, write};
+
+    /// 通过 `pbpaste` 和 `pbcopy` 接入 macOS 系统剪切板
     ///
-    /// 原生 API 由桌面集成层实现并通过 `MacClipboardApi` 注入
+    /// 该实现使用系统自带命令，不需要额外的 Objective-C 依赖；来源应用和丰富表示由上层原生集成继续扩展
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-23
-    pub struct MacNativeBoundary;
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct MacCommandClipboard;
+
+    impl MacClipboardApi for MacCommandClipboard {
+        fn next_change(&mut self) -> Result<MacClipboardSnapshot, crate::PortError> {
+            let text = capture("pbpaste", &[])?;
+            Ok(MacClipboardSnapshot::text(
+                sequence(&text),
+                text,
+                None,
+                now_ms(),
+            ))
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
+            write("pbcopy", &[], text)
+        }
+    }
+
+    /// macOS 原生剪切板边界的兼容别名
+    pub type MacNativeBoundary = MacCommandClipboard;
 }
 
 /// 非 macOS 构建的适配器边界

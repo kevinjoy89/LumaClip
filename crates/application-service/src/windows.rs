@@ -280,13 +280,53 @@ where
 /// @since 2026-12-23
 #[cfg(windows)]
 pub mod native {
-    /// Windows 原生适配器占位模块
+    use super::{WindowsClipboardApi, WindowsClipboardSnapshot};
+    use crate::native_command::{capture, now_ms, sequence, write};
+
+    /// 通过 PowerShell 系统命令接入 Windows 剪切板
     ///
-    /// 原生 API 由桌面集成层实现并通过 `WindowsClipboardApi` 注入
+    /// 该实现使用系统自带的 PowerShell，不需要额外的 Rust 平台依赖；来源应用和丰富表示由上层原生集成继续扩展
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-23
-    pub struct WindowsNativeBoundary;
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct WindowsCommandClipboard;
+
+    impl WindowsClipboardApi for WindowsCommandClipboard {
+        fn next_change(&mut self) -> Result<WindowsClipboardSnapshot, crate::PortError> {
+            let text = capture(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::Write((Get-Clipboard -Raw))",
+                ],
+            )?;
+            Ok(WindowsClipboardSnapshot::text(
+                sequence(&text),
+                text,
+                None,
+                now_ms(),
+            ))
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
+            write(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "$value = [Console]::In.ReadToEnd(); Set-Clipboard -Value $value",
+                ],
+                text,
+            )
+        }
+    }
+
+    /// Windows 原生剪切板边界的兼容别名
+    pub type WindowsNativeBoundary = WindowsCommandClipboard;
 }
 
 /// 非 Windows 构建的适配器边界
