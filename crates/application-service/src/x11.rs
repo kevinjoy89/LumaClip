@@ -500,8 +500,13 @@ pub type X11TextCaptureRunner<A> = X11TextCapture<A>;
 #[cfg(target_os = "linux")]
 pub mod native {
     use super::{X11ClipboardApi, X11ClipboardSnapshot};
-    use crate::native_command::{capture, now_ms, run, sequence, write};
-    use crate::{AutoPastePort, ForegroundWindowPort, GlobalHotkeyPort, PortError};
+    use crate::native_command::{
+        capture, capture_bytes, now_ms, run, sequence_bytes, write, write_bytes,
+    };
+    use crate::{
+        AutoPastePort, ClipboardRepresentation, ClipboardRepresentations, ForegroundWindowPort,
+        GlobalHotkeyPort, PortError,
+    };
 
     /// 通过 `xclip` 接入 Linux X11 剪切板
     ///
@@ -518,11 +523,17 @@ pub mod native {
                 capture("xclip", &["-selection", "clipboard", "-o"]).or_else(|xclip_error| {
                     capture("xsel", &["--clipboard", "--output"]).map_err(|_| xclip_error)
                 })?;
-            Ok(X11ClipboardSnapshot::text(
-                sequence(&text),
-                text,
+            let mut values = vec![ClipboardRepresentation::PlainText(text)];
+            append_text_representation(&mut values, "text/html", |args| capture("xclip", args));
+            append_bytes_representation(&mut values, "text/rtf");
+            append_bytes_representation(&mut values, "image/png");
+            let representations = ClipboardRepresentations::new(values);
+            Ok(X11ClipboardSnapshot::with_representations(
+                representation_sequence(&representations),
+                representations,
                 None,
                 now_ms(),
+                clipboard_domain::SensitiveState::Normal,
             ))
         }
 
@@ -530,6 +541,172 @@ pub mod native {
             write("xclip", &["-selection", "clipboard", "-in"], text).or_else(|xclip_error| {
                 write("xsel", &["--clipboard", "--input"], text).map_err(|_| xclip_error)
             })
+        }
+
+        fn write_representations(
+            &mut self,
+            representations: &ClipboardRepresentations,
+            mode: clipboard_domain::PasteMode,
+        ) -> Result<(), crate::PortError> {
+            if matches!(mode, clipboard_domain::PasteMode::PlainText) {
+                return write_plain_text(self, representations);
+            }
+            for value in representations.iter() {
+                let (ClipboardRepresentation::Image { mime_type, data }
+                | ClipboardRepresentation::RichText { mime_type, data }) = value
+                else {
+                    continue;
+                };
+                if mime_type.eq_ignore_ascii_case("text/html")
+                    || mime_type.eq_ignore_ascii_case("text/rtf")
+                    || mime_type.eq_ignore_ascii_case("image/png")
+                {
+                    let args = ["-selection", "clipboard", "-t", mime_type.as_str(), "-in"];
+                    return write_bytes("xclip", &args, data);
+                }
+            }
+            if let Some(html) = representations.iter().find_map(|value| match value {
+                ClipboardRepresentation::Html(value) => Some(value.as_bytes()),
+                _ => None,
+            }) {
+                let args = ["-selection", "clipboard", "-t", "text/html", "-in"];
+                return write_bytes("xclip", &args, html);
+            }
+            write_plain_text(self, representations)
+        }
+    }
+
+    /// 尝试读取指定 MIME 类型的 UTF-8 表示并追加到集合
+    ///
+    /// @param values 表示集合
+    /// @param mime_type 要读取的 MIME 类型
+    /// @param read 读取命令回调
+    fn append_text_representation<F>(
+        values: &mut Vec<ClipboardRepresentation>,
+        mime_type: &str,
+        read: F,
+    ) where
+        F: FnOnce(&[&str]) -> Result<String, PortError>,
+    {
+        let args = ["-selection", "clipboard", "-t", mime_type, "-o"];
+        let Ok(value) = read(&args) else {
+            return;
+        };
+        if value.is_empty() {
+            return;
+        }
+        if mime_type.eq_ignore_ascii_case("text/html") {
+            values.push(ClipboardRepresentation::Html(value));
+        }
+    }
+
+    /// 尝试读取指定 MIME 类型的二进制表示并追加到集合
+    ///
+    /// @param values 表示集合
+    /// @param mime_type 要读取的 MIME 类型
+    fn append_bytes_representation(values: &mut Vec<ClipboardRepresentation>, mime_type: &str) {
+        let args = ["-selection", "clipboard", "-t", mime_type, "-o"];
+        let Ok(data) = capture_bytes("xclip", &args) else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        if mime_type.starts_with("image/") {
+            values.push(ClipboardRepresentation::Image {
+                mime_type: mime_type.into(),
+                data,
+            });
+        } else {
+            values.push(ClipboardRepresentation::RichText {
+                mime_type: mime_type.into(),
+                data,
+            });
+        }
+    }
+
+    /// 计算所有表示的变化令牌
+    ///
+    /// @param representations 剪切板表示集合
+    /// @return 稳定的非零变化令牌
+    fn representation_sequence(representations: &ClipboardRepresentations) -> u64 {
+        let mut bytes = Vec::new();
+        for value in representations.iter() {
+            match value {
+                ClipboardRepresentation::PlainText(text) | ClipboardRepresentation::Html(text) => {
+                    bytes.extend_from_slice(text.as_bytes());
+                }
+                ClipboardRepresentation::RichText { mime_type, data }
+                | ClipboardRepresentation::Image { mime_type, data } => {
+                    bytes.extend_from_slice(mime_type.as_bytes());
+                    bytes.extend_from_slice(data);
+                }
+                ClipboardRepresentation::File { uri, .. }
+                | ClipboardRepresentation::Uri { uri } => bytes.extend_from_slice(uri.as_bytes()),
+            }
+        }
+        sequence_bytes(&bytes)
+    }
+
+    /// 用集合中的纯文本表示写回 X11 剪切板
+    ///
+    /// @param clipboard X11 剪切板端口
+    /// @param representations 剪切板表示集合
+    /// @return 写回成功时返回 `Ok(())`
+    /// @throws PortError 没有纯文本表示或系统写回失败时返回
+    fn write_plain_text(
+        clipboard: &mut X11CommandClipboard,
+        representations: &ClipboardRepresentations,
+    ) -> Result<(), PortError> {
+        let text = representations
+            .plain_text()
+            .map(str::to_owned)
+            .or_else(|| representations.preview_source())
+            .ok_or_else(|| {
+                PortError::new("plain_text_unavailable", "剪切板表示中没有可写回的纯文本")
+            })?;
+        clipboard.write_text(&text)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// HTML 读取应固定使用 xclip 的 MIME 参数
+        #[test]
+        fn html_reader_uses_stable_mime_arguments() {
+            let mut values = Vec::new();
+            append_text_representation(&mut values, "text/html", |args| {
+                assert_eq!(args, &["-selection", "clipboard", "-t", "text/html", "-o"]);
+                Ok("<p>LumaClip</p>".into())
+            });
+            assert_eq!(
+                values,
+                vec![ClipboardRepresentation::Html("<p>LumaClip</p>".into())]
+            );
+        }
+
+        /// 表示集合中图片字节变化时应生成不同变化令牌
+        #[test]
+        fn representation_sequence_includes_binary_data() {
+            let first = ClipboardRepresentations::new([
+                ClipboardRepresentation::PlainText("same".into()),
+                ClipboardRepresentation::Image {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2, 3],
+                },
+            ]);
+            let second = ClipboardRepresentations::new([
+                ClipboardRepresentation::PlainText("same".into()),
+                ClipboardRepresentation::Image {
+                    mime_type: "image/png".into(),
+                    data: vec![1, 2, 4],
+                },
+            ]);
+            assert_ne!(
+                representation_sequence(&first),
+                representation_sequence(&second)
+            );
         }
     }
 
