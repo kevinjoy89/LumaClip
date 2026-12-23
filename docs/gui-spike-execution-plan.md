@@ -42,6 +42,16 @@ UI 不得直接访问 SQLite、平台剪切板或操作系统窗口 API。所有
 - 验证 AccessKit 语义树、IME、焦点恢复、Wayland 探测和空闲内存
 - Quick Picker、Library 和 Settings 都使用 GPUI 实现
 
+### 真实 GPUI 宿主启动
+
+`native-gpui` feature 会启用本地缓存的 `gpui` 与 `gpui_platform` 0.3.0，并提供独立的 `lumaclip-native` 二进制。该入口创建 `Application::run` 和 Quick Picker 根窗口，默认 CLI 事件循环不受影响
+
+```sh
+cargo run -p lumaclip-gpui-shell --features native-gpui --bin lumaclip-native
+```
+
+CI 继续通过 `cargo clippy --workspace --all-targets --all-features`、`cargo test --workspace --all-features` 和 `cargo build --workspace --all-features` 编译该 feature。交互式 `cargo run` 仅在有桌面会话的本地环境执行
+
 ### 对照记录：Tauri 2 + TypeScript/Svelte
 
 只保留架构对比资料，不创建实现 shell。
