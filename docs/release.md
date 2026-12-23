@@ -11,6 +11,21 @@ cargo test --workspace --all-features
 cargo build --workspace --all-features
 ```
 
+## 发布产物
+
+仓库提供可重复执行的打包入口。Unix 目标生成 `dist/lumaclip-<version>-<os>-<arch>.tar.gz`，Windows 目标生成同名 ZIP；包内包含 `bin/`、许可证和平台说明。
+
+```bash
+# Windows/macOS/Linux 的 Unix shell
+LUMACLIP_VERSION=0.1.0 scripts/release/package.sh
+
+# Windows PowerShell
+$env:LUMACLIP_VERSION = "0.1.0"
+./scripts/release/package.ps1
+```
+
+脚本要求 release 构建产物中存在 `lumaclip` 或 `lumaclip.exe`，找不到可执行文件会失败，不会生成伪安装包。GitHub Actions 的 `Release artifacts` workflow 在版本 tag 或手动触发时为三种 CI 系统分别生成归档。安装验证必须从干净目录解压，运行 `bin/lumaclip --version`，然后移除解压目录即可完成卸载。
+
 ## 性能检查
 
 质量检查应使用 `clipboard_domain::fixtures::generate_records(10_000)` 生成确定性数据，记录以下指标并附在发布说明中。
@@ -26,6 +41,8 @@ cargo build --workspace --all-features
 ## 历史恢复
 
 正常退出或进程被终止后，下一次启动会重新打开本地历史文件及表示伴随文件。文件无法读取或编码损坏时，服务返回稳定的 `history_read_failed` 或 `history_decode_failed` 错误代码，界面应提示用户备份并删除损坏数据后重启。损坏历史不能阻止 Quick Picker 显示能力状态。
+
+应用数据目录由平台 adapter 提供；默认实现必须将历史、`.representations` 和 `.ignored-sources` 放在同一私有数据目录。用户文档和卸载器应同时说明该目录位置及“退出应用后删除目录”这一完整删除方式。
 
 ## 隐私回归
 
