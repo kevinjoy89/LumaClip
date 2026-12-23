@@ -50,7 +50,7 @@ UI 不得直接访问 SQLite、平台剪切板或操作系统窗口 API。所有
 cargo run -p lumaclip-gpui-shell --features native-gpui --bin lumaclip-native
 ```
 
-CI 继续通过 `cargo clippy --workspace --all-targets --all-features`、`cargo test --workspace --all-features` 和 `cargo build --workspace --all-features` 编译该 feature。交互式 `cargo run` 仅在有桌面会话的本地环境执行
+CI 继续通过 `cargo clippy --workspace --all-targets --all-features --locked`、`cargo test --workspace --all-features --locked` 和 `cargo build --workspace --all-features --locked` 编译该 feature。交互式 `cargo run` 仅在有桌面会话的本地环境执行
 
 ### 对照记录：Tauri 2 + TypeScript/Svelte
 
@@ -87,8 +87,8 @@ Tauri 额外记录 WebView 版本、IPC 延迟、前端静态资源体积和隐�
 
 ## 现在的实际顺序
 
-1. Rust 核心契约已经建立，领域 crate 测试已通过
-2. 记录架构决策，当前锁定 GPUI
-3. 实现选定架构的窗口、热键、托盘和 Quick Picker
-4. 在 Windows、macOS、Linux X11 跑统一验收表
+1. Rust 核心契约、应用服务、SQLite 历史和平台适配边界已经建立，workspace 测试已通过
+2. 记录架构决策，当前锁定 GPUI 0.3.0 与 Rust 1.100.1
+3. 已实现选定架构的窗口、热键、托盘、Quick Picker、Library 和 Settings；Linux Wayland 额外接入 GlobalShortcuts portal 的可用路径与降级路径
+4. 仍需在 Windows、macOS、Linux X11 及至少一个真实 Wayland compositor 跑统一验收表并记录首帧、IME、焦点、资源和无障碍数据
 5. 只有发生明确架构变更时，才重新执行另一条路线

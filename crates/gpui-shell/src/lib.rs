@@ -23,7 +23,7 @@ pub use ui::{
     VisualTokens,
 };
 
-use clipboard_domain::{UiCommand, UiEvent};
+use clipboard_domain::{PasteMode, UiCommand, UiEvent};
 use lumaclip_application::{
     ApplicationService, ClipboardObservation, GlobalHotkeyPort, PlatformCapabilities,
 };
@@ -69,6 +69,8 @@ pub enum TrayCommand {
     SetLocale(Locale),
     /// 设置是否减少动效
     SetReducedMotion { enabled: bool },
+    /// 清理普通历史并保留固定条目
+    ClearHistory,
     /// 请求清空全部历史并显示确认状态
     RequestClearAll,
     /// 确认清空全部历史
@@ -252,6 +254,13 @@ impl ResidentRuntime {
     pub fn view(&self) -> &ShellView {
         self.shell.view()
     }
+
+    /// 同步宿主窗口观察到的系统明暗配色
+    ///
+    /// @param scheme GPUI 窗口报告的系统配色
+    pub fn set_system_scheme(&mut self, scheme: ColorScheme) {
+        self.shell.set_system_scheme(scheme);
+    }
 }
 
 /// GPUI 常驻壳的状态边界
@@ -340,6 +349,13 @@ impl GpuiResidentShell {
         self.view.ui.set_reduced_motion(enabled);
     }
 
+    /// 设置系统当前采用的明暗配色
+    ///
+    /// @param scheme 宿主窗口报告的系统配色
+    pub fn set_system_scheme(&mut self, scheme: ColorScheme) {
+        self.view.ui.set_system_scheme(scheme);
+    }
+
     /// 设置写回后是否尝试自动粘贴
     ///
     /// @param enabled `true` 表示启用自动粘贴
@@ -398,6 +414,11 @@ impl GpuiResidentShell {
                 }
             }
             ShellInput::Escape => {
+                if self.view.library_visible {
+                    self.view.library_visible = false;
+                    self.view.library.clear_selection();
+                    return Vec::new();
+                }
                 if !self.view.quick_picker_visible {
                     return Vec::new();
                 }
@@ -436,8 +457,67 @@ impl GpuiResidentShell {
     /// @param key 键盘输入
     /// @return 应用服务产生的 UI 事件
     fn handle_picker_key(&mut self, key: KeyInput) -> Vec<UiEvent> {
+        if self.view.library_visible {
+            if let Some(events) = self.handle_library_key(key) {
+                return events;
+            }
+        }
         let action = self.view.ui.handle_key(key);
         self.apply_picker_action(action)
+    }
+
+    /// 处理 Library 页面专属的键盘维护和选择动作
+    ///
+    /// @param key 键盘输入
+    /// @return 已由 Library 消费时返回事件，否则返回 `None`
+    fn handle_library_key(&mut self, key: KeyInput) -> Option<Vec<UiEvent>> {
+        let focused_index = match self.view.ui.focus() {
+            FocusTarget::Result(index) => Some(index),
+            _ => None,
+        };
+        let focused_id = focused_index
+            .and_then(|index| self.view.library.results.get(index))
+            .map(|record| record.id);
+        match key {
+            KeyInput::Enter | KeyInput::ShiftEnter => {
+                let id = focused_id?;
+                let mode = if matches!(key, KeyInput::ShiftEnter) {
+                    PasteMode::PlainText
+                } else {
+                    PasteMode::Default
+                };
+                let events = self.service.handle(UiCommand::Select { id, mode });
+                self.apply_events(&events);
+                self.view.library_visible = false;
+                self.view.ui.close_picker();
+                Some(events)
+            }
+            KeyInput::TogglePinned => {
+                let id = focused_id?;
+                let events = self.service.handle(UiCommand::TogglePinned { id });
+                self.apply_events(&events);
+                Some(events)
+            }
+            KeyInput::Delete => {
+                let events = if self.view.library.selected_ids.is_empty() {
+                    let id = focused_id?;
+                    self.service.handle(UiCommand::Delete { id })
+                } else {
+                    self.service.handle(UiCommand::DeleteMany {
+                        ids: self.view.library.selected_ids.clone(),
+                    })
+                };
+                self.apply_events(&events);
+                Some(events)
+            }
+            KeyInput::Space | KeyInput::ShiftSpace => {
+                let id = focused_id?;
+                self.view.library.toggle_selected(id);
+                Some(Vec::new())
+            }
+            KeyInput::Escape => Some(self.handle_input(ShellInput::Escape)),
+            _ => None,
+        }
     }
 
     /// 处理快速选择器鼠标输入并映射到应用服务命令
@@ -445,6 +525,79 @@ impl GpuiResidentShell {
     /// @param pointer 鼠标输入
     /// @return 应用服务产生的 UI 事件
     fn handle_picker_pointer(&mut self, pointer: PointerInput) -> Vec<UiEvent> {
+        if self.view.library_visible {
+            match pointer {
+                PointerInput::SelectResult { index } => {
+                    let Some(record) = self.view.library.results.get(index) else {
+                        return Vec::new();
+                    };
+                    let events = self.service.handle(UiCommand::Select {
+                        id: record.id,
+                        mode: PasteMode::Default,
+                    });
+                    self.apply_events(&events);
+                    self.view.library_visible = false;
+                    return events;
+                }
+                PointerInput::TogglePinned { index } => {
+                    let Some(record) = self.view.library.results.get(index) else {
+                        return Vec::new();
+                    };
+                    let events = self
+                        .service
+                        .handle(UiCommand::TogglePinned { id: record.id });
+                    self.apply_events(&events);
+                    return events;
+                }
+                PointerInput::DeleteResult { index } => {
+                    let Some(record) = self.view.library.results.get(index) else {
+                        return Vec::new();
+                    };
+                    let events = self.service.handle(UiCommand::Delete { id: record.id });
+                    self.apply_events(&events);
+                    return events;
+                }
+                PointerInput::ToggleSelection { index } => {
+                    if let Some(record) = self.view.library.results.get(index) {
+                        self.view.library.toggle_selected(record.id);
+                    }
+                    return Vec::new();
+                }
+                PointerInput::DeleteSelected => {
+                    let ids = self.view.library.selected_ids.clone();
+                    if ids.is_empty() {
+                        return Vec::new();
+                    }
+                    let events = self.service.handle(UiCommand::DeleteMany { ids });
+                    self.apply_events(&events);
+                    return events;
+                }
+                PointerInput::IgnoreSource { index } => {
+                    let process_name = self
+                        .view
+                        .library
+                        .results
+                        .get(index)
+                        .and_then(|record| record.source_app.as_ref())
+                        .map(|source| source.process_name.clone());
+                    let Some(process_name) = process_name else {
+                        return Vec::new();
+                    };
+                    let events = self.service.handle(UiCommand::SetSourceAppIgnored {
+                        process_name,
+                        ignored: true,
+                    });
+                    self.apply_events(&events);
+                    return events;
+                }
+                PointerInput::CloseClicked => {
+                    self.view.library_visible = false;
+                    self.view.library.clear_selection();
+                    return Vec::new();
+                }
+                _ => {}
+            }
+        }
         let action = self.view.ui.handle_pointer(pointer);
         self.apply_picker_action(action)
     }
@@ -461,6 +614,7 @@ impl GpuiResidentShell {
                 let events = self.service.handle(UiCommand::Select { id, mode });
                 self.apply_events(&events);
                 self.view.quick_picker_visible = false;
+                self.view.library_visible = false;
                 self.view.ui.close_picker();
                 events
             }
@@ -509,6 +663,7 @@ impl GpuiResidentShell {
                 self.view.library_visible = true;
                 self.view.quick_picker_visible = false;
                 self.view.settings_visible = false;
+                self.view.library.clear_selection();
                 let events =
                     self.service
                         .handle(UiCommand::Search(clipboard_domain::SearchQuery {
@@ -549,6 +704,11 @@ impl GpuiResidentShell {
                 self.set_reduced_motion(enabled);
                 Vec::new()
             }
+            TrayCommand::ClearHistory => {
+                let events = self.service.handle(UiCommand::ClearHistory);
+                self.apply_events(&events);
+                events
+            }
             TrayCommand::RequestClearAll => {
                 let events = self.service.handle(UiCommand::ClearAll);
                 self.apply_events(&events);
@@ -557,6 +717,12 @@ impl GpuiResidentShell {
             TrayCommand::ConfirmClearAll => {
                 let events = self.service.handle(UiCommand::ConfirmClearAll);
                 self.apply_events(&events);
+                if !events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::Error { .. }))
+                {
+                    self.view.library.clear_all_confirmation_pending = false;
+                }
                 events
             }
             TrayCommand::CancelClearAll => {
@@ -750,6 +916,175 @@ mod tests {
         assert_eq!(shell.view().library.results, vec![record]);
     }
 
+    /// 验证 Library 可以删除当前批量选中的历史条目
+    #[test]
+    fn library_selection_can_delete_selected_history() {
+        let record = test_ui_record(5, "selected result");
+        let service = ApplicationService::new(
+            FakeHistory::with_record(record.clone()),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::ToggleSelection {
+            index: 0,
+        }));
+        assert_eq!(shell.view().library.selected_ids, vec![record.id]);
+
+        let events = shell.handle_input(ShellInput::Pointer(PointerInput::DeleteSelected));
+
+        assert_eq!(events, vec![UiEvent::ClipboardDeleted { id: record.id }]);
+        assert!(shell.view().library.selected_ids.is_empty());
+        assert!(shell.view().library.results.is_empty());
+    }
+
+    /// 验证 Library 维护按钮按 Library 结果标识执行固定和删除
+    #[test]
+    fn library_maintenance_buttons_use_library_result_ids() {
+        let first = test_ui_record(7, "first library item");
+        let second = test_ui_record(8, "second library item");
+        let service = ApplicationService::new(
+            FakeHistory::with_records([first.clone(), second.clone()]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        let pinned =
+            shell.handle_input(ShellInput::Pointer(PointerInput::TogglePinned { index: 1 }));
+        assert_eq!(
+            pinned,
+            vec![UiEvent::ClipboardUpdated(ClipRecord {
+                pinned: true,
+                ..second.clone()
+            })]
+        );
+        let deleted =
+            shell.handle_input(ShellInput::Pointer(PointerInput::DeleteResult { index: 1 }));
+        assert_eq!(deleted, vec![UiEvent::ClipboardDeleted { id: first.id }]);
+        assert_eq!(
+            shell.view().library.results,
+            vec![ClipRecord {
+                pinned: true,
+                ..second
+            }]
+        );
+    }
+
+    /// 验证 Escape 可以关闭 Library 并清除批量选择状态
+    #[test]
+    fn escape_closes_library_and_clears_selection() {
+        let record = test_ui_record(9, "close library item");
+        let service = ApplicationService::new(
+            FakeHistory::with_record(record),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::ToggleSelection {
+            index: 0,
+        }));
+        shell.handle_input(ShellInput::Escape);
+
+        assert!(!shell.view().library_visible);
+        assert!(shell.view().library.selected_ids.is_empty());
+    }
+
+    /// 验证 Library 的键盘选择完成后会隐藏页面
+    #[test]
+    fn library_keyboard_selection_hides_library() {
+        let record = test_ui_record(10, "keyboard library item");
+        let service = ApplicationService::new(
+            FakeHistory::with_record(record),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
+        let events = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, UiEvent::ClipboardWriteCompleted { .. })));
+        assert!(!shell.view().library_visible);
+    }
+
+    /// 验证新增和更新事件同时同步 Quick Picker、Library 及操作状态
+    #[test]
+    fn capture_events_keep_shared_recent_order_and_status() {
+        let first = test_ui_record(1, "first");
+        let second = test_ui_record(2, "second");
+        let service = ApplicationService::new(
+            FakeHistory::with_records([first, second]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::OpenHistory);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        let events = shell.handle_capture(ClipboardObservation::new("new item", None, 20));
+        let added = match events.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.clone(),
+            other => panic!("预期新增事件，实际为 {other:?}"),
+        };
+
+        assert_eq!(shell.view().library.results.first(), Some(&added));
+        assert_eq!(shell.ui_state().picker.results.first(), Some(&added));
+
+        shell.apply_events(&[UiEvent::PasteFailed {
+            id: added.id,
+            reason: "权限不足".into(),
+        }]);
+        assert_eq!(
+            shell.ui_state().status_message.as_deref(),
+            Some("剪切板已写回，自动粘贴失败：权限不足")
+        );
+    }
+
+    /// 验证 Library 忽略来源操作通过应用服务命令执行
+    #[test]
+    fn library_ignore_source_pointer_uses_application_service_command() {
+        let record = test_ui_record(6, "sensitive source");
+        let service = ApplicationService::new(
+            FakeHistory::with_record(record),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        let events =
+            shell.handle_input(ShellInput::Pointer(PointerInput::IgnoreSource { index: 0 }));
+
+        assert_eq!(
+            events,
+            vec![UiEvent::SourceAppIgnoreChanged {
+                process_name: "editor".into(),
+                ignored: true,
+            }]
+        );
+    }
+
     #[test]
     fn clear_all_requires_explicit_confirmation_in_library() {
         let service = ApplicationService::new(
@@ -771,6 +1106,10 @@ mod tests {
             shell.handle_tray(TrayCommand::CancelClearAll),
             vec![UiEvent::ClearAllConfirmationCancelled]
         );
+        assert!(!shell.view().library.clear_all_confirmation_pending);
+
+        shell.handle_tray(TrayCommand::RequestClearAll);
+        shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(!shell.view().library.clear_all_confirmation_pending);
     }
 

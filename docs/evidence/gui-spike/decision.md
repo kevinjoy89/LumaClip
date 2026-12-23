@@ -23,8 +23,10 @@ Tauri 2 + TypeScript 保留在架构对比文档中，当前不进入实现主�
 
 架构一旦从 Proposed 变为 Accepted，GUI 开发过程中不切换。任何切换都必须重新记录理由、成本、依赖变化和验收范围。
 
-## 当前未完成项
+## 当前实现与证据边界
 
-- 尚未开始 GPUI GUI shell 实现
-- 尚未记录三平台的首帧、IME、焦点、内存和无障碍数据
-- Rust 核心领域契约已经建立并通过单元测试
+- GPUI 0.3.0 的 `lumaclip-native` shell、托盘入口、Quick Picker、Library 和 Settings 已实现，业务状态通过 `GpuiResidentShell` 与 `ApplicationService` seam 连接
+- Rust 1.100.1 已写入 `rust-toolchain.toml`，macOS workspace 的格式检查、103 个单元测试、clippy 和 release archive smoke test 已通过
+- 键盘、鼠标、AccessKit 语义属性、主题令牌、本地化和 reduced-motion 已有状态层测试；这些测试不等同于屏幕阅读器、IME 或真实窗口事件的三平台实机验收
+- 尚未记录 Windows、macOS、Linux X11 的首帧、IME、连续焦点恢复、空闲 CPU/内存和真实无障碍操作数据
+- 尚未在 GNOME、KDE 或 Hyprland compositor 中验证 Wayland data-control、GlobalShortcuts portal 权限和自动粘贴行为

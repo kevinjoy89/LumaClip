@@ -1,4 +1,4 @@
-use clipboard_domain::{ClipKind, PasteMode, SearchPage, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SearchPage, UiEvent};
 
 /// Library 页面共享的搜索、列表和清空确认状态
 ///
@@ -12,6 +12,8 @@ pub struct LibraryState {
     pub search_text: String,
     /// 当前搜索结果
     pub results: Vec<clipboard_domain::ClipRecord>,
+    /// 当前批量维护选中的条目标识
+    pub selected_ids: Vec<i64>,
     /// 是否显示清空全部历史确认层
     pub clear_all_confirmation_pending: bool,
 }
@@ -26,15 +28,63 @@ impl LibraryState {
         &self.search_text
     }
 
+    /// 切换一个历史条目的批量选中状态
+    ///
+    /// @param id 历史条目标识
+    /// @return 更新后是否处于选中状态
+    pub fn toggle_selected(&mut self, id: i64) -> bool {
+        if let Some(index) = self.selected_ids.iter().position(|value| *value == id) {
+            self.selected_ids.remove(index);
+            false
+        } else {
+            self.selected_ids.push(id);
+            true
+        }
+    }
+
+    /// 判断历史条目是否处于批量选中状态
+    ///
+    /// @param id 历史条目标识
+    /// @return 已选中时返回 `true`
+    pub fn is_selected(&self, id: i64) -> bool {
+        self.selected_ids.contains(&id)
+    }
+
+    /// 清除当前批量选中状态
+    pub fn clear_selection(&mut self) {
+        self.selected_ids.clear();
+    }
+
     /// 应用服务搜索结果或清空确认事件
     ///
     /// @param event 应用服务事件
     pub fn apply_event(&mut self, event: &UiEvent) {
         match event {
-            UiEvent::SearchPage(page) => self.results = page.items.clone(),
+            UiEvent::SearchPage(page) => {
+                self.results = page.items.clone();
+                self.selected_ids
+                    .retain(|id| self.results.iter().any(|record| record.id == *id));
+            }
             UiEvent::ClearAllConfirmationRequired => self.clear_all_confirmation_pending = true,
             UiEvent::ClearAllConfirmationCancelled => self.clear_all_confirmation_pending = false,
-            UiEvent::ClipboardDeleted { .. } => {}
+            UiEvent::ClipboardAdded(record) => {
+                if self.search_text.is_empty() {
+                    upsert_recent_record(&mut self.results, record);
+                }
+            }
+            UiEvent::ClipboardDeleted { id } => {
+                self.results.retain(|record| record.id != *id);
+                self.selected_ids.retain(|value| value != id);
+            }
+            UiEvent::ClipboardUpdated(record) => {
+                if self.search_text.is_empty() {
+                    upsert_recent_record(&mut self.results, record);
+                } else if let Some(existing) =
+                    self.results.iter_mut().find(|item| item.id == record.id)
+                {
+                    *existing = record.clone();
+                }
+            }
             _ => {}
         }
     }
@@ -237,12 +287,32 @@ pub enum StringKey {
     Pin,
     /// 删除操作
     Delete,
+    /// 固定状态已启用时的取消固定操作
+    Unpin,
+    /// 选择条目进行批量维护
+    SelectItem,
+    /// 删除当前已选条目
+    DeleteSelected,
+    /// 清理普通历史
+    ClearHistory,
+    /// 请求清空全部历史
+    ClearAll,
+    /// 确认操作
+    Confirm,
+    /// 取消操作
+    Cancel,
+    /// 已选条目数量
+    SelectedCount,
     /// 设置页面名称
     Settings,
     /// 语言字段
     Language,
     /// 主题字段
     Theme,
+    /// 来源应用字段
+    Source,
+    /// 忽略来源应用操作
+    IgnoreSource,
     /// 关闭自动粘贴
     DisableAutoPaste,
     /// 开启自动粘贴
@@ -265,6 +335,30 @@ pub enum StringKey {
     SimplifiedChinese,
     /// 英语语言
     English,
+    /// 关闭快速选择器
+    ClosePicker,
+    /// 搜索框焦点状态
+    SearchFocused,
+    /// 结果列表焦点状态
+    ResultListFocused,
+    /// 预览区域焦点状态
+    PreviewFocused,
+    /// 清空历史确认提示
+    ClearAllConfirmation,
+    /// 自动粘贴状态字段
+    AutoPaste,
+    /// 采集状态字段
+    Capture,
+    /// 减少动效状态字段
+    ReducedMotion,
+    /// 已启用状态
+    Enabled,
+    /// 已关闭状态
+    Disabled,
+    /// 已暂停状态
+    Paused,
+    /// 正在运行状态
+    Running,
 }
 
 /// 本地化文本访问器
@@ -314,12 +408,32 @@ impl Localizer {
             (Locale::EnUs, StringKey::Pin) => "Pin item",
             (Locale::ZhCn, StringKey::Delete) => "删除条目",
             (Locale::EnUs, StringKey::Delete) => "Delete item",
+            (Locale::ZhCn, StringKey::Unpin) => "取消固定条目",
+            (Locale::EnUs, StringKey::Unpin) => "Unpin item",
+            (Locale::ZhCn, StringKey::SelectItem) => "选择条目",
+            (Locale::EnUs, StringKey::SelectItem) => "Select item",
+            (Locale::ZhCn, StringKey::DeleteSelected) => "删除已选条目",
+            (Locale::EnUs, StringKey::DeleteSelected) => "Delete selected items",
+            (Locale::ZhCn, StringKey::ClearHistory) => "清理普通历史",
+            (Locale::EnUs, StringKey::ClearHistory) => "Clear history",
+            (Locale::ZhCn, StringKey::ClearAll) => "清空全部历史",
+            (Locale::EnUs, StringKey::ClearAll) => "Clear all history",
+            (Locale::ZhCn, StringKey::Confirm) => "确认",
+            (Locale::EnUs, StringKey::Confirm) => "Confirm",
+            (Locale::ZhCn, StringKey::Cancel) => "取消",
+            (Locale::EnUs, StringKey::Cancel) => "Cancel",
+            (Locale::ZhCn, StringKey::SelectedCount) => "已选",
+            (Locale::EnUs, StringKey::SelectedCount) => "selected",
             (Locale::ZhCn, StringKey::Settings) => "设置",
             (Locale::EnUs, StringKey::Settings) => "Settings",
             (Locale::ZhCn, StringKey::Language) => "语言",
             (Locale::EnUs, StringKey::Language) => "Language",
             (Locale::ZhCn, StringKey::Theme) => "主题",
             (Locale::EnUs, StringKey::Theme) => "Theme",
+            (Locale::ZhCn, StringKey::Source) => "来源",
+            (Locale::EnUs, StringKey::Source) => "Source",
+            (Locale::ZhCn, StringKey::IgnoreSource) => "忽略来源应用",
+            (Locale::EnUs, StringKey::IgnoreSource) => "Ignore source app",
             (Locale::ZhCn, StringKey::DisableAutoPaste) => "关闭自动粘贴",
             (Locale::EnUs, StringKey::DisableAutoPaste) => "Disable automatic paste",
             (Locale::ZhCn, StringKey::EnableAutoPaste) => "开启自动粘贴",
@@ -342,6 +456,30 @@ impl Localizer {
             (Locale::EnUs, StringKey::SimplifiedChinese) => "Simplified Chinese",
             (Locale::ZhCn, StringKey::English) => "英语",
             (Locale::EnUs, StringKey::English) => "English",
+            (Locale::ZhCn, StringKey::ClosePicker) => "关闭快速选择器",
+            (Locale::EnUs, StringKey::ClosePicker) => "Close Quick Picker",
+            (Locale::ZhCn, StringKey::SearchFocused) => "搜索框已聚焦",
+            (Locale::EnUs, StringKey::SearchFocused) => "Search field focused",
+            (Locale::ZhCn, StringKey::ResultListFocused) => "结果列表已聚焦",
+            (Locale::EnUs, StringKey::ResultListFocused) => "Result list focused",
+            (Locale::ZhCn, StringKey::PreviewFocused) => "预览已聚焦",
+            (Locale::EnUs, StringKey::PreviewFocused) => "Preview focused",
+            (Locale::ZhCn, StringKey::ClearAllConfirmation) => "确认清空全部历史",
+            (Locale::EnUs, StringKey::ClearAllConfirmation) => "Confirm clear all history",
+            (Locale::ZhCn, StringKey::AutoPaste) => "自动粘贴",
+            (Locale::EnUs, StringKey::AutoPaste) => "Automatic paste",
+            (Locale::ZhCn, StringKey::Capture) => "采集",
+            (Locale::EnUs, StringKey::Capture) => "Capture",
+            (Locale::ZhCn, StringKey::ReducedMotion) => "减少动效",
+            (Locale::EnUs, StringKey::ReducedMotion) => "Reduced motion",
+            (Locale::ZhCn, StringKey::Enabled) => "已启用",
+            (Locale::EnUs, StringKey::Enabled) => "Enabled",
+            (Locale::ZhCn, StringKey::Disabled) => "已关闭",
+            (Locale::EnUs, StringKey::Disabled) => "Disabled",
+            (Locale::ZhCn, StringKey::Paused) => "已暂停",
+            (Locale::EnUs, StringKey::Paused) => "Paused",
+            (Locale::ZhCn, StringKey::Running) => "运行中",
+            (Locale::EnUs, StringKey::Running) => "Running",
         }
     }
 }
@@ -428,6 +566,12 @@ pub enum PointerInput {
     TogglePinned { index: usize },
     /// 点击条目删除按钮
     DeleteResult { index: usize },
+    /// 点击条目批量选择按钮
+    ToggleSelection { index: usize },
+    /// 删除当前已批量选中的条目
+    DeleteSelected,
+    /// 忽略条目的来源应用
+    IgnoreSource { index: usize },
     /// 点击关闭按钮
     CloseClicked,
 }
@@ -590,6 +734,9 @@ impl QuickPickerState {
                 self.focus_result(index);
                 self.delete()
             }
+            PointerInput::ToggleSelection { .. }
+            | PointerInput::DeleteSelected
+            | PointerInput::IgnoreSource { .. } => PickerAction::Noop,
             PointerInput::CloseClicked => self.close(),
         }
     }
@@ -628,11 +775,7 @@ impl QuickPickerState {
             description: format!(
                 "{}；{}：{}",
                 localizer.text(kind),
-                if localizer.locale == Locale::ZhCn {
-                    "来源"
-                } else {
-                    "Source"
-                },
+                localizer.text(StringKey::Source),
                 source
             ),
         })
@@ -788,6 +931,8 @@ pub struct UiState {
     pub locale: Locale,
     /// 快速选择器状态
     pub picker: QuickPickerState,
+    /// 最近一次需要用户注意的操作状态
+    pub status_message: Option<String>,
 }
 
 impl Default for UiState {
@@ -799,6 +944,7 @@ impl Default for UiState {
             motion: MotionPolicy::new(false),
             locale: Locale::ZhCn,
             picker: QuickPickerState::default(),
+            status_message: None,
         }
     }
 }
@@ -920,10 +1066,62 @@ impl UiState {
     ///
     /// @param event 应用服务事件
     pub fn apply_event(&mut self, event: &UiEvent) {
-        if let UiEvent::SearchPage(page) = event {
-            self.picker.apply_search_page(page);
+        match event {
+            UiEvent::SearchPage(page) => self.picker.apply_search_page(page),
+            UiEvent::ClipboardAdded(record) => {
+                if self.picker.search_text.is_empty() {
+                    upsert_recent_record(&mut self.picker.results, record);
+                }
+            }
+            UiEvent::ClipboardDeleted { id } => {
+                self.picker.results.retain(|record| record.id != *id);
+                if self.picker.results.is_empty() {
+                    self.picker.focused = FocusTarget::Search;
+                }
+            }
+            UiEvent::ClipboardUpdated(record) => {
+                if self.picker.search_text.is_empty() {
+                    upsert_recent_record(&mut self.picker.results, record);
+                } else if let Some(existing) = self
+                    .picker
+                    .results
+                    .iter_mut()
+                    .find(|item| item.id == record.id)
+                {
+                    *existing = record.clone();
+                }
+            }
+            UiEvent::ClipboardWriteCompleted { .. } => {
+                self.status_message = Some(match self.locale {
+                    Locale::ZhCn => "剪切板已写回".into(),
+                    Locale::EnUs => "Clipboard updated".into(),
+                });
+            }
+            UiEvent::PasteCompleted { .. } => {
+                self.status_message = Some(match self.locale {
+                    Locale::ZhCn => "已自动粘贴".into(),
+                    Locale::EnUs => "Pasted automatically".into(),
+                });
+            }
+            UiEvent::PasteFailed { reason, .. } => {
+                self.status_message = Some(match self.locale {
+                    Locale::ZhCn => format!("剪切板已写回，自动粘贴失败：{reason}"),
+                    Locale::EnUs => format!("Clipboard updated; automatic paste failed: {reason}"),
+                });
+            }
+            UiEvent::Error { message, .. } => self.status_message = Some(message.clone()),
+            _ => {}
         }
     }
+}
+
+/// 将最新历史条目插入列表首位并移除旧副本
+///
+/// @param records 待更新的历史条目列表
+/// @param record 最新历史条目
+fn upsert_recent_record(records: &mut Vec<ClipRecord>, record: &ClipRecord) {
+    records.retain(|item| item.id != record.id);
+    records.insert(0, record.clone());
 }
 
 /// 截断屏幕阅读器摘要，避免超长正文阻塞导航

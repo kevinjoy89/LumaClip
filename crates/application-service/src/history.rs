@@ -482,7 +482,14 @@ impl PersistentHistory {
             transaction
                 .execute(
                     "INSERT INTO clips_fts(clip_id, searchable) VALUES (?1, ?2)",
-                    params![record.id, searchable_fields(record).join(" ")],
+                    params![
+                        record.id,
+                        searchable_fields_with_representations(
+                            record,
+                            self.representations.get(&record.id),
+                        )
+                        .join(" ")
+                    ],
                 )
                 .map_err(|e| {
                     PortError::new(
@@ -603,7 +610,8 @@ impl HistoryPort for PersistentHistory {
             .filter(|record| query.include_pinned || !record.pinned)
             .filter(|record| record.sensitive != SensitiveState::Excluded)
             .filter_map(|record| {
-                relevance_score(record, &tokens).map(|score| (score, record.clone()))
+                relevance_score(record, self.representations.get(&record.id), &tokens)
+                    .map(|score| (score, record.clone()))
             })
             .collect::<Vec<_>>();
         matches.sort_by(|(left_score, left), (right_score, right)| {
@@ -1122,7 +1130,7 @@ fn sqlite_representation(value: &ClipboardRepresentation) -> SqliteRepresentatio
 ///
 /// @param representations 内容表示集合
 /// @return 与顺序无关的身份字符串
-fn representations_identity(representations: &ClipboardRepresentations) -> String {
+pub(crate) fn representations_identity(representations: &ClipboardRepresentations) -> String {
     let mut values = representations
         .as_slice()
         .iter()
@@ -1336,12 +1344,61 @@ fn searchable_fields(record: &ClipRecord) -> Vec<String> {
             fields.push(display_name.clone());
         }
     }
+    append_file_name_fields(&mut fields);
+    fields
+}
+
+/// 组合历史条目及其全部内容表示的搜索字段
+///
+/// @param record 历史条目
+/// @param representations 条目持久化的内容表示
+/// @return 包含正文、文件名、URI、来源应用和表示内容的搜索字段
+fn searchable_fields_with_representations(
+    record: &ClipRecord,
+    representations: Option<&ClipboardRepresentations>,
+) -> Vec<String> {
+    let mut fields = searchable_fields(record);
+    let mut representation_fields = Vec::new();
+    if let Some(representations) = representations {
+        for representation in representations.iter() {
+            match representation {
+                ClipboardRepresentation::PlainText(value)
+                | ClipboardRepresentation::Html(value) => representation_fields.push(value.clone()),
+                ClipboardRepresentation::RichText { data, .. } => {
+                    if let Ok(value) = String::from_utf8(data.clone()) {
+                        representation_fields.push(value);
+                    }
+                }
+                ClipboardRepresentation::File {
+                    name,
+                    mime_type,
+                    uri,
+                } => {
+                    representation_fields.push(name.clone());
+                    if let Some(mime_type) = mime_type {
+                        representation_fields.push(mime_type.clone());
+                    }
+                    representation_fields.push(uri.clone());
+                }
+                ClipboardRepresentation::Uri { uri } => representation_fields.push(uri.clone()),
+                ClipboardRepresentation::Image { .. } => {}
+            }
+        }
+    }
+    append_file_name_fields(&mut representation_fields);
+    fields.extend(representation_fields);
+    fields
+}
+
+/// 为搜索字段补充路径和 URI 的文件名
+///
+/// @param fields 待补充的搜索字段
+fn append_file_name_fields(fields: &mut Vec<String>) {
     for value in fields.clone() {
         if let Some(file_name) = file_name_from_value(&value) {
             fields.push(file_name);
         }
     }
-    fields
 }
 
 /// 规范化搜索文本
@@ -1373,13 +1430,18 @@ fn file_name_from_value(value: &str) -> Option<String> {
 /// 计算条目相对于搜索词的相关性
 ///
 /// @param record 历史条目
+/// @param representations 条目保存的全部内容表示
 /// @param tokens 已规范化的搜索词
 /// @return 匹配时返回相关性分数，否则返回 `None`
-fn relevance_score(record: &ClipRecord, tokens: &[String]) -> Option<i32> {
+fn relevance_score(
+    record: &ClipRecord,
+    representations: Option<&ClipboardRepresentations>,
+    tokens: &[String],
+) -> Option<i32> {
     if tokens.is_empty() {
         return Some(0);
     }
-    let fields = searchable_fields(record)
+    let fields = searchable_fields_with_representations(record, representations)
         .into_iter()
         .map(|field| normalize_search_text(&field))
         .collect::<Vec<_>>();
@@ -1960,6 +2022,46 @@ mod tests {
         assert_eq!(query("report-final.txt").items[0].id, 2);
         assert_eq!(query("代码编辑").items[0].id, 2);
         assert_eq!(query("rsg").items[0].id, 1);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// 含纯文本和文件表示的条目也应能按文件名和 URI 搜索
+    /// 验证含纯文本的文件和 URI 表示可参与搜索
+    #[test]
+    fn search_indexes_file_representations_when_plain_text_is_present() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(5_000)).unwrap();
+        history
+            .capture_with_representations(&ClipboardObservation::with_representations(
+                ClipboardRepresentations::new([
+                    ClipboardRepresentation::PlainText("复制的文件".into()),
+                    ClipboardRepresentation::File {
+                        name: "report-final.txt".into(),
+                        mime_type: Some("text/plain".into()),
+                        uri: "file:///tmp/report-final.txt".into(),
+                    },
+                    ClipboardRepresentation::Uri {
+                        uri: "https://example.com/report-final.txt".into(),
+                    },
+                ]),
+                None,
+                1_000,
+            ))
+            .unwrap();
+
+        let mut query = |text: &str| {
+            history
+                .search(&SearchQuery {
+                    text: text.into(),
+                    offset: 0,
+                    limit: 10,
+                    include_pinned: true,
+                })
+                .unwrap()
+        };
+        assert_eq!(query("report-final.txt").items[0].id, 1);
+        assert_eq!(query("example.com").items[0].id, 1);
 
         let _ = std::fs::remove_file(path);
     }

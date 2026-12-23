@@ -1,18 +1,105 @@
 use crate::{
-    FocusTarget, GpuiResidentShell, Locale, ResidentEvent, ResidentRuntime, ResidentRuntimeReport,
-    ShellInput, ShellView, StringKey, ThemeMode, TrayCommand,
+    ColorScheme, FocusTarget, GpuiResidentShell, Locale, ResidentEvent, ResidentRuntime,
+    ResidentRuntimeReport, ShellInput, ShellView, StringKey, ThemeMode, TrayCommand, VisualTokens,
 };
-use clipboard_domain::ClipRecord;
+use clipboard_domain::{ClipKind, ClipRecord};
 use gpui::{
     div, prelude::*, px, rgb, size, AnyElement, App, Context, FocusHandle, KeyDownEvent,
-    MouseButton, Render, Role, Window,
+    MouseButton, Render, Role, Window, WindowAppearance,
 };
 use gpui_platform::application;
+use lumaclip_application::{CapabilityStatus, PlatformCapabilities};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::time::Duration;
 
 #[cfg(feature = "native-tray")]
 use crate::NativeTray;
+
+/// 将视觉令牌中的十六进制颜色转换为 GPUI 颜色值
+///
+/// @param value 形如 `#RRGGBB` 的颜色文本
+/// @return GPUI 使用的 24 位 RGB 数值
+fn color_value(value: &str) -> u32 {
+    value
+        .strip_prefix('#')
+        .and_then(|value| u32::from_str_radix(value, 16).ok())
+        .unwrap_or(0)
+}
+
+/// 为历史条目生成包含类型、摘要和来源的屏幕阅读器名称
+///
+/// @param item 历史条目
+/// @param locale 当前界面语言
+/// @return 可供屏幕阅读器读取的条目名称
+fn record_accessibility_label(item: &ClipRecord, locale: Locale) -> String {
+    let localizer = crate::Localizer::new(locale);
+    let kind = match item.kind {
+        ClipKind::Text => StringKey::TextItem,
+        ClipKind::Html => StringKey::HtmlItem,
+        ClipKind::Image => StringKey::ImageItem,
+        ClipKind::FileUri => StringKey::FileItem,
+    };
+    let source = item
+        .source_app
+        .as_ref()
+        .and_then(|value| value.display_name.as_deref())
+        .or_else(|| {
+            item.source_app
+                .as_ref()
+                .map(|value| value.process_name.as_str())
+        })
+        .unwrap_or_else(|| localizer.text(StringKey::UnknownSource));
+    let mut preview = item.preview.chars();
+    let summary: String = preview.by_ref().take(120).collect();
+    let summary = if preview.next().is_some() {
+        format!("{summary}…")
+    } else {
+        summary
+    };
+    format!(
+        "{}: {}; {}: {}",
+        localizer.text(kind),
+        summary,
+        localizer.text(StringKey::Source),
+        source
+    )
+}
+
+/// 将平台能力快照转换为本地化的可见状态摘要
+///
+/// @param capabilities 平台能力快照
+/// @param locale 当前界面语言
+/// @return 面向用户的能力状态摘要
+fn capability_summary(capabilities: &PlatformCapabilities, locale: Locale) -> String {
+    let enabled = match locale {
+        Locale::ZhCn => "可用",
+        Locale::EnUs => "available",
+    };
+    let labels = match locale {
+        Locale::ZhCn => ["剪切板", "全局快捷键", "自动粘贴", "前台窗口恢复"],
+        Locale::EnUs => [
+            "Clipboard",
+            "Global hotkey",
+            "Automatic paste",
+            "Foreground restore",
+        ],
+    };
+    let statuses = [
+        &capabilities.clipboard,
+        &capabilities.global_hotkey,
+        &capabilities.auto_paste,
+        &capabilities.foreground_window,
+    ];
+    labels
+        .into_iter()
+        .zip(statuses)
+        .map(|(label, status)| match status {
+            CapabilityStatus::Available => format!("{label}: {enabled}"),
+            CapabilityStatus::Unavailable { reason } => format!("{label}: {reason}"),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
 
 /// 当前原生窗口呈现的页面。
 ///
@@ -63,6 +150,9 @@ pub struct QuickPickerRoot {
     focused: FocusTarget,
     locale: Locale,
     theme: ThemeMode,
+    tokens: VisualTokens,
+    capabilities: PlatformCapabilities,
+    status_message: Option<String>,
 }
 
 impl QuickPickerRoot {
@@ -80,6 +170,9 @@ impl QuickPickerRoot {
             focused: shell.view().ui.focus(),
             locale: shell.view().ui.locale,
             theme: shell.view().ui.theme_mode,
+            tokens: shell.view().ui.tokens,
+            capabilities: shell.view().capabilities.clone(),
+            status_message: shell.view().ui.status_message.clone(),
         }
     }
 
@@ -98,6 +191,9 @@ impl QuickPickerRoot {
             focused: FocusTarget::Search,
             locale: Locale::ZhCn,
             theme: ThemeMode::System,
+            tokens: VisualTokens::for_theme(ThemeMode::System),
+            capabilities: PlatformCapabilities::available(),
+            status_message: None,
         }
     }
 
@@ -153,6 +249,13 @@ impl QuickPickerRoot {
     pub fn focused(&self) -> FocusTarget {
         self.focused
     }
+
+    /// 返回当前快速选择器使用的视觉令牌
+    ///
+    /// @return 快速选择器的主题、颜色和圆角令牌
+    pub fn visual_tokens(&self) -> VisualTokens {
+        self.tokens
+    }
 }
 
 impl Render for QuickPickerRoot {
@@ -174,10 +277,25 @@ impl QuickPickerRoot {
             Locale::EnUs => format!("{} results", self.result_count),
         };
         let focus_label = match self.focused {
-            FocusTarget::Search => "搜索框已聚焦",
-            FocusTarget::Result(_) => "结果列表已聚焦",
-            FocusTarget::Preview => "预览已聚焦",
+            FocusTarget::Search => localizer.text(StringKey::SearchFocused),
+            FocusTarget::Result(_) => localizer.text(StringKey::ResultListFocused),
+            FocusTarget::Preview => localizer.text(StringKey::PreviewFocused),
         };
+        let tokens = self.tokens;
+        let mut search = div()
+            .id("quick-picker-search-seam")
+            .role(Role::TextInput)
+            .tab_index(0)
+            .aria_label(localizer.text(StringKey::SearchPlaceholder))
+            .aria_value(search_value.clone())
+            .p_2()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .child(search_value);
+        if matches!(self.focused, FocusTarget::Search) {
+            search = search
+                .border_1()
+                .border_color(rgb(color_value(tokens.focus_ring)));
+        }
         div()
             .size_full()
             .when(self.visible, |root| {
@@ -185,13 +303,19 @@ impl QuickPickerRoot {
                     .flex_col()
                     .gap_3()
                     .p_4()
-                    .bg(rgb(0xF4F5F7))
-                    .text_color(rgb(0x1D2025))
+                    .bg(rgb(color_value(tokens.page_background)))
+                    .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::QuickPicker))
-                    .child(div().p_2().bg(rgb(0xFFFFFF)).child(search_value))
+                    .child(search)
                     .child(count_label)
                     .child(focus_label)
-                    .child(localizer.text(StringKey::HistoryList))
+                    .child(
+                        div()
+                            .id("quick-picker-history-list-seam")
+                            .role(Role::List)
+                            .aria_label(localizer.text(StringKey::HistoryList))
+                            .child(localizer.text(StringKey::HistoryList)),
+                    )
             })
             .into_any_element()
     }
@@ -209,9 +333,14 @@ pub struct LibraryRoot {
     search_text: String,
     results: Vec<ClipRecord>,
     result_count: usize,
+    selected_ids: Vec<i64>,
     clear_all_confirmation_pending: bool,
+    focused: FocusTarget,
     locale: Locale,
     theme: ThemeMode,
+    tokens: VisualTokens,
+    capabilities: PlatformCapabilities,
+    status_message: Option<String>,
 }
 
 impl LibraryRoot {
@@ -223,9 +352,14 @@ impl LibraryRoot {
             search_text: view.library.search_text.clone(),
             results: view.library.results.clone(),
             result_count: view.library.results.len(),
+            selected_ids: view.library.selected_ids.clone(),
             clear_all_confirmation_pending: view.library.clear_all_confirmation_pending,
+            focused: view.ui.focus(),
             locale: view.ui.locale,
             theme: view.ui.theme_mode,
+            tokens: view.ui.tokens,
+            capabilities: view.capabilities.clone(),
+            status_message: view.ui.status_message.clone(),
         }
     }
 
@@ -237,6 +371,13 @@ impl LibraryRoot {
     /// 返回 Library 的结果数。
     pub fn result_count(&self) -> usize {
         self.result_count
+    }
+
+    /// 返回当前 Library 使用的视觉令牌
+    ///
+    /// @return Library 的主题、颜色和圆角令牌
+    pub fn visual_tokens(&self) -> VisualTokens {
+        self.tokens
     }
 }
 
@@ -258,6 +399,16 @@ impl LibraryRoot {
             Locale::ZhCn => format!("{} 条历史", self.result_count),
             Locale::EnUs => format!("{} history items", self.result_count),
         };
+        let tokens = self.tokens;
+        let search = div()
+            .id("library-search-seam")
+            .role(Role::TextInput)
+            .tab_index(0)
+            .aria_label(localizer.text(StringKey::SearchPlaceholder))
+            .aria_value(search_value.clone())
+            .p_2()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .child(search_value);
         div()
             .size_full()
             .when(self.visible, |root| {
@@ -265,13 +416,13 @@ impl LibraryRoot {
                     .flex_col()
                     .gap_3()
                     .p_4()
-                    .bg(rgb(0xF4F5F7))
-                    .text_color(rgb(0x1D2025))
+                    .bg(rgb(color_value(tokens.page_background)))
+                    .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::HistoryList))
-                    .child(div().p_2().bg(rgb(0xFFFFFF)).child(search_value))
+                    .child(search)
                     .child(count_label)
                     .child(if self.clear_all_confirmation_pending {
-                        "确认清空全部历史"
+                        localizer.text(StringKey::ClearAllConfirmation)
                     } else {
                         ""
                     })
@@ -292,6 +443,9 @@ pub struct SettingsRoot {
     locale: Locale,
     theme: ThemeMode,
     reduced_motion: bool,
+    tokens: VisualTokens,
+    capabilities: PlatformCapabilities,
+    status_message: Option<String>,
 }
 
 impl SettingsRoot {
@@ -305,12 +459,22 @@ impl SettingsRoot {
             locale: view.ui.locale,
             theme: view.ui.theme_mode,
             reduced_motion: view.ui.motion.reduced,
+            tokens: view.ui.tokens,
+            capabilities: view.capabilities.clone(),
+            status_message: view.ui.status_message.clone(),
         }
     }
 
     /// 返回设置页面是否可见。
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// 返回当前设置页面使用的视觉令牌
+    ///
+    /// @return 设置页面的主题、颜色和圆角令牌
+    pub fn visual_tokens(&self) -> VisualTokens {
+        self.tokens
     }
 }
 
@@ -324,18 +488,43 @@ impl SettingsRoot {
     fn element(&self) -> AnyElement {
         let localizer = crate::Localizer::new(self.locale);
         let language = match self.locale {
-            Locale::ZhCn => "简体中文",
-            Locale::EnUs => "English",
+            Locale::ZhCn => localizer.text(StringKey::SimplifiedChinese),
+            Locale::EnUs => localizer.text(StringKey::English),
         };
         let theme = match self.theme {
-            ThemeMode::System => "System",
-            ThemeMode::Light => "Light",
-            ThemeMode::Dark => "Dark",
+            ThemeMode::System => localizer.text(StringKey::SystemTheme),
+            ThemeMode::Light => localizer.text(StringKey::LightTheme),
+            ThemeMode::Dark => localizer.text(StringKey::DarkTheme),
+        };
+        let auto_paste = if self.auto_paste_enabled {
+            localizer.text(StringKey::Enabled)
+        } else {
+            localizer.text(StringKey::Disabled)
+        };
+        let capture = if self.capture_paused {
+            localizer.text(StringKey::Paused)
+        } else {
+            localizer.text(StringKey::Running)
+        };
+        let reduced_motion = if self.reduced_motion {
+            localizer.text(StringKey::Enabled)
+        } else {
+            localizer.text(StringKey::Disabled)
         };
         let status = format!(
-            "auto-paste={} paused={} reduced-motion={} locale={} theme={}",
-            self.auto_paste_enabled, self.capture_paused, self.reduced_motion, language, theme
+            "{}: {}; {}: {}; {}: {}; {}: {}; {}: {}",
+            localizer.text(StringKey::AutoPaste),
+            auto_paste,
+            localizer.text(StringKey::Capture),
+            capture,
+            localizer.text(StringKey::ReducedMotion),
+            reduced_motion,
+            localizer.text(StringKey::Language),
+            language,
+            localizer.text(StringKey::Theme),
+            theme,
         );
+        let tokens = self.tokens;
         div()
             .size_full()
             .when(self.visible, |root| {
@@ -343,9 +532,9 @@ impl SettingsRoot {
                     .flex_col()
                     .gap_3()
                     .p_4()
-                    .bg(rgb(0xF4F5F7))
-                    .text_color(rgb(0x1D2025))
-                    .child(localizer.text(StringKey::Preview))
+                    .bg(rgb(color_value(tokens.page_background)))
+                    .text_color(rgb(color_value(tokens.text_primary)))
+                    .child(localizer.text(StringKey::Settings))
                     .child(status)
             })
             .into_any_element()
@@ -393,15 +582,23 @@ impl ResidentRoot {
                 focused: view.ui.focus(),
                 locale: view.ui.locale,
                 theme: view.ui.theme_mode,
+                tokens: view.ui.tokens,
+                capabilities: view.capabilities.clone(),
+                status_message: view.ui.status_message.clone(),
             },
             library: LibraryRoot {
                 visible: view.library_visible,
                 search_text: view.library.search_text.clone(),
                 results: view.library.results.clone(),
                 result_count: view.library.results.len(),
+                selected_ids: view.library.selected_ids.clone(),
                 clear_all_confirmation_pending: view.library.clear_all_confirmation_pending,
+                focused: view.ui.focus(),
                 locale: view.ui.locale,
                 theme: view.ui.theme_mode,
+                tokens: view.ui.tokens,
+                capabilities: view.capabilities.clone(),
+                status_message: view.ui.status_message.clone(),
             },
             settings: SettingsRoot {
                 visible: view.settings_visible,
@@ -410,6 +607,9 @@ impl ResidentRoot {
                 locale: view.ui.locale,
                 theme: view.ui.theme_mode,
                 reduced_motion: view.ui.motion.reduced,
+                tokens: view.ui.tokens,
+                capabilities: view.capabilities.clone(),
+                status_message: view.ui.status_message.clone(),
             },
         }
     }
@@ -579,6 +779,7 @@ impl NativeResidentView {
     /// @param id GPUI 元素标识
     /// @param label 按钮可见文本
     /// @param command 点击后投递的托盘命令
+    /// @param tokens 当前主题的视觉令牌
     /// @param cx 当前视图上下文
     /// @return 绑定了点击行为的设置按钮
     fn settings_button(
@@ -586,15 +787,17 @@ impl NativeResidentView {
         id: &'static str,
         label: String,
         command: TrayCommand,
+        tokens: VisualTokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut button = div()
             .id(id)
             .role(Role::Button)
+            .tab_index(0)
             .aria_label(label.clone())
             .p_2()
             .cursor_pointer()
-            .bg(rgb(0xFFFFFF))
+            .bg(rgb(color_value(tokens.panel_background)))
             .child(label);
         button = button.on_mouse_down(
             MouseButton::Left,
@@ -634,6 +837,9 @@ impl NativeResidentView {
         } else {
             localizer.text(StringKey::EnableReducedMotion)
         };
+        let tokens = settings.tokens;
+        let capability_label = capability_summary(&settings.capabilities, settings.locale);
+        let status_label = settings.status_message.clone().unwrap_or_default();
         div()
             .size_full()
             .when(settings.visible, |root| {
@@ -641,9 +847,11 @@ impl NativeResidentView {
                     .flex_col()
                     .gap_3()
                     .p_4()
-                    .bg(rgb(0xF4F5F7))
-                    .text_color(rgb(0x1D2025))
+                    .bg(rgb(color_value(tokens.page_background)))
+                    .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::Settings))
+                    .child(capability_label)
+                    .child(status_label)
                     .child(format!(
                         "{}: {}; {}: {}",
                         localizer.text(StringKey::Language),
@@ -657,12 +865,14 @@ impl NativeResidentView {
                         TrayCommand::SetAutoPaste {
                             enabled: !settings.auto_paste_enabled,
                         },
+                        tokens,
                         cx,
                     ))
                     .child(self.settings_button(
                         "settings-pause-capture",
                         pause_label.into(),
                         TrayCommand::PauseCapture,
+                        tokens,
                         cx,
                     ))
                     .child(self.settings_button(
@@ -671,40 +881,81 @@ impl NativeResidentView {
                         TrayCommand::SetReducedMotion {
                             enabled: !settings.reduced_motion,
                         },
+                        tokens,
                         cx,
                     ))
                     .child(self.settings_button(
                         "settings-theme-system",
                         localizer.text(StringKey::SystemTheme).into(),
                         TrayCommand::SetTheme(ThemeMode::System),
+                        tokens,
                         cx,
                     ))
                     .child(self.settings_button(
                         "settings-theme-light",
                         localizer.text(StringKey::LightTheme).into(),
                         TrayCommand::SetTheme(ThemeMode::Light),
+                        tokens,
                         cx,
                     ))
                     .child(self.settings_button(
                         "settings-theme-dark",
                         localizer.text(StringKey::DarkTheme).into(),
                         TrayCommand::SetTheme(ThemeMode::Dark),
+                        tokens,
                         cx,
                     ))
                     .child(self.settings_button(
                         "settings-locale-zh",
                         localizer.text(StringKey::SimplifiedChinese).into(),
                         TrayCommand::SetLocale(Locale::ZhCn),
+                        tokens,
                         cx,
                     ))
                     .child(self.settings_button(
                         "settings-locale-en",
                         localizer.text(StringKey::English).into(),
                         TrayCommand::SetLocale(Locale::EnUs),
+                        tokens,
                         cx,
                     ))
             })
             .into_any_element()
+    }
+
+    /// 构造 Library 条目维护按钮
+    ///
+    /// @param id GPUI 元素标识
+    /// @param label 按钮可见文本
+    /// @param pointer 点击后投递的 Library 指针操作
+    /// @param tokens 当前主题的视觉令牌
+    /// @param cx 当前视图上下文
+    /// @return 绑定了指针操作的维护按钮
+    fn library_pointer_button(
+        &self,
+        id: String,
+        label: String,
+        pointer: crate::PointerInput,
+        tokens: VisualTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut button = div()
+            .id(id)
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label(label.clone())
+            .p_1()
+            .cursor_pointer()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .child(label);
+        button = button.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.dispatch_input(ShellInput::Pointer(pointer));
+                cx.notify();
+            }),
+        );
+        button
     }
 
     /// 构造快速选择器的 GPUI 元素，并为列表条目绑定点击行为
@@ -723,42 +974,76 @@ impl NativeResidentView {
             Locale::ZhCn => format!("{} 条结果", picker.result_count),
             Locale::EnUs => format!("{} results", picker.result_count),
         };
-        let rows = picker.results.iter().enumerate().map(|(index, item)| {
-            let mut row = div()
-                .id(format!("quick-picker-result-{index}"))
-                .role(Role::ListItem)
-                .aria_label(item.preview.clone())
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(picker.results.len())
-                .aria_selected(matches!(
-                    picker.focused,
-                    FocusTarget::Result(focused) if focused == index
-                ))
-                .w_full()
-                .p_2()
-                .cursor_pointer()
-                .when(
-                    matches!(picker.focused, FocusTarget::Result(focused) if focused == index),
-                    |row| row.border_1().border_color(rgb(0x315FE5)),
-                )
-                .child(item.preview.clone());
-            row = row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.select_result(index, cx)),
-            );
-            row
-        });
+        let capability_label = capability_summary(&picker.capabilities, picker.locale);
+        let status_label = picker.status_message.clone().unwrap_or_default();
+        let tokens = picker.tokens;
+        let rows = picker
+            .results
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut row = div()
+                    .id(format!("quick-picker-result-{index}"))
+                    .role(Role::ListItem)
+                    .tab_index(0)
+                    .aria_label(record_accessibility_label(item, picker.locale))
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(picker.results.len())
+                    .aria_selected(matches!(
+                        picker.focused,
+                        FocusTarget::Result(focused) if focused == index
+                    ))
+                    .w_full()
+                    .p_2()
+                    .cursor_pointer()
+                    .when(
+                        matches!(picker.focused, FocusTarget::Result(focused) if focused == index),
+                        |row| {
+                            row.border_1()
+                                .border_color(rgb(color_value(tokens.focus_ring)))
+                        },
+                    )
+                    .child(item.preview.clone());
+                row = row.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| this.select_result(index, cx)),
+                );
+                row
+            })
+            .collect::<Vec<_>>();
         let mut close = div()
             .id("quick-picker-close")
             .role(Role::Button)
-            .aria_label("关闭快速选择器")
+            .tab_index(0)
+            .aria_label(localizer.text(StringKey::ClosePicker))
             .p_2()
             .cursor_pointer()
-            .child("关闭");
+            .child(localizer.text(StringKey::ClosePicker));
         close = close.on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.close_picker(cx)),
         );
+        let mut search = div()
+            .id("quick-picker-search")
+            .role(Role::TextInput)
+            .tab_index(0)
+            .aria_label(localizer.text(StringKey::SearchPlaceholder))
+            .aria_value(search_value.clone())
+            .p_2()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .child(search_value);
+        search = search.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dispatch_input(ShellInput::Pointer(crate::PointerInput::SearchClicked));
+                cx.notify();
+            }),
+        );
+        if matches!(picker.focused, FocusTarget::Search) {
+            search = search
+                .border_1()
+                .border_color(rgb(color_value(tokens.focus_ring)));
+        }
         div()
             .size_full()
             .when(picker.visible, |root| {
@@ -766,20 +1051,13 @@ impl NativeResidentView {
                     .flex_col()
                     .gap_3()
                     .p_4()
-                    .bg(rgb(0xF4F5F7))
-                    .text_color(rgb(0x1D2025))
+                    .bg(rgb(color_value(tokens.page_background)))
+                    .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::QuickPicker))
-                    .child(
-                        div()
-                            .id("quick-picker-search")
-                            .role(Role::TextInput)
-                            .aria_label(localizer.text(StringKey::SearchPlaceholder))
-                            .aria_value(search_value.clone())
-                            .p_2()
-                            .bg(rgb(0xFFFFFF))
-                            .child(search_value),
-                    )
+                    .child(search)
                     .child(count_label)
+                    .child(capability_label)
+                    .child(status_label)
                     .child(if picker.empty {
                         localizer.text(StringKey::HistoryList)
                     } else {
@@ -815,23 +1093,168 @@ impl NativeResidentView {
             Locale::ZhCn => format!("{} 条历史", library.result_count),
             Locale::EnUs => format!("{} history items", library.result_count),
         };
-        let rows = library.results.iter().enumerate().map(|(index, item)| {
-            let mut row = div()
-                .id(format!("library-result-{index}"))
-                .role(Role::ListItem)
-                .aria_label(item.preview.clone())
-                .aria_position_in_set(index + 1)
-                .aria_size_of_set(library.results.len())
-                .w_full()
-                .p_2()
-                .cursor_pointer()
-                .child(item.preview.clone());
-            row = row.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.select_result(index, cx)),
-            );
-            row
-        });
+        let tokens = library.tokens;
+        let rows;
+        let mut search = div()
+            .id("library-search")
+            .role(Role::TextInput)
+            .tab_index(0)
+            .aria_label(localizer.text(StringKey::SearchPlaceholder))
+            .aria_value(search_value.clone())
+            .p_2()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .child(search_value);
+        search = search.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.dispatch_input(ShellInput::Pointer(crate::PointerInput::SearchClicked));
+                cx.notify();
+            }),
+        );
+        if matches!(library.focused, FocusTarget::Search) {
+            search = search
+                .border_1()
+                .border_color(rgb(color_value(tokens.focus_ring)));
+        }
+        let selected_count = format!(
+            "{}: {}",
+            localizer.text(StringKey::SelectedCount),
+            library.selected_ids.len()
+        );
+        let delete_selected = self.library_pointer_button(
+            "library-delete-selected".into(),
+            localizer.text(StringKey::DeleteSelected).into(),
+            crate::PointerInput::DeleteSelected,
+            tokens,
+            cx,
+        );
+        let clear_history = self.settings_button(
+            "library-clear-history",
+            localizer.text(StringKey::ClearHistory).into(),
+            TrayCommand::ClearHistory,
+            tokens,
+            cx,
+        );
+        let clear_all = self.settings_button(
+            "library-clear-all",
+            localizer.text(StringKey::ClearAll).into(),
+            TrayCommand::RequestClearAll,
+            tokens,
+            cx,
+        );
+        let close = self.library_pointer_button(
+            "library-close".into(),
+            localizer.text(StringKey::ClosePicker).into(),
+            crate::PointerInput::CloseClicked,
+            tokens,
+            cx,
+        );
+        let confirmation = if library.clear_all_confirmation_pending {
+            div()
+                .child(localizer.text(StringKey::ClearAllConfirmation))
+                .child(self.settings_button(
+                    "library-confirm-clear-all",
+                    localizer.text(StringKey::Confirm).into(),
+                    TrayCommand::ConfirmClearAll,
+                    tokens,
+                    cx,
+                ))
+                .child(self.settings_button(
+                    "library-cancel-clear-all",
+                    localizer.text(StringKey::Cancel).into(),
+                    TrayCommand::CancelClearAll,
+                    tokens,
+                    cx,
+                ))
+        } else {
+            div()
+        };
+        rows =
+            library
+                .results
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let selected = library.selected_ids.contains(&item.id);
+                    let item_label = record_accessibility_label(item, library.locale);
+                    let selection_label = if selected {
+                        format!("{} ✓", localizer.text(StringKey::SelectItem))
+                    } else {
+                        localizer.text(StringKey::SelectItem).to_owned()
+                    };
+                    let pin_label = localizer
+                        .text(if item.pinned {
+                            StringKey::Unpin
+                        } else {
+                            StringKey::Pin
+                        })
+                        .to_owned();
+                    let delete_label = localizer.text(StringKey::Delete).to_owned();
+                    let selection_button = self.library_pointer_button(
+                        format!("library-select-{index}"),
+                        selection_label,
+                        crate::PointerInput::ToggleSelection { index },
+                        tokens,
+                        cx,
+                    );
+                    let pin_button = self.library_pointer_button(
+                        format!("library-pin-{index}"),
+                        pin_label,
+                        crate::PointerInput::TogglePinned { index },
+                        tokens,
+                        cx,
+                    );
+                    let delete_button = self.library_pointer_button(
+                        format!("library-delete-{index}"),
+                        delete_label,
+                        crate::PointerInput::DeleteResult { index },
+                        tokens,
+                        cx,
+                    );
+                    let ignore_button = self.library_pointer_button(
+                        format!("library-ignore-source-{index}"),
+                        localizer.text(StringKey::IgnoreSource).into(),
+                        crate::PointerInput::IgnoreSource { index },
+                        tokens,
+                        cx,
+                    );
+                    let mut select_body = div()
+                        .id(format!("library-open-{index}"))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(item_label.clone())
+                        .flex_1()
+                        .cursor_pointer()
+                        .child(item_label.clone());
+                    select_body = select_body.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| this.select_result(index, cx)),
+                    );
+                    let row = div()
+                    .id(format!("library-result-{index}"))
+                    .role(Role::ListItem)
+                    .tab_index(0)
+                    .aria_label(item_label.clone())
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(library.results.len())
+                    .w_full()
+                    .p_2()
+                    .cursor_pointer()
+                    .when(selected, |row| {
+                        row.bg(rgb(color_value(tokens.secondary_background)))
+                    })
+                    .when(
+                        matches!(library.focused, FocusTarget::Result(focused) if focused == index),
+                        |row| row.border_1().border_color(rgb(color_value(tokens.focus_ring))),
+                    )
+                .child(select_body)
+                    .child(selection_button)
+                    .child(pin_button)
+                    .child(delete_button)
+                    .child(ignore_button);
+                    row
+                })
+                .collect::<Vec<_>>();
         div()
             .size_full()
             .when(library.visible, |root| {
@@ -839,20 +1262,16 @@ impl NativeResidentView {
                     .flex_col()
                     .gap_3()
                     .p_4()
-                    .bg(rgb(0xF4F5F7))
-                    .text_color(rgb(0x1D2025))
+                    .bg(rgb(color_value(tokens.page_background)))
+                    .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::HistoryList))
-                    .child(
-                        div()
-                            .id("library-search")
-                            .role(Role::TextInput)
-                            .aria_label(localizer.text(StringKey::SearchPlaceholder))
-                            .aria_value(search_value.clone())
-                            .p_2()
-                            .bg(rgb(0xFFFFFF))
-                            .child(search_value),
-                    )
+                    .child(search)
                     .child(count_label)
+                    .child(selected_count)
+                    .child(delete_selected)
+                    .child(clear_history)
+                    .child(clear_all)
+                    .child(close)
                     .child(
                         div()
                             .id("library-history-list")
@@ -862,11 +1281,7 @@ impl NativeResidentView {
                             .overflow_y_scroll()
                             .children(rows),
                     )
-                    .child(if library.clear_all_confirmation_pending {
-                        "确认清空全部历史"
-                    } else {
-                        ""
-                    })
+                    .child(confirmation)
             })
             .into_any_element()
     }
@@ -912,9 +1327,21 @@ impl NativeResidentView {
         }
 
         #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
-        for _ in lumaclip_application::wayland::native::drain_portal_pressed_event_count() {
+        for _ in 0..lumaclip_application::wayland::native::drain_portal_pressed_event_count() {
             self.runtime
                 .dispatch(ResidentEvent::Input(ShellInput::GlobalHotkey));
+            self.processed_events += 1;
+        }
+
+        #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+        for _ in 0..lumaclip_application::wayland::native::drain_portal_event_stream_failure_count()
+        {
+            self.runtime
+                .dispatch(ResidentEvent::Service(clipboard_domain::UiEvent::Error {
+                    code: "wayland_portal_event_stream".into(),
+                    message: "Wayland 全局快捷键事件流暂时不可用，正在重试；可从托盘手动打开历史"
+                        .into(),
+                }));
             self.processed_events += 1;
         }
 
@@ -945,6 +1372,14 @@ impl NativeResidentView {
 
 impl Render for NativeResidentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let system_scheme = match window.appearance() {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ColorScheme::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => ColorScheme::Light,
+        };
+        if self.runtime.view().ui.system_scheme != system_scheme {
+            self.runtime.set_system_scheme(system_scheme);
+            self.root = ResidentRoot::from_view(self.runtime.view());
+        }
         let visible = self.root.quick_picker.visible
             || self.root.library.visible
             || self.root.settings.visible;
@@ -1007,6 +1442,11 @@ pub fn run_native(shell: GpuiResidentShell) -> ResidentRuntimeReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Localizer;
+    use lumaclip_application::{
+        fakes::{FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeHistory},
+        ApplicationService,
+    };
 
     #[test]
     fn quick_picker_starts_with_search_focus_and_empty_state() {
@@ -1024,5 +1464,31 @@ mod tests {
         assert_ne!(UiSurface::QuickPicker, UiSurface::Library);
         assert_ne!(UiSurface::Library, UiSurface::Settings);
         assert_ne!(UiSurface::Settings, UiSurface::QuickPicker);
+    }
+
+    /// 验证公共 GPUI 根节点跟随主题令牌和本地化状态
+    #[test]
+    fn public_roots_follow_theme_tokens_and_locale_state() {
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.set_theme_mode(ThemeMode::Dark);
+        shell.set_locale(Locale::EnUs);
+        shell.handle_tray(TrayCommand::OpenSettings);
+
+        let root = ResidentRoot::from_shell(&shell);
+
+        assert_eq!(root.quick_picker.visual_tokens().page_background, "#17181B");
+        assert_eq!(root.library.visual_tokens().text_primary, "#F4F5F7");
+        assert_eq!(root.settings.visual_tokens().panel_background, "#222428");
+        assert_eq!(
+            Localizer::new(Locale::EnUs).text(StringKey::Settings),
+            "Settings"
+        );
     }
 }

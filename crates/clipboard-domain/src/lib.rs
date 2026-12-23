@@ -75,6 +75,11 @@ pub enum UiCommand {
     PauseCapture {
         paused: bool,
     },
+    /// 设置来源应用的持久忽略状态
+    SetSourceAppIgnored {
+        process_name: String,
+        ignored: bool,
+    },
     ClosePicker,
 }
 
@@ -108,6 +113,11 @@ pub enum UiEvent {
     },
     CaptureStateChanged {
         paused: bool,
+    },
+    /// 来源应用忽略状态已更新
+    SourceAppIgnoreChanged {
+        process_name: String,
+        ignored: bool,
     },
     Error {
         code: String,

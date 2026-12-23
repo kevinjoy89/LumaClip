@@ -127,9 +127,14 @@ impl ClipboardRepresentations {
             ClipboardRepresentation::RichText { data, .. } => String::from_utf8(data.clone())
                 .ok()
                 .map(|text| sanitize_rich_text(&text)),
-            ClipboardRepresentation::File { name, .. } => Some(name.clone()),
-            ClipboardRepresentation::Uri { uri } => Some(uri.clone()),
-            ClipboardRepresentation::Image { .. } => None,
+            ClipboardRepresentation::File {
+                name, mime_type, ..
+            } => Some(match mime_type {
+                Some(mime_type) => format!("{name} ({mime_type})"),
+                None => name.clone(),
+            }),
+            ClipboardRepresentation::Uri { uri } => Some(format!("链接: {uri}")),
+            ClipboardRepresentation::Image { mime_type, .. } => Some(format!("图片 ({mime_type})")),
         })
     }
 }
@@ -1458,7 +1463,7 @@ impl ApplicationService {
     ///
     /// @param process_name 来源应用进程标识
     /// @param ignored `true` 表示忽略，`false` 表示恢复采集
-    /// @return 成功时返回空事件，失败时返回稳定错误事件
+    /// @return 成功时返回来源应用状态事件，失败时返回稳定错误事件
     pub fn set_source_app_ignored(
         &mut self,
         process_name: impl AsRef<str>,
@@ -1475,11 +1480,14 @@ impl ApplicationService {
             return vec![self.error_event(error)];
         }
         if ignored {
-            self.ignored_source_apps.insert(process_name);
+            self.ignored_source_apps.insert(process_name.clone());
         } else {
             self.ignored_source_apps.remove(&process_name);
         }
-        Vec::new()
+        vec![UiEvent::SourceAppIgnoreChanged {
+            process_name,
+            ignored,
+        }]
     }
 
     /// 注册全局快捷键并报告冲突
@@ -1562,6 +1570,10 @@ impl ApplicationService {
                 self.capture_paused = paused;
                 vec![UiEvent::CaptureStateChanged { paused }]
             }
+            UiCommand::SetSourceAppIgnored {
+                process_name,
+                ignored,
+            } => self.set_source_app_ignored(process_name, ignored),
             UiCommand::ClosePicker => self.close_picker(),
         }
     }
@@ -1603,6 +1615,10 @@ impl ApplicationService {
     /// @return 新增或更新事件，忽略和失败时返回空事件或错误事件
     pub fn capture(&mut self, mut observation: ClipboardObservation) -> Vec<UiEvent> {
         observation.source_app = normalize_source_app(observation.source_app);
+        if observation.representations.is_empty() && !observation.plain_text.is_empty() {
+            observation.representations =
+                ClipboardRepresentations::from_plain_text(observation.plain_text.clone());
+        }
         if self.capture_paused
             || (observation.plain_text.is_empty()
                 && observation.representations.as_slice().is_empty())
@@ -1998,6 +2014,20 @@ pub mod fakes {
             }
         }
 
+        /// 创建包含多条记录的历史 fake
+        ///
+        /// @param records 初始历史记录
+        /// @return 历史端口 fake
+        pub fn with_records<I>(records: I) -> Self
+        where
+            I: IntoIterator<Item = ClipRecord>,
+        {
+            Self {
+                records: records.into_iter().collect(),
+                ..Self::default()
+            }
+        }
+
         /// 创建返回固定搜索页的历史 fake
         ///
         /// @param page 搜索页
@@ -2107,9 +2137,27 @@ pub mod fakes {
             {
                 return Ok(CaptureResult::Ignored);
             }
-            if let Some(record) = self.records.iter_mut().find(|record| {
-                record.plain_text.as_deref() == Some(observation.plain_text.as_str())
-            }) {
+            let incoming_identity =
+                crate::history::representations_identity(&observation.representations);
+            let existing_id = self.records.iter().find_map(|record| {
+                let identity = self
+                    .representations
+                    .get(&record.id)
+                    .map(crate::history::representations_identity)
+                    .or_else(|| {
+                        record.plain_text.as_ref().map(|text| {
+                            crate::history::representations_identity(
+                                &ClipboardRepresentations::from_plain_text(text.clone()),
+                            )
+                        })
+                    });
+                (identity.as_deref() == Some(incoming_identity.as_str())).then_some(record.id)
+            });
+            if let Some(record) = self
+                .records
+                .iter_mut()
+                .find(|record| Some(record.id) == existing_id)
+            {
                 record.created_at_ms = observation.observed_at_ms;
                 record.source_app = source_app.clone();
                 self.representations
@@ -3144,6 +3192,38 @@ mod tests {
         );
     }
 
+    /// 验证图片、文件和 URI 预览包含安全的类型或名称摘要
+    #[test]
+    fn non_text_preview_includes_safe_type_summary() {
+        assert_eq!(
+            ClipboardRepresentations::new([ClipboardRepresentation::Image {
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+            }])
+            .preview_source()
+            .as_deref(),
+            Some("图片 (image/png)")
+        );
+        assert_eq!(
+            ClipboardRepresentations::new([ClipboardRepresentation::File {
+                name: "report.txt".into(),
+                mime_type: Some("text/plain".into()),
+                uri: "file:///tmp/report.txt".into(),
+            }])
+            .preview_source()
+            .as_deref(),
+            Some("report.txt (text/plain)")
+        );
+        assert_eq!(
+            ClipboardRepresentations::new([ClipboardRepresentation::Uri {
+                uri: "https://example.com".into(),
+            }])
+            .preview_source()
+            .as_deref(),
+            Some("链接: https://example.com")
+        );
+    }
+
     #[test]
     fn history_failure_is_returned_as_stable_error_event() {
         let mut service = ApplicationService::new(
@@ -3328,6 +3408,84 @@ mod tests {
         ));
     }
 
+    /// 验证旧版仅提供纯文本的观察对象会先补齐表示再去重
+    #[test]
+    fn capture_normalizes_legacy_plain_text_observation_before_deduplication() {
+        let path = test_history_path("legacy-plain-text");
+        let mut service = ApplicationService::new(
+            PersistentHistory::open(&path).unwrap(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let legacy = |text: &str, timestamp| ClipboardObservation {
+            plain_text: text.into(),
+            source_app: None,
+            observed_at_ms: timestamp,
+            sensitive: SensitiveState::Normal,
+            representations: ClipboardRepresentations::default(),
+        };
+
+        assert!(matches!(
+            service.capture(legacy("first", 1)).as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+        assert!(matches!(
+            service.capture(legacy("second", 2)).as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+        assert_eq!(
+            service
+                .history_service()
+                .search(&SearchQuery {
+                    text: String::new(),
+                    offset: 0,
+                    limit: 10,
+                    include_pinned: true,
+                })
+                .unwrap()
+                .total,
+            2
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    /// 验证 fake 历史只按等价内容表示集合去重
+    #[test]
+    fn fake_history_deduplicates_equivalent_representation_sets_only() {
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let observation = |html: &str, timestamp| {
+            ClipboardObservation::with_representations(
+                ClipboardRepresentations::new([
+                    ClipboardRepresentation::PlainText("same".into()),
+                    ClipboardRepresentation::Html(html.into()),
+                ]),
+                None,
+                timestamp,
+            )
+        };
+
+        assert!(matches!(
+            service.capture(observation("<b>one</b>", 1)).as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+        assert!(matches!(
+            service.capture(observation("<b>two</b>", 2)).as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+        assert!(matches!(
+            service.capture(observation("<b>one</b>", 3)).as_slice(),
+            [UiEvent::ClipboardUpdated(_)]
+        ));
+    }
+
     #[test]
     fn paused_capture_is_consumed_without_backfill() {
         let mut service = ApplicationService::new(
@@ -3421,9 +3579,13 @@ mod tests {
                 FakeAutoPaste::default(),
                 FakeCapabilities::available(),
             );
-            assert!(service
-                .set_source_app_ignored("password.manager", true)
-                .is_empty());
+            assert_eq!(
+                service.set_source_app_ignored("password.manager", true),
+                vec![UiEvent::SourceAppIgnoreChanged {
+                    process_name: "password.manager".into(),
+                    ignored: true,
+                }]
+            );
             assert!(service
                 .capture(ClipboardObservation::new(
                     "secret from manager",
@@ -3441,6 +3603,43 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(result, CaptureResult::Ignored);
+        let _ = fs::remove_file(path);
+    }
+
+    /// 验证来源应用忽略命令会持久化规则并发出状态事件
+    #[test]
+    fn source_app_ignore_command_updates_persistent_rule_and_emits_state() {
+        let path = test_history_path("ignored-source-command");
+        let history = PersistentHistory::open(&path).unwrap();
+        let mut service = ApplicationService::new(
+            history,
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert_eq!(
+            service.handle(UiCommand::SetSourceAppIgnored {
+                process_name: "/Applications/Password.Manager --private".into(),
+                ignored: true,
+            }),
+            vec![UiEvent::SourceAppIgnoreChanged {
+                process_name: "password.manager".into(),
+                ignored: true,
+            }]
+        );
+        assert!(service
+            .capture(ClipboardObservation::new(
+                "secret from manager",
+                Some(SourceApp {
+                    process_name: "Password.Manager".into(),
+                    display_name: None,
+                }),
+                1,
+            ))
+            .is_empty());
+
         let _ = fs::remove_file(path);
     }
 

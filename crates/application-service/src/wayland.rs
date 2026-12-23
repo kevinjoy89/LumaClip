@@ -800,6 +800,8 @@ pub mod native {
     const PORTAL_APP_ID: &str = "org.lumaclip.LumaClip";
     #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
     static PORTAL_PRESSED_EVENTS: AtomicUsize = AtomicUsize::new(0);
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    static PORTAL_EVENT_STREAM_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
     /// 通过 `wl-paste` 和 `wl-copy` 接入 Wayland data-control 剪切板
     ///
@@ -1008,6 +1010,14 @@ pub mod native {
         PORTAL_PRESSED_EVENTS.swap(0, Ordering::AcqRel)
     }
 
+    /// 读取并清空 portal 事件流失败次数
+    ///
+    /// @return 自上次读取以来的失败或断流次数
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    pub fn drain_portal_event_stream_failure_count() -> usize {
+        PORTAL_EVENT_STREAM_FAILURES.swap(0, Ordering::AcqRel)
+    }
+
     /// 通过 XDG GlobalShortcuts portal 注册 Wayland 快捷键
     ///
     /// 该端口保留 portal 会话和 Activated 事件流，并将按下事件压入宿主轮询队列
@@ -1124,13 +1134,24 @@ pub mod native {
         if ready.send(Ok(())).is_err() {
             return;
         }
-        let Ok(mut activated) = portal.receive_activated().await else {
-            return;
-        };
-        while let Some(event) = activated.next().await {
-            if event.shortcut_id() == PORTAL_SHORTCUT_ID {
-                PORTAL_PRESSED_EVENTS.fetch_add(1, Ordering::AcqRel);
+        loop {
+            let mut activated = match portal.receive_activated().await {
+                Ok(activated) => activated,
+                Err(error) => {
+                    PORTAL_EVENT_STREAM_FAILURES.fetch_add(1, Ordering::AcqRel);
+                    eprintln!("Wayland GlobalShortcuts 事件流不可用，将重试: {error}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            while let Some(event) = activated.next().await {
+                if event.shortcut_id() == PORTAL_SHORTCUT_ID {
+                    PORTAL_PRESSED_EVENTS.fetch_add(1, Ordering::AcqRel);
+                }
             }
+            PORTAL_EVENT_STREAM_FAILURES.fetch_add(1, Ordering::AcqRel);
+            eprintln!("Wayland GlobalShortcuts 事件流已结束，将重试");
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
