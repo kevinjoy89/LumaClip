@@ -100,6 +100,19 @@ pub(crate) fn run(program: &str, args: &[&str]) -> Result<(), PortError> {
     }
 }
 
+/// 判断系统是否能启动指定的命令
+///
+/// @param program 要探测的程序名
+/// @return 程序可以启动时返回 `true`
+pub(crate) fn command_available(program: &str) -> bool {
+    Command::new(program)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
 /// 为命令读取的剪切板内容生成稳定变化令牌
 ///
 /// @param value 剪切板文本

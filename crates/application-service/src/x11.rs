@@ -74,6 +74,12 @@ pub struct X11Capabilities {
     pub clipboard: CapabilityStatus,
     /// 来源应用属性读取状态
     pub source_app: CapabilityStatus,
+    /// X11 全局快捷键状态
+    pub global_hotkey: CapabilityStatus,
+    /// X11 自动粘贴状态
+    pub auto_paste: CapabilityStatus,
+    /// X11 原前台窗口恢复状态
+    pub foreground_window: CapabilityStatus,
 }
 
 impl X11Capabilities {
@@ -85,6 +91,9 @@ impl X11Capabilities {
             tier: X11CapabilityTier::TierA,
             clipboard: CapabilityStatus::Available,
             source_app: CapabilityStatus::Available,
+            global_hotkey: CapabilityStatus::Available,
+            auto_paste: CapabilityStatus::Available,
+            foreground_window: CapabilityStatus::Available,
         }
     }
 
@@ -99,6 +108,50 @@ impl X11Capabilities {
             source_app: CapabilityStatus::Unavailable {
                 reason: reason.into(),
             },
+            global_hotkey: CapabilityStatus::Available,
+            auto_paste: CapabilityStatus::Available,
+            foreground_window: CapabilityStatus::Available,
+        }
+    }
+
+    /// 根据当前 X11 会话和命令边界探测能力
+    ///
+    /// @return 带有命令缺失和会话缺失原因的 X11 能力快照
+    pub fn from_environment() -> Self {
+        let has_display = std::env::var_os("DISPLAY").is_some();
+        let clipboard_available = has_display
+            && (crate::native_command::command_available("xclip")
+                || crate::native_command::command_available("xsel"));
+        let clipboard = if clipboard_available {
+            CapabilityStatus::Available
+        } else if !has_display {
+            CapabilityStatus::Unavailable {
+                reason: "当前进程没有可用的 X11 DISPLAY".into(),
+            }
+        } else {
+            CapabilityStatus::Unavailable {
+                reason: "未找到 xclip 或 xsel 剪切板命令".into(),
+            }
+        };
+        let xdotool_available = has_display && crate::native_command::command_available("xdotool");
+        let xdotool_status = if xdotool_available {
+            CapabilityStatus::Available
+        } else {
+            CapabilityStatus::Unavailable {
+                reason: "未找到 xdotool，窗口恢复和自动粘贴不可用".into(),
+            }
+        };
+        Self {
+            tier: X11CapabilityTier::TierA,
+            clipboard,
+            source_app: CapabilityStatus::Unavailable {
+                reason: "命令行 X11 边界无法读取来源窗口属性".into(),
+            },
+            global_hotkey: CapabilityStatus::Unavailable {
+                reason: "X11 原生热键端口等待宿主消息循环接入".into(),
+            },
+            auto_paste: xdotool_status.clone(),
+            foreground_window: xdotool_status,
         }
     }
 
@@ -106,7 +159,12 @@ impl X11Capabilities {
     ///
     /// @return 应用服务可直接消费的平台能力快照
     pub fn platform_capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::available()
+        PlatformCapabilities {
+            clipboard: self.clipboard.clone(),
+            global_hotkey: self.global_hotkey.clone(),
+            auto_paste: self.auto_paste.clone(),
+            foreground_window: self.foreground_window.clone(),
+        }
     }
 }
 
@@ -443,7 +501,7 @@ pub type X11TextCaptureRunner<A> = X11TextCapture<A>;
 pub mod native {
     use super::{X11ClipboardApi, X11ClipboardSnapshot};
     use crate::native_command::{capture, now_ms, run, sequence, write};
-    use crate::{AutoPastePort, ForegroundWindowPort, PortError};
+    use crate::{AutoPastePort, ForegroundWindowPort, GlobalHotkeyPort, PortError};
 
     /// 通过 `xclip` 接入 Linux X11 剪切板
     ///
@@ -512,6 +570,28 @@ pub mod native {
         fn paste(&mut self) -> Result<(), PortError> {
             run("xdotool", &["key", "--clearmodifiers", "ctrl+v"])
                 .map_err(|error| PortError::new("auto_paste_failed", error.message))
+        }
+    }
+
+    /// 通过 X11 会话边界注册全局快捷键
+    ///
+    /// 当前宿主没有 X11 按键消息循环时明确报告不可用
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct X11CommandGlobalHotkey;
+
+    impl GlobalHotkeyPort for X11CommandGlobalHotkey {
+        fn register(&mut self, shortcut: &str) -> Result<(), PortError> {
+            if shortcut.trim().is_empty() {
+                return Err(PortError::new("hotkey_invalid", "全局快捷键不能为空"));
+            }
+            let _ = shortcut;
+            Err(PortError::new(
+                "hotkey_unavailable",
+                "X11 原生热键端口等待宿主消息循环接入",
+            ))
         }
     }
 

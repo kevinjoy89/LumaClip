@@ -838,6 +838,43 @@ pub trait CapabilitiesPort: Send {
     fn snapshot(&self) -> PlatformCapabilities;
 }
 
+impl<T> CapabilitiesPort for Box<T>
+where
+    T: CapabilitiesPort + ?Sized,
+{
+    fn snapshot(&self) -> PlatformCapabilities {
+        (**self).snapshot()
+    }
+}
+
+/// 持有启动时能力快照的生产端口
+///
+/// 平台集成层在进程启动时完成探测，应用服务只读取这个不可变快照
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug)]
+pub struct StaticCapabilities {
+    /// 平台探测得到的能力快照
+    pub state: PlatformCapabilities,
+}
+
+impl StaticCapabilities {
+    /// 创建持有指定快照的能力端口
+    ///
+    /// @param state 平台探测得到的能力快照
+    /// @return 生产能力端口
+    pub fn new(state: PlatformCapabilities) -> Self {
+        Self { state }
+    }
+}
+
+impl CapabilitiesPort for StaticCapabilities {
+    fn snapshot(&self) -> PlatformCapabilities {
+        self.state.clone()
+    }
+}
+
 /// 诊断日志端口收到的脱敏记录
 ///
 /// @author LumaClip Contributors
@@ -1022,6 +1059,24 @@ impl GlobalHotkeyPort for NoopGlobalHotkey {
         Err(PortError::new(
             "hotkey_unavailable",
             "当前进程未接入系统全局快捷键后端",
+        ))
+    }
+}
+
+/// 未接入全局快捷键宿主时的公开降级端口
+///
+/// 平台入口可以使用该端口表达能力缺失，而无需依赖测试 fake
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Default)]
+pub struct UnavailableGlobalHotkey;
+
+impl GlobalHotkeyPort for UnavailableGlobalHotkey {
+    fn register(&mut self, _shortcut: &str) -> Result<(), PortError> {
+        Err(PortError::new(
+            "hotkey_unavailable",
+            "当前平台未提供全局快捷键后端",
         ))
     }
 }

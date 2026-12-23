@@ -302,8 +302,11 @@ where
 #[cfg(windows)]
 pub mod native {
     use super::{WindowsClipboardApi, WindowsClipboardSnapshot};
-    use crate::native_command::{capture, now_ms, run, sequence, write};
-    use crate::{AutoPastePort, ForegroundWindowPort, PortError};
+    use crate::native_command::{capture, command_available, now_ms, run, sequence, write};
+    use crate::{
+        AutoPastePort, CapabilityStatus, ForegroundWindowPort, GlobalHotkeyPort,
+        PlatformCapabilities, PortError,
+    };
 
     /// 通过 PowerShell 系统命令接入 Windows 剪切板
     ///
@@ -423,6 +426,83 @@ public static class LumaClipWindow {{
                 ],
             )
             .map_err(|error| PortError::new("auto_paste_failed", error.message))
+        }
+    }
+
+    /// Windows 平台能力快照
+    ///
+    /// 快照根据 PowerShell 系统边界是否可启动生成，权限错误只影响对应能力
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct WindowsCapabilities {
+        /// 系统剪切板状态
+        pub clipboard: CapabilityStatus,
+        /// 全局快捷键状态
+        pub global_hotkey: CapabilityStatus,
+        /// 自动粘贴状态
+        pub auto_paste: CapabilityStatus,
+        /// 原前台窗口恢复状态
+        pub foreground_window: CapabilityStatus,
+    }
+
+    impl WindowsCapabilities {
+        /// 探测当前 Windows 命令边界
+        ///
+        /// @return Windows 平台能力快照
+        pub fn from_environment() -> Self {
+            let powershell_available = command_available("powershell.exe");
+            let command_status = if powershell_available {
+                CapabilityStatus::Available
+            } else {
+                CapabilityStatus::Unavailable {
+                    reason: "未找到 powershell.exe 系统边界".into(),
+                }
+            };
+            Self {
+                clipboard: command_status.clone(),
+                global_hotkey: CapabilityStatus::Unavailable {
+                    reason: "Windows 原生热键端口等待宿主消息循环接入".into(),
+                },
+                auto_paste: command_status.clone(),
+                foreground_window: command_status,
+            }
+        }
+
+        /// 将 Windows 能力转换为应用服务通用快照
+        ///
+        /// @return 应用服务平台能力快照
+        pub fn platform_capabilities(&self) -> PlatformCapabilities {
+            PlatformCapabilities {
+                clipboard: self.clipboard.clone(),
+                global_hotkey: self.global_hotkey.clone(),
+                auto_paste: self.auto_paste.clone(),
+                foreground_window: self.foreground_window.clone(),
+            }
+        }
+    }
+
+    /// Windows 原生全局快捷键边界
+    ///
+    /// 当前宿主没有系统消息循环时明确报告不可用
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct WindowsCommandGlobalHotkey;
+
+    impl GlobalHotkeyPort for WindowsCommandGlobalHotkey {
+        fn register(&mut self, shortcut: &str) -> Result<(), PortError> {
+            if shortcut.trim().is_empty() {
+                return Err(PortError::new("hotkey_invalid", "全局快捷键不能为空"));
+            }
+            let _ = command_available("powershell.exe");
+            let _ = shortcut;
+            Err(PortError::new(
+                "hotkey_unavailable",
+                "Windows 原生热键端口等待宿主消息循环接入",
+            ))
         }
     }
 

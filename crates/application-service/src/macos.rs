@@ -181,6 +181,22 @@ impl MacClipboardCapabilities {
             source_app: CapabilityStatus::Available,
         }
     }
+
+    /// 将 macOS 剪切板权限映射为应用服务能力
+    ///
+    /// @param global_hotkey 全局快捷键状态
+    /// @return 应用服务平台能力快照
+    pub fn platform_capabilities_with_hotkey(
+        &self,
+        global_hotkey: CapabilityStatus,
+    ) -> super::PlatformCapabilities {
+        super::PlatformCapabilities {
+            clipboard: self.clipboard.clone(),
+            global_hotkey,
+            auto_paste: self.auto_paste.clone(),
+            foreground_window: self.accessibility.clone(),
+        }
+    }
 }
 
 /// macOS 文本剪切板端口适配器
@@ -366,8 +382,10 @@ where
 #[cfg(target_os = "macos")]
 pub mod native {
     use super::{MacClipboardApi, MacClipboardSnapshot};
-    use crate::native_command::{capture, now_ms, run, sequence, write};
-    use crate::{AutoPastePort, ForegroundWindowPort, PortError};
+    use crate::native_command::{capture, command_available, now_ms, run, sequence, write};
+    use crate::{
+        AutoPastePort, CapabilityStatus, ForegroundWindowPort, GlobalHotkeyPort, PortError,
+    };
 
     /// 通过 `pbpaste` 和 `pbcopy` 接入 macOS 系统剪切板
     ///
@@ -377,6 +395,39 @@ pub mod native {
     /// @since 2026-12-23
     #[derive(Clone, Copy, Debug, Default)]
     pub struct MacCommandClipboard;
+
+    impl MacCommandClipboard {
+        /// 探测 macOS 剪切板和辅助功能权限
+        ///
+        /// @return macOS 剪切板能力快照
+        pub fn capabilities(&self) -> super::MacClipboardCapabilities {
+            let clipboard = if command_available("pbpaste") && command_available("pbcopy") {
+                CapabilityStatus::Available
+            } else {
+                CapabilityStatus::Unavailable {
+                    reason: "未找到 pbpaste 或 pbcopy 剪切板边界".into(),
+                }
+            };
+            let accessibility = match capture(
+                "osascript",
+                &[
+                    "-e",
+                    "tell application \"System Events\" to get name of first process whose frontmost is true",
+                ],
+            ) {
+                Ok(_) => CapabilityStatus::Available,
+                Err(_) => CapabilityStatus::Unavailable {
+                    reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                },
+            };
+            super::MacClipboardCapabilities {
+                clipboard,
+                accessibility: accessibility.clone(),
+                auto_paste: accessibility.clone(),
+                source_app: accessibility,
+            }
+        }
+    }
 
     impl MacClipboardApi for MacCommandClipboard {
         fn next_change(&mut self) -> Result<MacClipboardSnapshot, crate::PortError> {
@@ -450,6 +501,29 @@ pub mod native {
 
     /// macOS 原生剪切板边界的兼容别名
     pub type MacNativeBoundary = MacCommandClipboard;
+
+    /// macOS 原生全局快捷键边界
+    ///
+    /// 当前宿主没有系统消息循环时明确报告不可用
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct MacCommandGlobalHotkey;
+
+    impl GlobalHotkeyPort for MacCommandGlobalHotkey {
+        fn register(&mut self, shortcut: &str) -> Result<(), PortError> {
+            if shortcut.trim().is_empty() {
+                return Err(PortError::new("hotkey_invalid", "全局快捷键不能为空"));
+            }
+            let _ = command_available("osascript");
+            let _ = shortcut;
+            Err(PortError::new(
+                "hotkey_unavailable",
+                "macOS 原生热键端口等待宿主消息循环接入",
+            ))
+        }
+    }
 }
 
 /// 非 macOS 构建的适配器边界
