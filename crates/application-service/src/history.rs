@@ -3,6 +3,7 @@ use super::{
     HistoryPort, PortError,
 };
 use clipboard_domain::{ClipKind, ClipRecord, SearchPage, SearchQuery, SensitiveState, SourceApp};
+use rusqlite::{params, types::Type, Connection};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
@@ -165,6 +166,7 @@ impl ContentRepresentation {
 /// @since 2026-12-23
 pub struct PersistentHistory {
     path: PathBuf,
+    sqlite_path: PathBuf,
     records: Vec<ClipRecord>,
     next_id: i64,
     clock: Box<dyn HistoryClock>,
@@ -194,7 +196,15 @@ impl PersistentHistory {
         C: HistoryClock + 'static,
     {
         let path = path.into();
-        let mut records = if path.exists() {
+        let sqlite_path = sqlite_history_path(&path);
+        let sqlite_state = if sqlite_path.exists() {
+            read_sqlite_state(&sqlite_path)?
+        } else {
+            None
+        };
+        let mut records = if let Some((records, _, _)) = sqlite_state.as_ref() {
+            records.clone()
+        } else if path.exists() {
             let bytes = fs::read(&path).map_err(|error| {
                 PortError::new("history_read_failed", format!("读取历史文件失败: {error}"))
             })?;
@@ -211,7 +221,10 @@ impl PersistentHistory {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let ignored_source_apps = read_ignored_source_apps(&path)?;
+        let ignored_source_apps = sqlite_state
+            .as_ref()
+            .map(|(_, _, ignored)| ignored.clone())
+            .unwrap_or(read_ignored_source_apps(&path)?);
         let mut representations: HashMap<i64, ClipboardRepresentations> = records
             .iter()
             .filter_map(|record| {
@@ -223,20 +236,29 @@ impl PersistentHistory {
                 })
             })
             .collect();
-        for (id, values) in read_representations(&path)? {
+        for (id, values) in sqlite_state
+            .as_ref()
+            .map(|(_, representations, _)| representations.clone())
+            .unwrap_or(read_representations(&path)?)
+        {
             if records.iter().any(|record| record.id == id) {
                 representations.insert(id, values);
             }
         }
-        Ok(Self {
+        let history = Self {
             path,
+            sqlite_path,
             records,
             next_id,
             clock: Box::new(clock),
             retention: RetentionPolicy::default(),
             ignored_source_apps,
             representations,
-        })
+        };
+        if sqlite_state.is_none() {
+            history.persist_sqlite()?;
+        }
+        Ok(history)
     }
 
     /// 创建一个内存历史并在需要时绑定持久化路径
@@ -388,7 +410,100 @@ impl PersistentHistory {
             })?;
         }
         atomic_write(&self.path, encoded, "写入历史文件失败")?;
-        self.persist_representations()
+        self.persist_representations()?;
+        self.persist_sqlite()
+    }
+
+    fn persist_sqlite(&self) -> Result<(), PortError> {
+        let parent = self
+            .sqlite_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            fs::create_dir_all(parent).map_err(|e| {
+                PortError::new(
+                    "history_write_failed",
+                    format!("创建 SQLite 历史目录失败: {e}"),
+                )
+            })?;
+        }
+        let mut connection = Connection::open(&self.sqlite_path).map_err(|e| {
+            PortError::new("history_write_failed", format!("打开 SQLite 历史失败: {e}"))
+        })?;
+        connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS schema_version(version INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS clips(id INTEGER PRIMARY KEY,kind INTEGER NOT NULL,preview TEXT NOT NULL,plain_text TEXT,source_process TEXT,source_display TEXT,created_at_ms INTEGER NOT NULL,last_used_at_ms INTEGER,pinned INTEGER NOT NULL,sensitive INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS representations(clip_id INTEGER NOT NULL,ordinal INTEGER NOT NULL,kind TEXT NOT NULL,mime_type TEXT,name TEXT,uri TEXT,data BLOB,PRIMARY KEY(clip_id,ordinal)); CREATE TABLE IF NOT EXISTS ignored_source_apps(process_name TEXT PRIMARY KEY); CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts USING fts5(clip_id UNINDEXED, searchable);").map_err(|e| PortError::new("history_write_failed", format!("初始化 SQLite 历史失败: {e}")))?;
+        let transaction = connection.transaction().map_err(|e| {
+            PortError::new("history_write_failed", format!("开启 SQLite 事务失败: {e}"))
+        })?;
+        transaction
+            .execute("INSERT INTO schema_version(version) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version)", [])
+            .map_err(|e| PortError::new("history_write_failed", format!("写入 SQLite schema 版本失败: {e}")))?;
+        transaction
+            .execute_batch("DELETE FROM clips; DELETE FROM representations; DELETE FROM ignored_source_apps; DELETE FROM clips_fts;")
+            .map_err(|e| PortError::new("history_write_failed", format!("清理 SQLite 历史失败: {e}")))?;
+        for record in &self.records {
+            transaction
+                .execute(
+                    "INSERT INTO clips VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    params![
+                        record.id,
+                        encode_clip_kind(record.kind),
+                        record.preview,
+                        record.plain_text,
+                        record.source_app.as_ref().map(|s| s.process_name.clone()),
+                        record
+                            .source_app
+                            .as_ref()
+                            .and_then(|s| s.display_name.clone()),
+                        record.created_at_ms,
+                        record.last_used_at_ms,
+                        i64::from(record.pinned),
+                        encode_sensitive_state(record.sensitive)
+                    ],
+                )
+                .map_err(|e| {
+                    PortError::new("history_write_failed", format!("写入 SQLite 条目失败: {e}"))
+                })?;
+            if let Some(values) = self.representations.get(&record.id) {
+                for (ordinal, value) in values.iter().enumerate() {
+                    let (kind, mime, name, uri, data) = sqlite_representation(value);
+                    transaction
+                        .execute(
+                            "INSERT INTO representations VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                            params![record.id, ordinal as i64, kind, mime, name, uri, data],
+                        )
+                        .map_err(|e| {
+                            PortError::new(
+                                "history_write_failed",
+                                format!("写入 SQLite 表示失败: {e}"),
+                            )
+                        })?;
+                }
+            }
+            transaction
+                .execute(
+                    "INSERT INTO clips_fts(clip_id, searchable) VALUES (?1, ?2)",
+                    params![record.id, searchable_fields(record).join(" ")],
+                )
+                .map_err(|e| {
+                    PortError::new(
+                        "history_write_failed",
+                        format!("写入 SQLite 搜索索引失败: {e}"),
+                    )
+                })?;
+        }
+        for name in &self.ignored_source_apps {
+            transaction
+                .execute("INSERT INTO ignored_source_apps VALUES (?1)", [name])
+                .map_err(|e| {
+                    PortError::new(
+                        "history_write_failed",
+                        format!("写入 SQLite 忽略规则失败: {e}"),
+                    )
+                })?;
+        }
+        transaction.commit().map_err(|e| {
+            PortError::new("history_write_failed", format!("提交 SQLite 事务失败: {e}"))
+        })
     }
 
     /// 将内容表示写入独立伴随文件，避免改变旧历史文件的字段契约
@@ -585,6 +700,7 @@ impl HistoryPort for PersistentHistory {
         let deleted = self.clear_all_records()?;
         self.representations.clear();
         self.persist_representations()?;
+        self.persist_sqlite()?;
         Ok(deleted)
     }
 
@@ -711,7 +827,8 @@ impl HistoryPort for PersistentHistory {
             self.ignored_source_apps
                 .retain(|name| name != &process_name);
         }
-        self.persist_ignored_source_apps()
+        self.persist_ignored_source_apps()?;
+        self.persist_sqlite()
     }
 
     fn representations(&mut self, id: i64) -> Result<Option<ClipboardRepresentations>, PortError> {
@@ -747,6 +864,257 @@ fn representations_path(history_path: &Path) -> PathBuf {
     let mut path = history_path.as_os_str().to_os_string();
     path.push(".representations");
     PathBuf::from(path)
+}
+
+/// 返回 SQLite 历史数据库路径。
+fn sqlite_history_path(history_path: &Path) -> PathBuf {
+    let mut path = history_path.as_os_str().to_os_string();
+    path.push(".sqlite");
+    PathBuf::from(path)
+}
+
+type SqliteState = (
+    Vec<ClipRecord>,
+    Vec<(i64, ClipboardRepresentations)>,
+    Vec<String>,
+);
+
+fn read_sqlite_state(path: &Path) -> Result<Option<SqliteState>, PortError> {
+    let connection = Connection::open(path).map_err(|error| {
+        PortError::new(
+            "history_read_failed",
+            format!("打开 SQLite 历史失败: {error}"),
+        )
+    })?;
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS clips (
+                 id INTEGER PRIMARY KEY,
+                 kind INTEGER NOT NULL,
+                 preview TEXT NOT NULL,
+                 plain_text TEXT,
+                 source_process TEXT,
+                 source_display TEXT,
+                 created_at_ms INTEGER NOT NULL,
+                 last_used_at_ms INTEGER,
+                 pinned INTEGER NOT NULL,
+                 sensitive INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS representations (
+                 clip_id INTEGER NOT NULL,
+                 ordinal INTEGER NOT NULL,
+                 kind TEXT NOT NULL,
+                 mime_type TEXT,
+                 name TEXT,
+                 uri TEXT,
+                 data BLOB,
+                 PRIMARY KEY (clip_id, ordinal)
+             );
+             CREATE TABLE IF NOT EXISTS ignored_source_apps (process_name TEXT PRIMARY KEY);
+             CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts USING fts5(clip_id UNINDEXED, searchable);
+             INSERT INTO schema_version(version) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version);",
+        )
+        .map_err(|error| PortError::new("history_write_failed", format!("初始化 SQLite 历史失败: {error}")))?;
+    let mut statement = connection
+        .prepare("SELECT id, kind, preview, plain_text, source_process, source_display, created_at_ms, last_used_at_ms, pinned, sensitive FROM clips ORDER BY id")
+        .map_err(|error| PortError::new("history_read_failed", format!("读取 SQLite 条目失败: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            let source_process: Option<String> = row.get(4)?;
+            let source_display: Option<String> = row.get(5)?;
+            Ok(ClipRecord {
+                id: row.get(0)?,
+                kind: decode_clip_kind(row.get::<_, i64>(1)?)?,
+                preview: row.get(2)?,
+                plain_text: row.get(3)?,
+                source_app: source_process.map(|process_name| SourceApp {
+                    process_name,
+                    display_name: source_display,
+                }),
+                created_at_ms: row.get(6)?,
+                last_used_at_ms: row.get(7)?,
+                pinned: row.get::<_, i64>(8)? != 0,
+                sensitive: decode_sensitive_state(row.get::<_, i64>(9)?)?,
+            })
+        })
+        .map_err(|error| {
+            PortError::new(
+                "history_read_failed",
+                format!("读取 SQLite 条目失败: {error}"),
+            )
+        })?;
+    let records = rows.collect::<Result<Vec<_>, _>>().map_err(|error| {
+        PortError::new(
+            "history_read_failed",
+            format!("解析 SQLite 条目失败: {error}"),
+        )
+    })?;
+    let mut representations = Vec::new();
+    let mut statement = connection.prepare("SELECT clip_id, ordinal, kind, mime_type, name, uri, data FROM representations ORDER BY clip_id, ordinal").map_err(|error| PortError::new("history_read_failed", format!("读取 SQLite 表示失败: {error}")))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<String>>(5)?,
+                row.get::<_, Option<Vec<u8>>>(6)?,
+            ))
+        })
+        .map_err(|error| {
+            PortError::new(
+                "history_read_failed",
+                format!("读取 SQLite 表示失败: {error}"),
+            )
+        })?;
+    let mut grouped: HashMap<i64, Vec<ClipboardRepresentation>> = HashMap::new();
+    for row in rows {
+        let (clip_id, _, kind, mime, name, uri, data) = row.map_err(|error| {
+            PortError::new(
+                "history_read_failed",
+                format!("解析 SQLite 表示失败: {error}"),
+            )
+        })?;
+        let value = match kind.as_str() {
+            "plain" => ClipboardRepresentation::PlainText(sqlite_utf8(data, "纯文本")?),
+            "html" => ClipboardRepresentation::Html(sqlite_utf8(data, "HTML")?),
+            "rich" => ClipboardRepresentation::RichText {
+                mime_type: sqlite_required(mime, "富文本 MIME")?,
+                data: sqlite_required(data, "富文本数据")?,
+            },
+            "image" => ClipboardRepresentation::Image {
+                mime_type: sqlite_required(mime, "图片 MIME")?,
+                data: sqlite_required(data, "图片数据")?,
+            },
+            "file" => ClipboardRepresentation::File {
+                name: sqlite_required(name, "文件名")?,
+                mime_type: mime,
+                uri: sqlite_required(uri, "文件 URI")?,
+            },
+            "uri" => ClipboardRepresentation::Uri {
+                uri: sqlite_required(uri, "URI")?,
+            },
+            _ => continue,
+        };
+        grouped.entry(clip_id).or_default().push(value);
+    }
+    for (id, values) in grouped {
+        representations.push((id, ClipboardRepresentations::new(values)));
+    }
+    let ignored = connection
+        .prepare("SELECT process_name FROM ignored_source_apps ORDER BY process_name")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get(0))
+                .and_then(|rows| rows.collect())
+        })
+        .map_err(|error| {
+            PortError::new(
+                "history_read_failed",
+                format!("读取 SQLite 忽略规则失败: {error}"),
+            )
+        })?;
+    Ok(Some((records, representations, ignored)))
+}
+
+fn decode_clip_kind(value: i64) -> rusqlite::Result<ClipKind> {
+    match value {
+        0 => Ok(ClipKind::Text),
+        1 => Ok(ClipKind::Html),
+        2 => Ok(ClipKind::Image),
+        3 => Ok(ClipKind::FileUri),
+        value => Err(rusqlite::Error::FromSqlConversionFailure(
+            1,
+            Type::Integer,
+            format!("未知的 SQLite 剪贴板类型: {value}").into(),
+        )),
+    }
+}
+fn sqlite_required<T>(value: Option<T>, field: &str) -> Result<T, PortError> {
+    value.ok_or_else(|| PortError::new("history_decode_failed", format!("SQLite 表示缺少 {field}")))
+}
+fn sqlite_utf8(value: Option<Vec<u8>>, field: &str) -> Result<String, PortError> {
+    let bytes = sqlite_required(value, field)?;
+    String::from_utf8(bytes).map_err(|error| {
+        PortError::new(
+            "history_decode_failed",
+            format!("SQLite {field}不是 UTF-8: {error}"),
+        )
+    })
+}
+fn decode_sensitive_state(value: i64) -> rusqlite::Result<SensitiveState> {
+    match value {
+        0 => Ok(SensitiveState::Normal),
+        1 => Ok(SensitiveState::Excluded),
+        2 => Ok(SensitiveState::PendingReview),
+        value => Err(rusqlite::Error::FromSqlConversionFailure(
+            9,
+            Type::Integer,
+            format!("未知的 SQLite 敏感状态: {value}").into(),
+        )),
+    }
+}
+fn encode_clip_kind(value: ClipKind) -> i64 {
+    match value {
+        ClipKind::Text => 0,
+        ClipKind::Html => 1,
+        ClipKind::Image => 2,
+        ClipKind::FileUri => 3,
+    }
+}
+fn encode_sensitive_state(value: SensitiveState) -> i64 {
+    match value {
+        SensitiveState::Normal => 0,
+        SensitiveState::Excluded => 1,
+        SensitiveState::PendingReview => 2,
+    }
+}
+fn sqlite_representation(
+    value: &ClipboardRepresentation,
+) -> (
+    &'static str,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<Vec<u8>>,
+) {
+    match value {
+        ClipboardRepresentation::PlainText(text) => {
+            ("plain", None, None, None, Some(text.as_bytes().to_vec()))
+        }
+        ClipboardRepresentation::Html(text) => {
+            ("html", None, None, None, Some(text.as_bytes().to_vec()))
+        }
+        ClipboardRepresentation::RichText { mime_type, data } => (
+            "rich",
+            Some(mime_type.clone()),
+            None,
+            None,
+            Some(data.clone()),
+        ),
+        ClipboardRepresentation::Image { mime_type, data } => (
+            "image",
+            Some(mime_type.clone()),
+            None,
+            None,
+            Some(data.clone()),
+        ),
+        ClipboardRepresentation::File {
+            name,
+            mime_type,
+            uri,
+        } => (
+            "file",
+            mime_type.clone(),
+            Some(name.clone()),
+            Some(uri.clone()),
+            None,
+        ),
+        ClipboardRepresentation::Uri { uri } => ("uri", None, None, Some(uri.clone()), None),
+    }
 }
 
 /// 生成全部表示集合的稳定身份
@@ -1375,6 +1743,9 @@ mod tests {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(".representations");
         let _ = std::fs::remove_file(sidecar);
+        let mut sqlite = path.as_os_str().to_os_string();
+        sqlite.push(".sqlite");
+        let _ = std::fs::remove_file(sqlite);
         path
     }
 
@@ -1433,6 +1804,57 @@ mod tests {
         assert!(matches!(second, CaptureResult::Updated(_)));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(sidecar);
+    }
+
+    /// SQLite 主存储必须在重启后恢复全部表示、忽略规则和最近使用状态。
+    #[test]
+    fn sqlite_backend_survives_restart_with_representations_and_ignore_rules() {
+        let path = test_path();
+        let representations = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("sqlite text".into()),
+            ClipboardRepresentation::Html("<b>sqlite</b>".into()),
+            ClipboardRepresentation::RichText {
+                mime_type: "text/rtf".into(),
+                data: br"{\\rtf1 sqlite}".to_vec(),
+            },
+        ]);
+        {
+            let mut history = PersistentHistory::open_with_clock(&path, FixedClock(7_000)).unwrap();
+            history
+                .capture_with_representations(&ClipboardObservation::with_representations(
+                    representations.clone(),
+                    Some(SourceApp {
+                        process_name: "Editor".into(),
+                        display_name: Some("Editor".into()),
+                    }),
+                    6_500,
+                ))
+                .unwrap();
+            history.mark_used_at(1, 6_900).unwrap();
+            history
+                .set_source_app_ignored("Password Manager", true)
+                .unwrap();
+        }
+
+        let sqlite_path = {
+            let mut path = path.as_os_str().to_os_string();
+            path.push(".sqlite");
+            PathBuf::from(path)
+        };
+        assert!(sqlite_path.exists());
+
+        let mut reopened = PersistentHistory::open_with_clock(&path, FixedClock(8_000)).unwrap();
+        let record = reopened.get(1).unwrap().expect("SQLite 条目应恢复");
+        assert_eq!(record.last_used_at_ms, Some(6_900));
+        assert_eq!(record.source_app.unwrap().process_name, "Editor");
+        assert_eq!(reopened.representations(1).unwrap(), Some(representations));
+        assert_eq!(
+            reopened.ignored_source_apps().unwrap(),
+            vec!["password manager"]
+        );
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(sqlite_path);
     }
 
     /// 损坏的历史文件必须返回可展示的稳定解码错误
