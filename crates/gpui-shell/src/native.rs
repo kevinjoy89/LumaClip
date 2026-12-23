@@ -5,7 +5,7 @@ use crate::{
 use clipboard_domain::ClipRecord;
 use gpui::{
     div, prelude::*, px, rgb, size, AnyElement, App, Context, FocusHandle, KeyDownEvent,
-    MouseButton, Render, Window,
+    MouseButton, Render, Role, Window,
 };
 use gpui_platform::application;
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -582,6 +582,14 @@ impl NativeResidentView {
         let rows = picker.results.iter().enumerate().map(|(index, item)| {
             let mut row = div()
                 .id(format!("quick-picker-result-{index}"))
+                .role(Role::ListItem)
+                .aria_label(item.preview.clone())
+                .aria_position_in_set(index + 1)
+                .aria_size_of_set(picker.results.len())
+                .aria_selected(matches!(
+                    picker.focused,
+                    FocusTarget::Result(focused) if focused == index
+                ))
                 .w_full()
                 .p_2()
                 .cursor_pointer()
@@ -598,6 +606,8 @@ impl NativeResidentView {
         });
         let mut close = div()
             .id("quick-picker-close")
+            .role(Role::Button)
+            .aria_label("关闭快速选择器")
             .p_2()
             .cursor_pointer()
             .child("关闭");
@@ -615,14 +625,31 @@ impl NativeResidentView {
                     .bg(rgb(0xF4F5F7))
                     .text_color(rgb(0x1D2025))
                     .child(localizer.text(StringKey::QuickPicker))
-                    .child(div().p_2().bg(rgb(0xFFFFFF)).child(search_value))
+                    .child(
+                        div()
+                            .id("quick-picker-search")
+                            .role(Role::TextInput)
+                            .aria_label(localizer.text(StringKey::SearchPlaceholder))
+                            .aria_value(search_value.clone())
+                            .p_2()
+                            .bg(rgb(0xFFFFFF))
+                            .child(search_value),
+                    )
                     .child(count_label)
                     .child(if picker.empty {
                         localizer.text(StringKey::HistoryList)
                     } else {
                         ""
                     })
-                    .children(rows)
+                    .child(
+                        div()
+                            .id("quick-picker-history-list")
+                            .role(Role::List)
+                            .aria_label(localizer.text(StringKey::HistoryList))
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
                     .child(close)
             })
             .into_any_element()
@@ -647,6 +674,10 @@ impl NativeResidentView {
         let rows = library.results.iter().enumerate().map(|(index, item)| {
             let mut row = div()
                 .id(format!("library-result-{index}"))
+                .role(Role::ListItem)
+                .aria_label(item.preview.clone())
+                .aria_position_in_set(index + 1)
+                .aria_size_of_set(library.results.len())
                 .w_full()
                 .p_2()
                 .cursor_pointer()
@@ -667,9 +698,26 @@ impl NativeResidentView {
                     .bg(rgb(0xF4F5F7))
                     .text_color(rgb(0x1D2025))
                     .child(localizer.text(StringKey::HistoryList))
-                    .child(div().p_2().bg(rgb(0xFFFFFF)).child(search_value))
+                    .child(
+                        div()
+                            .id("library-search")
+                            .role(Role::TextInput)
+                            .aria_label(localizer.text(StringKey::SearchPlaceholder))
+                            .aria_value(search_value.clone())
+                            .p_2()
+                            .bg(rgb(0xFFFFFF))
+                            .child(search_value),
+                    )
                     .child(count_label)
-                    .children(rows)
+                    .child(
+                        div()
+                            .id("library-history-list")
+                            .role(Role::List)
+                            .aria_label(localizer.text(StringKey::HistoryList))
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .children(rows),
+                    )
                     .child(if library.clear_all_confirmation_pending {
                         "确认清空全部历史"
                     } else {
