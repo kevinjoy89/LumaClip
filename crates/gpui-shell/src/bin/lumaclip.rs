@@ -70,9 +70,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let capture_running_thread = Arc::clone(&capture_running);
     let capture_thread = thread::spawn(move || {
         let mut source = native_observation_source();
+        let mut last_error: Option<(String, String)> = None;
         while capture_running_thread.load(Ordering::Relaxed) {
             match source.next_observation() {
                 Ok(Some(observation)) => {
+                    last_error = None;
                     if capture_handle
                         .send(ResidentEvent::Capture(observation))
                         .is_err()
@@ -80,12 +82,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                 }
-                Ok(None) => thread::sleep(Duration::from_millis(100)),
+                Ok(None) => {
+                    last_error = None;
+                    thread::sleep(Duration::from_millis(100));
+                }
                 Err(error) => {
-                    eprintln!(
-                        "clipboard observer unavailable ({}): {}",
-                        error.code, error.message
-                    );
+                    let error_key = (error.code.clone(), error.message.clone());
+                    if last_error.as_ref() != Some(&error_key) {
+                        eprintln!(
+                            "clipboard observer unavailable ({}): {}",
+                            error.code, error.message
+                        );
+                        last_error = Some(error_key);
+                    }
                     thread::sleep(Duration::from_millis(500));
                 }
             }
@@ -94,8 +103,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_thread = thread::spawn(move || runtime.run());
 
     let mut quit_requested = false;
-    for line in io::stdin().lock().lines() {
-        let line = line?;
+    let mut input_error = None;
+    for line_result in io::stdin().lock().lines() {
+        let line = match line_result {
+            Ok(line) => line,
+            Err(error) => {
+                eprintln!("stdin read failed: {}", error);
+                input_error = Some(error);
+                break;
+            }
+        };
         let Some(event) = parse_event(&line) else {
             eprintln!("unknown command: {}", line.trim());
             continue;
@@ -120,6 +137,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     capture_thread
         .join()
         .map_err(|_| "clipboard observer thread panicked")?;
+    if let Some(error) = input_error {
+        return Err(error.into());
+    }
     eprintln!(
         "LumaClip resident runtime stopped after {} events (running={})",
         report.processed_events, report.view.running
