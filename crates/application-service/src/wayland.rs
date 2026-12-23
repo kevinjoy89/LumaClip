@@ -772,8 +772,10 @@ pub type WaylandTextCaptureRunner<A> = WaylandTextCapture<A>;
 /// @since 2026-12-23
 pub mod native {
     use super::{WaylandClipboardApi, WaylandClipboardSnapshot};
-    use crate::native_command::{capture, now_ms, sequence, write};
-    use crate::{GlobalHotkeyPort, PortError};
+    use crate::native_command::{
+        capture, capture_bytes, now_ms, sequence_bytes, write, write_bytes,
+    };
+    use crate::{ClipboardRepresentation, ClipboardRepresentations, GlobalHotkeyPort, PortError};
 
     /// 通过 `wl-paste` 和 `wl-copy` 接入 Wayland data-control 剪切板
     ///
@@ -787,16 +789,133 @@ pub mod native {
     impl WaylandClipboardApi for WaylandCommandClipboard {
         fn next_change(&mut self) -> Result<WaylandClipboardSnapshot, crate::PortError> {
             let text = capture("wl-paste", &["--no-newline"])?;
-            Ok(WaylandClipboardSnapshot::text(
-                sequence(&text),
-                text,
+            let mut values = vec![ClipboardRepresentation::PlainText(text)];
+            append_text_representation(&mut values, "text/html");
+            append_bytes_representation(&mut values, "text/rtf");
+            append_bytes_representation(&mut values, "image/png");
+            let representations = ClipboardRepresentations::new(values);
+            Ok(WaylandClipboardSnapshot::with_representations(
+                representation_sequence(&representations),
+                representations,
                 now_ms(),
+                clipboard_domain::SensitiveState::Normal,
             ))
         }
 
         fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
             write("wl-copy", &[], text)
         }
+
+        fn write_representations(
+            &mut self,
+            representations: &ClipboardRepresentations,
+            mode: clipboard_domain::PasteMode,
+        ) -> Result<(), crate::PortError> {
+            if matches!(mode, clipboard_domain::PasteMode::PlainText) {
+                return write_plain_text(self, representations);
+            }
+            for value in representations.iter() {
+                let (ClipboardRepresentation::Image { mime_type, data }
+                | ClipboardRepresentation::RichText { mime_type, data }) = value
+                else {
+                    continue;
+                };
+                if mime_type.eq_ignore_ascii_case("text/html")
+                    || mime_type.eq_ignore_ascii_case("text/rtf")
+                    || mime_type.eq_ignore_ascii_case("image/png")
+                {
+                    return write_bytes("wl-copy", &["--type", mime_type], data);
+                }
+            }
+            if let Some(html) = representations.iter().find_map(|value| match value {
+                ClipboardRepresentation::Html(value) => Some(value.as_bytes()),
+                _ => None,
+            }) {
+                return write_bytes("wl-copy", &["--type", "text/html"], html);
+            }
+            write_plain_text(self, representations)
+        }
+    }
+
+    /// 尝试读取指定 MIME 类型的 UTF-8 表示并追加到集合
+    ///
+    /// @param values 表示集合
+    /// @param mime_type 要读取的 MIME 类型
+    fn append_text_representation(values: &mut Vec<ClipboardRepresentation>, mime_type: &str) {
+        let Ok(value) = capture("wl-paste", &["--no-newline", "--type", mime_type]) else {
+            return;
+        };
+        if value.is_empty() || !mime_type.eq_ignore_ascii_case("text/html") {
+            return;
+        }
+        values.push(ClipboardRepresentation::Html(value));
+    }
+
+    /// 尝试读取指定 MIME 类型的二进制表示并追加到集合
+    ///
+    /// @param values 表示集合
+    /// @param mime_type 要读取的 MIME 类型
+    fn append_bytes_representation(values: &mut Vec<ClipboardRepresentation>, mime_type: &str) {
+        let Ok(data) = capture_bytes("wl-paste", &["--no-newline", "--type", mime_type]) else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        if mime_type.starts_with("image/") {
+            values.push(ClipboardRepresentation::Image {
+                mime_type: mime_type.into(),
+                data,
+            });
+        } else {
+            values.push(ClipboardRepresentation::RichText {
+                mime_type: mime_type.into(),
+                data,
+            });
+        }
+    }
+
+    /// 计算所有表示的变化令牌
+    ///
+    /// @param representations 剪切板表示集合
+    /// @return 稳定的非零变化令牌
+    fn representation_sequence(representations: &ClipboardRepresentations) -> u64 {
+        let mut bytes = Vec::new();
+        for value in representations.iter() {
+            match value {
+                ClipboardRepresentation::PlainText(text) | ClipboardRepresentation::Html(text) => {
+                    bytes.extend_from_slice(text.as_bytes());
+                }
+                ClipboardRepresentation::RichText { mime_type, data }
+                | ClipboardRepresentation::Image { mime_type, data } => {
+                    bytes.extend_from_slice(mime_type.as_bytes());
+                    bytes.extend_from_slice(data);
+                }
+                ClipboardRepresentation::File { uri, .. }
+                | ClipboardRepresentation::Uri { uri } => bytes.extend_from_slice(uri.as_bytes()),
+            }
+        }
+        sequence_bytes(&bytes)
+    }
+
+    /// 用集合中的纯文本表示写回 Wayland 剪切板
+    ///
+    /// @param clipboard Wayland 剪切板端口
+    /// @param representations 剪切板表示集合
+    /// @return 写回成功时返回 `Ok(())`
+    /// @throws PortError 没有纯文本表示或系统写回失败时返回
+    fn write_plain_text(
+        clipboard: &mut WaylandCommandClipboard,
+        representations: &ClipboardRepresentations,
+    ) -> Result<(), PortError> {
+        let text = representations
+            .plain_text()
+            .map(str::to_owned)
+            .or_else(|| representations.preview_source())
+            .ok_or_else(|| {
+                PortError::new("plain_text_unavailable", "剪切板表示中没有可写回的纯文本")
+            })?;
+        clipboard.write_text(&text)
     }
 
     /// Wayland 原生剪切板边界的兼容别名
