@@ -23,4 +23,4 @@
 - [发布打包脚本](scripts/release/package.sh)
 - [GPUI 与 Tauri + TypeScript 架构对比](docs/architecture-comparison-gpui-tauri.md)
 
-LumaClip 采用 Rust + SQLite，架构确定为 Rust 核心 + GPUI。Tauri + TypeScript 仅保留为对照研究，不进入当前实现主线。Slint、Makepad、egui/eframe、Rune、Xilem/Masonry、Floem 和 Jian 保留为背景资料或后续路线。许可证建议使用 MIT OR Apache-2.0 双许可证。目标是开源、免费、离线优先、跨 Windows/macOS/Linux 的小型剪切板管理器。
+LumaClip 采用 Rust + SQLite，架构确定为 Rust 核心 + GPUI。Tauri + TypeScript 仅保留为对照研究，不进入当前实现主线。Slint、Makepad、egui/eframe、Rune、Xilem/Masonry、Floem 和 Jian 保留为背景资料或后续路线。项目使用 MIT OR Apache-2.0 双许可证。目标是开源、免费、离线优先、跨 Windows/macOS/Linux 的小型剪切板管理器。

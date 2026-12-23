@@ -763,6 +763,26 @@ mod tests {
     }
 
     #[test]
+    fn resident_runtime_dispatch_pending_is_non_blocking_and_counts_events() {
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let shell = GpuiResidentShell::new(service);
+        let (mut runtime, handle) = ResidentRuntime::channel(shell);
+        handle
+            .send(ResidentEvent::Tray(TrayCommand::OpenSettings))
+            .unwrap();
+
+        assert_eq!(runtime.dispatch_pending(), 1);
+        assert!(runtime.view().settings_visible);
+        assert_eq!(runtime.dispatch_pending(), 0);
+    }
+
+    #[test]
     fn resident_runtime_routes_clipboard_observation_through_application_service() {
         let service = ApplicationService::new(
             FakeHistory::default(),
