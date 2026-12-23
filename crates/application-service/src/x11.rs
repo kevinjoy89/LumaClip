@@ -422,7 +422,8 @@ pub type X11TextCaptureRunner<A> = X11TextCapture<A>;
 #[cfg(target_os = "linux")]
 pub mod native {
     use super::{X11ClipboardApi, X11ClipboardSnapshot};
-    use crate::native_command::{capture, now_ms, sequence, write};
+    use crate::native_command::{capture, now_ms, run, sequence, write};
+    use crate::{AutoPastePort, ForegroundWindowPort, PortError};
 
     /// 通过 `xclip` 接入 Linux X11 剪切板
     ///
@@ -451,6 +452,46 @@ pub mod native {
             write("xclip", &["-selection", "clipboard", "-in"], text).or_else(|xclip_error| {
                 write("xsel", &["--clipboard", "--input"], text).map_err(|_| xclip_error)
             })
+        }
+    }
+
+    /// 通过 `xdotool` 保存并恢复 X11 原前台窗口
+    #[derive(Debug, Default)]
+    pub struct X11CommandForeground {
+        active_window: Option<String>,
+    }
+
+    impl ForegroundWindowPort for X11CommandForeground {
+        fn remember_current(&mut self) -> Result<(), PortError> {
+            let window = capture("xdotool", &["getactivewindow"])?;
+            let window = window.trim().to_owned();
+            if window.is_empty() {
+                return Err(PortError::new(
+                    "foreground_capture_failed",
+                    "xdotool 未返回当前前台窗口",
+                ));
+            }
+            self.active_window = Some(window);
+            Ok(())
+        }
+
+        fn restore_previous(&mut self) -> Result<(), PortError> {
+            let window = self.active_window.as_deref().ok_or_else(|| {
+                PortError::new("foreground_restore_failed", "没有可恢复的 X11 前台窗口")
+            })?;
+            run("xdotool", &["windowactivate", window])
+                .map_err(|error| PortError::new("foreground_restore_failed", error.message))
+        }
+    }
+
+    /// 通过 `xdotool` 向恢复的 X11 窗口发送 Ctrl+V
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct X11CommandAutoPaste;
+
+    impl AutoPastePort for X11CommandAutoPaste {
+        fn paste(&mut self) -> Result<(), PortError> {
+            run("xdotool", &["key", "--clearmodifiers", "ctrl+v"])
+                .map_err(|error| PortError::new("auto_paste_failed", error.message))
         }
     }
 

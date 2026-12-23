@@ -77,6 +77,29 @@ pub(crate) fn write(program: &str, args: &[&str], text: &str) -> Result<(), Port
     }
 }
 
+/// 执行不需要输出的平台命令
+///
+/// @param program 要执行的程序名
+/// @param args 传给程序的参数
+/// @return 命令成功时返回 `Ok(())`
+/// @throws PortError 程序不存在或退出失败时返回
+pub(crate) fn run(program: &str, args: &[&str]) -> Result<(), PortError> {
+    let status = Command::new(program).args(args).status().map_err(|error| {
+        PortError::new(
+            "platform_command_failed",
+            format!("无法执行平台命令 {program}: {error}"),
+        )
+    })?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(PortError::new(
+            "platform_command_failed",
+            format!("平台命令 {program} 返回失败状态"),
+        ))
+    }
+}
+
 /// 为命令读取的剪切板内容生成稳定变化令牌
 ///
 /// @param value 剪切板文本

@@ -14,6 +14,8 @@ LumaClip 的核心历史和搜索逻辑在 Rust 服务层运行，平台适配�
 
 这些轻量适配器提供纯文本监听与写回；HTML、图片、文件和来源应用元数据仍由平台原生集成通过对应 trait 注入，以便在目标系统上使用完整格式协议而不把系统 SDK 引入核心 crate。
 
+桌面命令适配器同时提供 Windows/macOS/X11 的前台窗口捕获、恢复和自动粘贴路径：Windows 使用 PowerShell/Win32，macOS 使用 AppleScript，X11 使用 `xdotool`。Wayland 对这两项能力保持明确不可用状态。全局快捷键仍要求 GPUI/托盘宿主注入 `GlobalHotkeyPort`；未注入时服务返回 `hotkey_unavailable`，不会假装注册成功。
+
 ## Wayland
 
 Wayland 使用能力探测，不承诺所有 compositor 行为一致。

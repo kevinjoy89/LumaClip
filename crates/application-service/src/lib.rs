@@ -756,6 +756,15 @@ pub trait AutoPastePort: Send {
     fn paste(&mut self) -> Result<(), PortError>;
 }
 
+impl<T> AutoPastePort for Box<T>
+where
+    T: AutoPastePort + ?Sized,
+{
+    fn paste(&mut self) -> Result<(), PortError> {
+        (**self).paste()
+    }
+}
+
 /// 提供原前台窗口恢复能力的外部端口
 ///
 /// @author LumaClip Contributors
@@ -785,6 +794,23 @@ pub trait ForegroundWindowPort: Send {
     ///
     /// @throws PortError 窗口恢复失败时返回
     fn restore_previous(&mut self) -> Result<(), PortError>;
+}
+
+impl<T> ForegroundWindowPort for Box<T>
+where
+    T: ForegroundWindowPort + ?Sized,
+{
+    fn capture_current(&mut self) -> Result<(), PortError> {
+        (**self).capture_current()
+    }
+
+    fn remember_current(&mut self) -> Result<(), PortError> {
+        (**self).remember_current()
+    }
+
+    fn restore_previous(&mut self) -> Result<(), PortError> {
+        (**self).restore_previous()
+    }
 }
 
 /// 提供平台能力状态的外部端口
@@ -877,6 +903,15 @@ pub trait GlobalHotkeyPort: Send {
     /// @param shortcut 快捷键描述
     /// @throws PortError 快捷键冲突或平台能力不可用时返回
     fn register(&mut self, shortcut: &str) -> Result<(), PortError>;
+}
+
+impl<T> GlobalHotkeyPort for Box<T>
+where
+    T: GlobalHotkeyPort + ?Sized,
+{
+    fn register(&mut self, shortcut: &str) -> Result<(), PortError> {
+        (**self).register(shortcut)
+    }
 }
 
 /// 不执行任何动作的诊断端口
@@ -3019,6 +3054,25 @@ mod tests {
             }]
         );
         assert_eq!(registrations.lock().unwrap().as_slice(), &["Cmd+Shift+V"]);
+    }
+
+    #[test]
+    fn default_hotkey_port_reports_missing_native_registration_backend() {
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert_eq!(
+            service.register_global_hotkey("CmdOrCtrl+Shift+V"),
+            vec![UiEvent::Error {
+                code: "hotkey_unavailable".into(),
+                message: "当前进程未接入系统全局快捷键后端".into(),
+            }]
+        );
     }
 
     #[test]

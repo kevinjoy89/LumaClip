@@ -346,7 +346,8 @@ where
 #[cfg(target_os = "macos")]
 pub mod native {
     use super::{MacClipboardApi, MacClipboardSnapshot};
-    use crate::native_command::{capture, now_ms, sequence, write};
+    use crate::native_command::{capture, now_ms, run, sequence, write};
+    use crate::{AutoPastePort, ForegroundWindowPort, PortError};
 
     /// 通过 `pbpaste` 和 `pbcopy` 接入 macOS 系统剪切板
     ///
@@ -370,6 +371,60 @@ pub mod native {
 
         fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
             write("pbcopy", &[], text)
+        }
+    }
+
+    /// 通过 AppleScript 保存并恢复 macOS 原前台应用
+    #[derive(Debug, Default)]
+    pub struct MacCommandForeground {
+        application_name: Option<String>,
+    }
+
+    impl ForegroundWindowPort for MacCommandForeground {
+        fn remember_current(&mut self) -> Result<(), PortError> {
+            let application = capture(
+                "osascript",
+                &[
+                    "-e",
+                    "tell application \"System Events\" to get name of first process whose frontmost is true",
+                ],
+            )?;
+            let application = application.trim().to_owned();
+            if application.is_empty() {
+                return Err(PortError::new(
+                    "foreground_capture_failed",
+                    "AppleScript 未返回当前前台应用",
+                ));
+            }
+            self.application_name = Some(application);
+            Ok(())
+        }
+
+        fn restore_previous(&mut self) -> Result<(), PortError> {
+            let application = self.application_name.as_deref().ok_or_else(|| {
+                PortError::new("foreground_restore_failed", "没有可恢复的 macOS 前台应用")
+            })?;
+            let application = application.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!("tell application \"{}\" to activate", application);
+            run("osascript", &["-e", &script])
+                .map_err(|error| PortError::new("foreground_restore_failed", error.message))
+        }
+    }
+
+    /// 通过 AppleScript 向恢复的 macOS 应用发送 Command+V
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct MacCommandAutoPaste;
+
+    impl AutoPastePort for MacCommandAutoPaste {
+        fn paste(&mut self) -> Result<(), PortError> {
+            run(
+                "osascript",
+                &[
+                    "-e",
+                    "tell application \"System Events\" to keystroke \"v\" using command down",
+                ],
+            )
+            .map_err(|error| PortError::new("auto_paste_failed", error.message))
         }
     }
 

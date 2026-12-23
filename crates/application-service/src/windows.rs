@@ -281,7 +281,8 @@ where
 #[cfg(windows)]
 pub mod native {
     use super::{WindowsClipboardApi, WindowsClipboardSnapshot};
-    use crate::native_command::{capture, now_ms, sequence, write};
+    use crate::native_command::{capture, now_ms, run, sequence, write};
+    use crate::{AutoPastePort, ForegroundWindowPort, PortError};
 
     /// 通过 PowerShell 系统命令接入 Windows 剪切板
     ///
@@ -322,6 +323,85 @@ pub mod native {
                 ],
                 text,
             )
+        }
+    }
+
+    /// 通过 PowerShell 调用 Win32 API 保存并恢复 Windows 前台窗口
+    #[derive(Debug, Default)]
+    pub struct WindowsCommandForeground {
+        window_handle: Option<String>,
+    }
+
+    impl ForegroundWindowPort for WindowsCommandForeground {
+        fn remember_current(&mut self) -> Result<(), PortError> {
+            let script = r#"
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class LumaClipWindow {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+'@
+[LumaClipWindow]::GetForegroundWindow().ToInt64()
+"#;
+            let window = capture(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-Command", script],
+            )?;
+            let window = window.trim().to_owned();
+            if window.is_empty()
+                || window == "0"
+                || !window.chars().all(|value| value.is_ascii_digit())
+            {
+                return Err(PortError::new(
+                    "foreground_capture_failed",
+                    "PowerShell 未返回当前 Windows 前台窗口",
+                ));
+            }
+            self.window_handle = Some(window);
+            Ok(())
+        }
+
+        fn restore_previous(&mut self) -> Result<(), PortError> {
+            let window = self.window_handle.as_deref().ok_or_else(|| {
+                PortError::new("foreground_restore_failed", "没有可恢复的 Windows 前台窗口")
+            })?;
+            let script = format!(
+                r#"
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class LumaClipWindow {{
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr handle);
+}}
+'@
+[LumaClipWindow]::SetForegroundWindow([IntPtr]::new({window}))
+"#
+            );
+            run(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+            )
+            .map_err(|error| PortError::new("foreground_restore_failed", error.message))
+        }
+    }
+
+    /// 通过 PowerShell SendKeys 向恢复的 Windows 窗口发送 Ctrl+V
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct WindowsCommandAutoPaste;
+
+    impl AutoPastePort for WindowsCommandAutoPaste {
+        fn paste(&mut self) -> Result<(), PortError> {
+            run(
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')",
+                ],
+            )
+            .map_err(|error| PortError::new("auto_paste_failed", error.message))
         }
     }
 
