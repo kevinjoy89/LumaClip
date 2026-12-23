@@ -26,6 +26,15 @@ $env:LUMACLIP_VERSION = "0.1.0"
 
 脚本要求 release 构建产物中存在 `lumaclip-native` 或 `lumaclip-native.exe`，找不到可执行文件会失败，不会生成伪安装包；CI seam 的 `lumaclip` 不会进入发布包。每个归档旁边都会生成同名 `.sha256` 校验文件。Linux 归档还包含 `share/applications/org.lumaclip.LumaClip.desktop`，供安装时注册 XDG host app。GitHub Actions 的 `Release artifacts` workflow 在版本 tag 或手动触发时为三种 CI 系统分别生成归档。安装验证必须从干净目录解压，运行 `bin/lumaclip-native --version`，然后移除解压目录即可完成卸载。
 
+Release workflow 会在上传前执行归档 smoke test，校验 SHA256、许可证、平台说明、`lumaclip-native --version` 和 Linux `.desktop` 条件。Unix 目标可以在本地复现：
+
+```bash
+archive="$(find dist -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+bash scripts/release/verify.sh "$archive" "$(uname -s | tr '[:upper:]' '[:lower:]')"
+```
+
+该 smoke test 证明归档内容和入口契约，不替代 Windows/macOS/Linux X11 的真实剪切板、权限、安装器或 Wayland compositor 实机验收
+
 ## 性能检查
 
 质量检查应使用 `clipboard_domain::fixtures::generate_records(10_000)` 生成确定性数据，记录以下指标并附在发布说明中。
@@ -51,3 +60,5 @@ $env:LUMACLIP_VERSION = "0.1.0"
 ## Wayland 发布说明
 
 发布说明必须列出测试过的 compositor、data-control、GlobalShortcuts portal 和自动粘贴权限。未探测到能力时使用“能力不可用”或“手动复制降级”描述，避免把单一 compositor 的结果描述成通用支持。
+
+当前自动化只覆盖 GNOME、KDE 和 Hyprland 风格的注入式能力矩阵，以及 portal 快捷键格式和失败降级契约；没有把 macOS 或无 compositor 的 CI 运行误报为 Wayland 实机验证

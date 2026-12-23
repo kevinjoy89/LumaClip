@@ -18,10 +18,18 @@ jobs:
       - name: Build Unix archive
         if: runner.os != 'Windows'
         run: bash scripts/release/package.sh
+      - name: Verify Unix archive
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/release/verify.sh "$(find dist -maxdepth 1 -type f -name '*.tar.gz' -print -quit)" "$(uname -s | tr '[:upper:]' '[:lower:]')"
       - name: Build Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/release/package.ps1
+      - name: Verify Windows archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/release/verify.ps1 -Archive (Get-ChildItem dist/*.zip | Select-Object -First 1).FullName
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
