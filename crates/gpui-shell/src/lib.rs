@@ -33,7 +33,7 @@ pub enum ShellInput {
 ///
 /// @author LumaClip Contributors
 /// @since 2026-12-22
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
     /// 打开快速选择器
     OpenHistory,
@@ -43,6 +43,8 @@ pub enum TrayCommand {
     PauseCapture,
     /// 打开设置界面
     OpenSettings,
+    /// 设置是否启用自动粘贴
+    SetAutoPaste { enabled: bool },
     /// 请求清空全部历史并显示确认状态
     RequestClearAll,
     /// 确认清空全部历史
@@ -73,6 +75,8 @@ pub struct ShellView {
     pub library_visible: bool,
     /// 当前是否暂停采集
     pub capture_paused: bool,
+    /// 是否在写回后尝试自动粘贴
+    pub auto_paste_enabled: bool,
     /// 当前平台能力状态
     pub capabilities: PlatformCapabilities,
     /// 视觉、焦点、语义和列表交互状态
@@ -109,6 +113,7 @@ impl GpuiResidentShell {
                 settings_visible: false,
                 library_visible: false,
                 capture_paused: false,
+                auto_paste_enabled: true,
                 capabilities,
                 ui: UiState::default(),
                 library: LibraryState::default(),
@@ -150,6 +155,14 @@ impl GpuiResidentShell {
     /// @param enabled `true` 表示关闭非必要过渡
     pub fn set_reduced_motion(&mut self, enabled: bool) {
         self.view.ui.set_reduced_motion(enabled);
+    }
+
+    /// 设置写回后是否尝试自动粘贴
+    ///
+    /// @param enabled `true` 表示启用自动粘贴
+    pub fn set_auto_paste_enabled(&mut self, enabled: bool) {
+        self.service.set_auto_paste_enabled(enabled);
+        self.view.auto_paste_enabled = enabled;
     }
 
     /// 处理全局快捷键或选择器键盘输入
@@ -204,13 +217,19 @@ impl GpuiResidentShell {
             ShellInput::Key(key) => self.handle_picker_key(key),
             ShellInput::Pointer(pointer) => self.handle_picker_pointer(pointer),
             ShellInput::TextInput(text) => {
+                self.view.ui.set_search_text(text.clone());
                 self.view.library.set_search_text(text.clone());
+                let limit = if self.view.library_visible {
+                    u32::MAX
+                } else {
+                    100
+                };
                 let events =
                     self.service
                         .handle(UiCommand::Search(clipboard_domain::SearchQuery {
                             text,
                             offset: 0,
-                            limit: 100,
+                            limit,
                             include_pinned: true,
                         }));
                 self.apply_events(&events);
@@ -302,7 +321,7 @@ impl GpuiResidentShell {
                         .handle(UiCommand::Search(clipboard_domain::SearchQuery {
                             text: self.view.library.search_text.clone(),
                             offset: 0,
-                            limit: 100,
+                            limit: u32::MAX,
                             include_pinned: true,
                         }));
                 self.apply_events(&events);
@@ -319,6 +338,10 @@ impl GpuiResidentShell {
                 self.view.settings_visible = true;
                 self.view.quick_picker_visible = false;
                 self.view.library_visible = false;
+                Vec::new()
+            }
+            TrayCommand::SetAutoPaste { enabled } => {
+                self.set_auto_paste_enabled(enabled);
                 Vec::new()
             }
             TrayCommand::RequestClearAll => {
@@ -457,6 +480,22 @@ mod tests {
     }
 
     #[test]
+    fn settings_can_disable_automatic_paste_without_disabling_writeback() {
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::SetAutoPaste { enabled: false });
+
+        assert!(!shell.view().auto_paste_enabled);
+    }
+
+    #[test]
     fn library_search_input_updates_shared_results_and_text() {
         let record = test_ui_record(4, "editor result");
         let service = ApplicationService::new(
@@ -477,6 +516,7 @@ mod tests {
 
         assert!(shell.view().library_visible);
         assert_eq!(shell.view().library.search_text, "editor");
+        assert_eq!(shell.ui_state().picker.search_text, "editor");
         assert_eq!(shell.view().library.results, vec![record]);
     }
 
