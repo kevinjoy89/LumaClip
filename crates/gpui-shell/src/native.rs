@@ -2,7 +2,11 @@ use crate::{
     FocusTarget, GpuiResidentShell, Locale, ResidentEvent, ResidentRuntime, ResidentRuntimeReport,
     ShellInput, ShellView, StringKey, ThemeMode,
 };
-use gpui::{div, prelude::*, px, rgb, size, AnyElement, App, Context, Render, Window};
+use clipboard_domain::ClipRecord;
+use gpui::{
+    div, prelude::*, px, rgb, size, AnyElement, App, Context, FocusHandle, KeyDownEvent,
+    MouseButton, Render, Window,
+};
 use gpui_platform::application;
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::time::Duration;
@@ -54,6 +58,7 @@ pub struct QuickPickerRoot {
     visible: bool,
     empty: bool,
     search_text: String,
+    results: Vec<ClipRecord>,
     result_count: usize,
     focused: FocusTarget,
     locale: Locale,
@@ -70,6 +75,7 @@ impl QuickPickerRoot {
             visible: shell.view().quick_picker_visible,
             empty: shell.view().quick_picker_empty,
             search_text: shell.view().ui.picker.search_text.clone(),
+            results: shell.view().ui.picker.results.clone(),
             result_count: shell.view().ui.picker.results.len(),
             focused: shell.view().ui.focus(),
             locale: shell.view().ui.locale,
@@ -87,6 +93,7 @@ impl QuickPickerRoot {
             visible,
             empty,
             search_text: String::new(),
+            results: Vec::new(),
             result_count: 0,
             focused: FocusTarget::Search,
             locale: Locale::ZhCn,
@@ -200,6 +207,7 @@ impl QuickPickerRoot {
 pub struct LibraryRoot {
     visible: bool,
     search_text: String,
+    results: Vec<ClipRecord>,
     result_count: usize,
     clear_all_confirmation_pending: bool,
     locale: Locale,
@@ -213,6 +221,7 @@ impl LibraryRoot {
         Self {
             visible: view.library_visible,
             search_text: view.library.search_text.clone(),
+            results: view.library.results.clone(),
             result_count: view.library.results.len(),
             clear_all_confirmation_pending: view.library.clear_all_confirmation_pending,
             locale: view.ui.locale,
@@ -379,6 +388,7 @@ impl ResidentRoot {
                 visible: view.quick_picker_visible,
                 empty: view.quick_picker_empty,
                 search_text: view.ui.picker.search_text.clone(),
+                results: view.ui.picker.results.clone(),
                 result_count: view.ui.picker.results.len(),
                 focused: view.ui.focus(),
                 locale: view.ui.locale,
@@ -387,6 +397,7 @@ impl ResidentRoot {
             library: LibraryRoot {
                 visible: view.library_visible,
                 search_text: view.library.search_text.clone(),
+                results: view.library.results.clone(),
                 result_count: view.library.results.len(),
                 clear_all_confirmation_pending: view.library.clear_all_confirmation_pending,
                 locale: view.ui.locale,
@@ -418,6 +429,7 @@ impl Render for ResidentRoot {
 struct NativeResidentView {
     runtime: ResidentRuntime,
     root: ResidentRoot,
+    focus_handle: FocusHandle,
     processed_events: usize,
     report_sender: Option<SyncSender<ResidentRuntimeReport>>,
     #[cfg(feature = "native-tray")]
@@ -442,6 +454,7 @@ impl NativeResidentView {
         let mut view = Self {
             runtime,
             root,
+            focus_handle: cx.focus_handle(),
             processed_events: 0,
             report_sender: Some(report_sender),
             #[cfg(feature = "native-tray")]
@@ -449,6 +462,221 @@ impl NativeResidentView {
         };
         view.start_event_pump(cx);
         view
+    }
+
+    /// 将 GPUI 键盘事件映射到常驻壳输入，并刷新窗口快照
+    ///
+    /// @param event GPUI 产生的键盘按下事件
+    /// @param _window 当前 GPUI 窗口
+    /// @param cx 当前视图上下文
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.shell_input_for_key(event) else {
+            return;
+        };
+        self.dispatch_input(input);
+        cx.notify();
+    }
+
+    /// 将 GPUI 按键转换为应用层输入
+    ///
+    /// @param event GPUI 产生的键盘按下事件
+    /// @return 可由常驻壳处理的输入，没有匹配时返回 `None`
+    fn shell_input_for_key(&self, event: &KeyDownEvent) -> Option<ShellInput> {
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let focused = self.runtime.view().ui.focus();
+        let input = match key {
+            "escape" => ShellInput::Escape,
+            "arrowup" | "up" => ShellInput::Key(crate::KeyInput::ArrowUp),
+            "arrowdown" | "down" => ShellInput::Key(crate::KeyInput::ArrowDown),
+            "arrowleft" | "left" => ShellInput::Key(crate::KeyInput::ArrowLeft),
+            "arrowright" | "right" => ShellInput::Key(crate::KeyInput::ArrowRight),
+            "enter" | "return" => ShellInput::Key(if modifiers.shift {
+                crate::KeyInput::ShiftEnter
+            } else {
+                crate::KeyInput::Enter
+            }),
+            "tab" => ShellInput::Key(if modifiers.shift {
+                crate::KeyInput::ShiftTab
+            } else {
+                crate::KeyInput::Tab
+            }),
+            "delete" | "del" => ShellInput::Key(crate::KeyInput::Delete),
+            "backspace" => {
+                let mut text = self.current_search_text().to_owned();
+                text.pop();
+                ShellInput::TextInput(text)
+            }
+            "space" if !matches!(focused, FocusTarget::Search) => {
+                ShellInput::Key(if modifiers.shift {
+                    crate::KeyInput::ShiftSpace
+                } else {
+                    crate::KeyInput::Space
+                })
+            }
+            "space" => ShellInput::TextInput(format!("{} ", self.current_search_text())),
+            _ if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                let character = event.keystroke.key_char.as_deref()?;
+                ShellInput::TextInput(format!("{}{}", self.current_search_text(), character))
+            }
+            _ => return None,
+        };
+        Some(input)
+    }
+
+    /// 读取当前页面共用的搜索文本
+    ///
+    /// @return 快速选择器或 Library 当前搜索文本
+    fn current_search_text(&self) -> &str {
+        if self.runtime.view().library_visible {
+            &self.runtime.view().library.search_text
+        } else {
+            &self.runtime.view().ui.picker.search_text
+        }
+    }
+
+    /// 将输入事件投递到常驻事件循环并重建渲染快照
+    ///
+    /// @param input 待处理的壳输入
+    fn dispatch_input(&mut self, input: ShellInput) {
+        self.runtime.dispatch(ResidentEvent::Input(input));
+        self.root = ResidentRoot::from_view(self.runtime.view());
+        self.processed_events += 1;
+    }
+
+    /// 将点击结果投递到应用层
+    ///
+    /// @param index 被点击的历史条目索引
+    /// @param cx 当前视图上下文
+    fn select_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.dispatch_input(ShellInput::Pointer(crate::PointerInput::SelectResult {
+            index,
+        }));
+        cx.notify();
+    }
+
+    /// 处理关闭按钮的点击
+    ///
+    /// @param cx 当前视图上下文
+    fn close_picker(&mut self, cx: &mut Context<Self>) {
+        self.dispatch_input(ShellInput::Pointer(crate::PointerInput::CloseClicked));
+        cx.notify();
+    }
+
+    /// 构造快速选择器的 GPUI 元素，并为列表条目绑定点击行为
+    ///
+    /// @param cx 当前视图上下文
+    /// @return 可呈现的快速选择器元素
+    fn quick_picker_element(&self, cx: &mut Context<Self>) -> AnyElement {
+        let picker = &self.root.quick_picker;
+        let localizer = crate::Localizer::new(picker.locale);
+        let search_value = if picker.search_text.is_empty() {
+            localizer.text(StringKey::SearchPlaceholder).to_owned()
+        } else {
+            picker.search_text.clone()
+        };
+        let count_label = match picker.locale {
+            Locale::ZhCn => format!("{} 条结果", picker.result_count),
+            Locale::EnUs => format!("{} results", picker.result_count),
+        };
+        let rows = picker.results.iter().enumerate().map(|(index, item)| {
+            let mut row = div()
+                .id(format!("quick-picker-result-{index}"))
+                .w_full()
+                .p_2()
+                .cursor_pointer()
+                .when(
+                    matches!(picker.focused, FocusTarget::Result(focused) if focused == index),
+                    |row| row.border_1().border_color(rgb(0x315FE5)),
+                )
+                .child(item.preview.clone());
+            row = row.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.select_result(index, cx)),
+            );
+            row
+        });
+        let mut close = div()
+            .id("quick-picker-close")
+            .p_2()
+            .cursor_pointer()
+            .child("关闭");
+        close = close.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.close_picker(cx)),
+        );
+        div()
+            .size_full()
+            .when(picker.visible, |root| {
+                root.flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .bg(rgb(0xF4F5F7))
+                    .text_color(rgb(0x1D2025))
+                    .child(localizer.text(StringKey::QuickPicker))
+                    .child(div().p_2().bg(rgb(0xFFFFFF)).child(search_value))
+                    .child(count_label)
+                    .child(if picker.empty {
+                        localizer.text(StringKey::HistoryList)
+                    } else {
+                        ""
+                    })
+                    .children(rows)
+                    .child(close)
+            })
+            .into_any_element()
+    }
+
+    /// 构造 Library 的 GPUI 元素，并为列表条目绑定点击行为
+    ///
+    /// @param cx 当前视图上下文
+    /// @return 可呈现的 Library 元素
+    fn library_element(&self, cx: &mut Context<Self>) -> AnyElement {
+        let library = &self.root.library;
+        let localizer = crate::Localizer::new(library.locale);
+        let search_value = if library.search_text.is_empty() {
+            localizer.text(StringKey::SearchPlaceholder).to_owned()
+        } else {
+            library.search_text.clone()
+        };
+        let count_label = match library.locale {
+            Locale::ZhCn => format!("{} 条历史", library.result_count),
+            Locale::EnUs => format!("{} history items", library.result_count),
+        };
+        let rows = library.results.iter().enumerate().map(|(index, item)| {
+            let mut row = div()
+                .id(format!("library-result-{index}"))
+                .w_full()
+                .p_2()
+                .cursor_pointer()
+                .child(item.preview.clone());
+            row = row.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.select_result(index, cx)),
+            );
+            row
+        });
+        div()
+            .size_full()
+            .when(library.visible, |root| {
+                root.flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .bg(rgb(0xF4F5F7))
+                    .text_color(rgb(0x1D2025))
+                    .child(localizer.text(StringKey::HistoryList))
+                    .child(div().p_2().bg(rgb(0xFFFFFF)).child(search_value))
+                    .child(count_label)
+                    .children(rows)
+                    .child(if library.clear_all_confirmation_pending {
+                        "确认清空全部历史"
+                    } else {
+                        ""
+                    })
+            })
+            .into_any_element()
     }
 
     fn start_event_pump(&mut self, cx: &mut Context<Self>) {
@@ -517,12 +745,23 @@ impl NativeResidentView {
 }
 
 impl Render for NativeResidentView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        match self.root.surface {
-            UiSurface::QuickPicker => self.root.quick_picker.element(),
-            UiSurface::Library => self.root.library.element(),
-            UiSurface::Settings => self.root.settings.element(),
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let visible = self.root.quick_picker.visible
+            || self.root.library.visible
+            || self.root.settings.visible;
+        if visible && !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
         }
+        let content = match self.root.surface {
+            UiSurface::QuickPicker => self.quick_picker_element(cx),
+            UiSurface::Library => self.library_element(cx),
+            UiSurface::Settings => self.root.settings.element(),
+        };
+        div()
+            .size_full()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .child(content)
     }
 }
 
