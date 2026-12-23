@@ -52,13 +52,29 @@ pub struct SearchPage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiCommand {
     Search(SearchQuery),
-    Select { id: i64, mode: PasteMode },
-    TogglePinned { id: i64 },
-    Delete { id: i64 },
-    DeleteMany { ids: Vec<i64> },
+    Select {
+        id: i64,
+        mode: PasteMode,
+    },
+    TogglePinned {
+        id: i64,
+    },
+    Delete {
+        id: i64,
+    },
+    DeleteMany {
+        ids: Vec<i64>,
+    },
     ClearHistory,
+    /// 请求显示清空全部历史的确认状态
     ClearAll,
-    PauseCapture { paused: bool },
+    /// 在确认状态下清除全部历史
+    ConfirmClearAll,
+    /// 取消清空全部历史的确认状态
+    CancelClearAll,
+    PauseCapture {
+        paused: bool,
+    },
     ClosePicker,
 }
 
@@ -73,11 +89,30 @@ pub enum UiEvent {
     SearchPage(SearchPage),
     ClipboardAdded(ClipRecord),
     ClipboardUpdated(ClipRecord),
-    ClipboardDeleted { id: i64 },
-    PasteCompleted { id: i64 },
-    PasteFailed { id: i64, reason: String },
-    CaptureStateChanged { paused: bool },
-    Error { code: String, message: String },
+    ClipboardDeleted {
+        id: i64,
+    },
+    ClipboardWriteCompleted {
+        id: i64,
+    },
+    /// 要求界面明确确认清空全部历史
+    ClearAllConfirmationRequired,
+    /// 清空全部历史的确认状态已取消
+    ClearAllConfirmationCancelled,
+    PasteCompleted {
+        id: i64,
+    },
+    PasteFailed {
+        id: i64,
+        reason: String,
+    },
+    CaptureStateChanged {
+        paused: bool,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 #[cfg(test)]

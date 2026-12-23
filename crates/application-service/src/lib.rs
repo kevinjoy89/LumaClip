@@ -896,6 +896,53 @@ impl ThumbnailPort for NoopThumbnail {
     }
 }
 
+/// 通过有界队列异步执行缩略图任务的端口
+///
+/// 调度端只执行 `try_send`，不会因图片处理阻塞剪切板观察循环；队列满时返回稳定错误
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+pub struct NonBlockingThumbnailScheduler {
+    sender: std::sync::mpsc::SyncSender<ClipboardObservation>,
+}
+
+impl NonBlockingThumbnailScheduler {
+    /// 创建后台缩略图调度器
+    ///
+    /// @param capacity 待处理任务的最大数量
+    /// @param generate 后台处理单条观察结果的函数
+    /// @return 可注入应用服务的缩略图端口
+    pub fn new<F>(capacity: usize, generate: F) -> Self
+    where
+        F: Fn(ClipboardObservation) + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(capacity.max(1));
+        std::thread::spawn(move || {
+            while let Ok(observation) = receiver.recv() {
+                generate(observation);
+            }
+        });
+        Self { sender }
+    }
+}
+
+impl ThumbnailPort for NonBlockingThumbnailScheduler {
+    fn generate(&mut self, _observation: &ClipboardObservation) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    fn schedule(&mut self, observation: &ClipboardObservation) -> Result<(), PortError> {
+        use std::sync::mpsc::TrySendError;
+        self.sender.try_send(observation.clone()).map_err(|error| {
+            let message = match error {
+                TrySendError::Full(_) => "缩略图后台队列已满".to_owned(),
+                TrySendError::Disconnected(_) => "缩略图后台队列已关闭".to_owned(),
+            };
+            PortError::new("thumbnail_schedule_failed", message)
+        })
+    }
+}
+
 /// 不执行任何动作的快捷键端口
 ///
 /// @author LumaClip Contributors
@@ -932,7 +979,8 @@ pub struct ApplicationService {
     ignored_source_apps: HashSet<String>,
     capture_paused: bool,
     auto_paste_enabled: bool,
-    suppressed_writeback: Option<String>,
+    suppressed_writeback: Option<ClipboardRepresentations>,
+    clear_all_confirmation_pending: bool,
 }
 
 impl ApplicationService {
@@ -979,6 +1027,7 @@ impl ApplicationService {
             capture_paused: false,
             auto_paste_enabled: true,
             suppressed_writeback: None,
+            clear_all_confirmation_pending: false,
         }
     }
 
@@ -1132,7 +1181,15 @@ impl ApplicationService {
             UiCommand::Delete { id } => self.delete(id),
             UiCommand::DeleteMany { ids } => self.delete_many(&ids),
             UiCommand::ClearHistory => self.clear_history(),
-            UiCommand::ClearAll => self.clear_all(),
+            UiCommand::ClearAll => {
+                self.clear_all_confirmation_pending = true;
+                vec![UiEvent::ClearAllConfirmationRequired]
+            }
+            UiCommand::ConfirmClearAll => self.confirm_clear_all(),
+            UiCommand::CancelClearAll => {
+                self.clear_all_confirmation_pending = false;
+                vec![UiEvent::ClearAllConfirmationCancelled]
+            }
             UiCommand::PauseCapture { paused } => {
                 self.capture_paused = paused;
                 vec![UiEvent::CaptureStateChanged { paused }]
@@ -1156,6 +1213,13 @@ impl ApplicationService {
         self.capture_paused
     }
 
+    /// 返回是否等待用户确认清空全部历史
+    ///
+    /// @return `true` 表示当前存在待确认的清空请求
+    pub fn clear_all_confirmation_pending(&self) -> bool {
+        self.clear_all_confirmation_pending
+    }
+
     /// 返回供 Library 和 Quick Picker 共用的历史服务
     ///
     /// @return 历史服务的可变引用
@@ -1169,7 +1233,8 @@ impl ApplicationService {
     ///
     /// @param observation 系统剪切板观察结果
     /// @return 新增或更新事件，忽略和失败时返回空事件或错误事件
-    pub fn capture(&mut self, observation: ClipboardObservation) -> Vec<UiEvent> {
+    pub fn capture(&mut self, mut observation: ClipboardObservation) -> Vec<UiEvent> {
+        observation.source_app = normalize_source_app(observation.source_app);
         if self.capture_paused
             || (observation.plain_text.is_empty()
                 && observation.representations.as_slice().is_empty())
@@ -1191,7 +1256,9 @@ impl ApplicationService {
         }
 
         if let Some(expected) = &self.suppressed_writeback {
-            if expected == &observation.plain_text {
+            if expected == &observation.representations
+                || expected.plain_text() == Some(observation.plain_text.as_str())
+            {
                 self.suppressed_writeback = None;
                 return Vec::new();
             }
@@ -1251,24 +1318,48 @@ impl ApplicationService {
             return vec![self.error_event(error)];
         }
 
-        self.suppressed_writeback = record.plain_text.clone();
-        let _ = self.history.mark_used(id);
+        self.suppressed_writeback = Some(if representations.is_empty() {
+            ClipboardRepresentations::from_plain_text(record.plain_text.clone().unwrap_or_default())
+        } else {
+            representations
+        });
+        let mut events = vec![UiEvent::ClipboardWriteCompleted { id }];
+        if let Err(error) = self.history.mark_used(id) {
+            events.push(self.error_event(error));
+        }
+
+        match self.capabilities().foreground_window {
+            CapabilityStatus::Unavailable { reason } => events.push(UiEvent::Error {
+                code: "foreground_restore_failed".into(),
+                message: reason,
+            }),
+            CapabilityStatus::Available => {
+                if let Err(error) = self.foreground.restore_previous() {
+                    events.push(UiEvent::Error {
+                        code: "foreground_restore_failed".into(),
+                        message: error.message,
+                    });
+                }
+            }
+        }
 
         if !self.auto_paste_enabled {
-            return Vec::new();
+            return events;
         }
 
         if let CapabilityStatus::Unavailable { reason } = self.capabilities().auto_paste {
-            return vec![UiEvent::PasteFailed { id, reason }];
+            events.push(UiEvent::PasteFailed { id, reason });
+            return events;
         }
 
         match self.auto_paste.paste() {
-            Ok(()) => vec![UiEvent::PasteCompleted { id }],
-            Err(error) => vec![UiEvent::PasteFailed {
+            Ok(()) => events.push(UiEvent::PasteCompleted { id }),
+            Err(error) => events.push(UiEvent::PasteFailed {
                 id,
                 reason: error.message,
-            }],
+            }),
         }
+        events
     }
 
     /// 处理固定状态切换命令
@@ -1337,6 +1428,20 @@ impl ApplicationService {
         }
     }
 
+    /// 仅在用户已确认时清除全部历史
+    ///
+    /// @return 每个已删除条目的事件或稳定错误事件
+    fn confirm_clear_all(&mut self) -> Vec<UiEvent> {
+        if !self.clear_all_confirmation_pending {
+            return vec![UiEvent::Error {
+                code: "clear_all_confirmation_required".into(),
+                message: "清空全部历史前需要明确确认".into(),
+            }];
+        }
+        self.clear_all_confirmation_pending = false;
+        self.clear_all()
+    }
+
     /// 处理选择器关闭并尝试恢复原前台窗口
     ///
     /// @return 恢复失败时返回错误事件
@@ -1401,7 +1506,46 @@ impl ApplicationService {
 /// @param process_name 原始进程标识
 /// @return 用于忽略规则比较和持久化的标识
 fn normalize_source_app_name(process_name: &str) -> String {
-    process_name.trim().to_lowercase()
+    process_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_lowercase()
+}
+
+/// 仅保留来源应用的进程标识和显示名称
+///
+/// @param source_app 平台返回的来源应用元数据
+/// @return 清理后的来源应用元数据，无法识别进程时返回 `None`
+fn normalize_source_app(source_app: Option<SourceApp>) -> Option<SourceApp> {
+    let source_app = source_app?;
+    let process_name = source_app
+        .process_name
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_matches('"')
+        .to_owned();
+    if process_name.is_empty() {
+        return None;
+    }
+    let display_name = source_app
+        .display_name
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    Some(SourceApp {
+        process_name,
+        display_name,
+    })
 }
 
 /// 识别常见的密码、令牌和授权文本模式
@@ -1462,6 +1606,7 @@ pub mod fakes {
         records: Vec<ClipRecord>,
         page: Option<SearchPage>,
         search_error: Option<PortError>,
+        mark_used_error: Option<PortError>,
         ignored_source_apps: HashSet<String>,
         representations: std::collections::HashMap<i64, ClipboardRepresentations>,
     }
@@ -1495,6 +1640,15 @@ pub mod fakes {
         /// @return 更新后的历史端口 fake
         pub fn failing_search(mut self, error: PortError) -> Self {
             self.search_error = Some(error);
+            self
+        }
+
+        /// 配置选择标记失败响应
+        ///
+        /// @param error 标记失败错误
+        /// @return 更新后的历史端口 fake
+        pub fn failing_mark_used(mut self, error: PortError) -> Self {
+            self.mark_used_error = Some(error);
             self
         }
     }
@@ -1568,9 +1722,10 @@ pub mod fakes {
             &mut self,
             observation: &ClipboardObservation,
         ) -> Result<CaptureResult, PortError> {
+            let source_app = normalize_source_app(observation.source_app.clone());
             if observation.sensitive != SensitiveState::Normal
                 || contains_sensitive_marker(&observation.plain_text)
-                || observation.source_app.as_ref().is_some_and(|source| {
+                || source_app.as_ref().is_some_and(|source| {
                     self.ignored_source_apps
                         .contains(&normalize_source_app_name(&source.process_name))
                 })
@@ -1581,7 +1736,7 @@ pub mod fakes {
                 record.plain_text.as_deref() == Some(observation.plain_text.as_str())
             }) {
                 record.created_at_ms = observation.observed_at_ms;
-                record.source_app = observation.source_app.clone();
+                record.source_app = source_app.clone();
                 self.representations
                     .insert(record.id, observation.representations.clone());
                 return Ok(CaptureResult::Updated(record.clone()));
@@ -1598,7 +1753,7 @@ pub mod fakes {
                 kind: ClipKind::Text,
                 preview: observation.plain_text.clone(),
                 plain_text: Some(observation.plain_text.clone()),
-                source_app: observation.source_app.clone(),
+                source_app,
                 created_at_ms: observation.observed_at_ms,
                 last_used_at_ms: None,
                 pinned: false,
@@ -1629,6 +1784,21 @@ pub mod fakes {
 
         fn ignored_source_apps(&mut self) -> Result<Vec<String>, PortError> {
             Ok(self.ignored_source_apps.iter().cloned().collect())
+        }
+
+        fn mark_used(&mut self, id: i64) -> Result<(), PortError> {
+            if let Some(error) = &self.mark_used_error {
+                return Err(error.clone());
+            }
+            let record = self
+                .records
+                .iter_mut()
+                .find(|record| record.id == id)
+                .ok_or_else(|| {
+                    PortError::new("clip_not_found", format!("未找到剪切板条目 {id}"))
+                })?;
+            record.last_used_at_ms = Some(record.created_at_ms.saturating_add(1));
+            Ok(())
         }
 
         fn set_source_app_ignored(
@@ -2233,10 +2403,13 @@ mod tests {
 
         assert_eq!(
             events,
-            vec![UiEvent::PasteFailed {
-                id: record.id,
-                reason: "自动粘贴权限不可用".into(),
-            }]
+            vec![
+                UiEvent::ClipboardWriteCompleted { id: record.id },
+                UiEvent::PasteFailed {
+                    id: record.id,
+                    reason: "自动粘贴权限不可用".into(),
+                },
+            ]
         );
         assert_eq!(
             *writes.lock().expect("测试锁不应失败"),
@@ -2264,7 +2437,10 @@ mod tests {
             mode: PasteMode::Default,
         });
 
-        assert!(events.is_empty());
+        assert_eq!(
+            events,
+            vec![UiEvent::ClipboardWriteCompleted { id: record.id }]
+        );
         assert_eq!(
             *writes.lock().expect("测试锁不应失败"),
             vec![(record.id, PasteMode::Default)]
@@ -2289,6 +2465,55 @@ mod tests {
 
         assert!(service.open_picker().is_empty());
         assert_eq!(*captures.lock().expect("测试锁不应失败"), 1);
+    }
+
+    #[test]
+    fn selection_restores_previous_foreground_window_after_writeback() {
+        let restores = Arc::new(Mutex::new(0));
+        let record = test_record(16);
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(record.clone()),
+            FakeClipboard::default(),
+            RecordingForeground {
+                captures: Arc::new(Mutex::new(0)),
+                restores: Arc::clone(&restores),
+                restore_result: Ok(()),
+            },
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        let events = service.handle(UiCommand::Select {
+            id: record.id,
+            mode: PasteMode::Default,
+        });
+
+        assert_eq!(*restores.lock().expect("测试锁不应失败"), 1);
+        assert!(events.contains(&UiEvent::ClipboardWriteCompleted { id: record.id }));
+    }
+
+    #[test]
+    fn mark_used_failure_is_visible_without_losing_writeback_success() {
+        let record = test_record(17);
+        let mut service = ApplicationService::new(
+            FakeHistory::with_record(record.clone())
+                .failing_mark_used(PortError::new("mark_used_failed", "最近使用时间无法保存")),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        let events = service.handle(UiCommand::Select {
+            id: record.id,
+            mode: PasteMode::Default,
+        });
+
+        assert!(events.contains(&UiEvent::ClipboardWriteCompleted { id: record.id }));
+        assert!(events.contains(&UiEvent::Error {
+            code: "mark_used_failed".into(),
+            message: "最近使用时间无法保存".into(),
+        }));
     }
 
     #[test]
@@ -2358,12 +2583,13 @@ mod tests {
             FakeCapabilities::available(),
         );
         service.set_auto_paste_enabled(false);
-        assert!(service
-            .handle(UiCommand::Select {
+        assert_eq!(
+            service.handle(UiCommand::Select {
                 id: record.id,
                 mode: PasteMode::Default,
-            })
-            .is_empty());
+            }),
+            vec![UiEvent::ClipboardWriteCompleted { id: record.id }]
+        );
         assert_eq!(written.lock().unwrap().as_slice(), &[representations]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(path.with_extension("representations"));
@@ -2470,10 +2696,13 @@ mod tests {
                 id: record.id,
                 mode: PasteMode::Default,
             }),
-            vec![UiEvent::PasteFailed {
-                id: record.id,
-                reason: "自动粘贴权限不可用".into(),
-            }]
+            vec![
+                UiEvent::ClipboardWriteCompleted { id: record.id },
+                UiEvent::PasteFailed {
+                    id: record.id,
+                    reason: "自动粘贴权限不可用".into(),
+                },
+            ]
         );
     }
 
@@ -2794,6 +3023,35 @@ mod tests {
     }
 
     #[test]
+    fn windows_capture_keeps_non_text_representation_without_plain_text() {
+        let representations = ClipboardRepresentations::new([ClipboardRepresentation::Html(
+            "<p>rich-only</p>".into(),
+        )]);
+        let api = FakeWindowsClipboard::default().push_change(
+            WindowsClipboardSnapshot::with_representations(
+                9,
+                representations,
+                None,
+                13,
+                SensitiveState::Normal,
+            ),
+        );
+        let mut capture = WindowsTextCapture::new(api);
+        let mut service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        assert!(matches!(
+            capture.poll(&mut service).unwrap().as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+    }
+
+    #[test]
     fn persistent_history_survives_reopen_and_searches_source_name() {
         let path = test_history_path("restart");
         let source = SourceApp {
@@ -2827,6 +3085,21 @@ mod tests {
         let record = test_record(12);
         adapter.write(&record, PasteMode::Default).unwrap();
         assert_eq!(adapter.api_mut().writes, vec!["item-12"]);
+    }
+
+    #[test]
+    fn platform_text_adapter_falls_back_to_safe_preview_for_rich_only_content() {
+        let mut adapter = WindowsTextClipboardAdapter::new(FakeWindowsClipboard::default());
+        let record = test_record(12);
+        let representations = ClipboardRepresentations::new([ClipboardRepresentation::Html(
+            "<b>rich fallback</b>".into(),
+        )]);
+
+        adapter
+            .write_representations(&record, &representations, PasteMode::Default)
+            .unwrap();
+
+        assert_eq!(adapter.api_mut().writes, vec!["rich fallback"]);
     }
 
     #[test]
@@ -3143,6 +3416,10 @@ mod tests {
         );
         assert_eq!(
             service.handle(UiCommand::ClearAll),
+            vec![UiEvent::ClearAllConfirmationRequired]
+        );
+        assert_eq!(
+            service.handle(UiCommand::ConfirmClearAll),
             vec![UiEvent::ClipboardDeleted { id: 23 }]
         );
     }

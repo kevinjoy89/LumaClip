@@ -1,5 +1,45 @@
 use clipboard_domain::{ClipKind, PasteMode, SearchPage, UiEvent};
 
+/// Library 页面共享的搜索、列表和清空确认状态
+///
+/// 该状态不依赖 GUI 框架，可由完整 Library 页面或快速选择器共同消费
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-23
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LibraryState {
+    /// 当前搜索文本
+    pub search_text: String,
+    /// 当前搜索结果
+    pub results: Vec<clipboard_domain::ClipRecord>,
+    /// 是否显示清空全部历史确认层
+    pub clear_all_confirmation_pending: bool,
+}
+
+impl LibraryState {
+    /// 设置搜索文本并返回当前文本
+    ///
+    /// @param text 新的搜索文本
+    /// @return 搜索文本的不可变引用
+    pub fn set_search_text(&mut self, text: impl Into<String>) -> &str {
+        self.search_text = text.into();
+        &self.search_text
+    }
+
+    /// 应用服务搜索结果或清空确认事件
+    ///
+    /// @param event 应用服务事件
+    pub fn apply_event(&mut self, event: &UiEvent) {
+        match event {
+            UiEvent::SearchPage(page) => self.results = page.items.clone(),
+            UiEvent::ClearAllConfirmationRequired => self.clear_all_confirmation_pending = true,
+            UiEvent::ClearAllConfirmationCancelled => self.clear_all_confirmation_pending = false,
+            UiEvent::ClipboardDeleted { .. } => {}
+            _ => {}
+        }
+    }
+}
+
 /// 系统当前采用的明暗配色方案
 ///
 /// @author LumaClip Contributors
