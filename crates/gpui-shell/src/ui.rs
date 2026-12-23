@@ -394,6 +394,8 @@ pub struct SemanticNode {
 /// @since 2026-12-23
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickPickerState {
+    /// 当前搜索框文本
+    pub search_text: String,
     /// 当前搜索结果
     pub results: Vec<clipboard_domain::ClipRecord>,
     /// 当前焦点目标
@@ -409,6 +411,7 @@ pub struct QuickPickerState {
 impl Default for QuickPickerState {
     fn default() -> Self {
         Self {
+            search_text: String::new(),
             results: Vec::new(),
             focused: FocusTarget::Search,
             focus_visible: true,
@@ -419,10 +422,18 @@ impl Default for QuickPickerState {
 }
 
 impl QuickPickerState {
+    /// 设置搜索框文本
+    ///
+    /// @param text 新的搜索文本
+    pub fn set_search_text(&mut self, text: impl Into<String>) {
+        self.search_text = text.into();
+    }
+
     /// 打开快速选择器并将焦点交给搜索框
     ///
     /// @return 无服务动作
     pub fn open(&mut self) -> PickerAction {
+        self.search_text.clear();
         self.focused = FocusTarget::Search;
         self.focus_visible = true;
         self.preview_visible = false;
@@ -737,6 +748,13 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// 更新快速选择器搜索框文本
+    ///
+    /// @param text 新的搜索文本
+    pub fn set_search_text(&mut self, text: impl Into<String>) {
+        self.picker.set_search_text(text);
+    }
+
     /// 设置主题模式
     ///
     /// @param mode 用户选择的主题模式
