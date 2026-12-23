@@ -457,10 +457,21 @@ fn atomic_write(path: &Path, contents: String, context: &str) -> Result<(), Port
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
     let temporary = path.with_extension(format!("tmp.{}.{}", std::process::id(), stamp));
-    fs::write(&temporary, contents)
-        .map_err(|error| PortError::new("history_write_failed", format!("{context}: {error}")))?;
-    fs::rename(&temporary, path)
-        .map_err(|error| PortError::new("history_write_failed", format!("{context}: {error}")))
+    if let Err(error) = fs::write(&temporary, contents) {
+        let _ = fs::remove_file(&temporary);
+        return Err(PortError::new(
+            "history_write_failed",
+            format!("{context}: {error}"),
+        ));
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(PortError::new(
+            "history_write_failed",
+            format!("{context}: {error}"),
+        ));
+    }
+    Ok(())
 }
 
 impl HistoryPort for PersistentHistory {
@@ -594,12 +605,20 @@ impl HistoryPort for PersistentHistory {
             || observation.sensitive != SensitiveState::Normal
             || super::contains_sensitive_marker(&observation.plain_text)
             || super::contains_sensitive_representation(&observation.representations)
-            || source_app.as_ref().is_some_and(|source| {
-                self.ignored_source_apps
-                    .iter()
-                    .any(|name| name == &source.process_name.trim().to_lowercase())
-            })
         {
+            return Ok(CaptureResult::Ignored);
+        }
+        if observation.exceeds_size_limit() {
+            return Err(PortError::new(
+                super::CLIPBOARD_SIZE_LIMIT_ERROR_CODE,
+                "剪切板对象超过单项大小限制",
+            ));
+        }
+        if source_app.as_ref().is_some_and(|source| {
+            self.ignored_source_apps
+                .iter()
+                .any(|name| name == &source.process_name.trim().to_lowercase())
+        }) {
             return Ok(CaptureResult::Ignored);
         }
 
