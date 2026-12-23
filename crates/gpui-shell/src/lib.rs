@@ -6,7 +6,7 @@ mod ui;
 mod native;
 
 #[cfg(feature = "native-gpui")]
-pub use native::{run_native, QuickPickerRoot};
+pub use native::{run_native, LibraryRoot, QuickPickerRoot, ResidentRoot, SettingsRoot, UiSurface};
 
 pub use ui::{
     ColorScheme, FocusTarget, KeyInput, LibraryState, Locale, Localizer, MotionPolicy,
