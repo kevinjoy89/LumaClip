@@ -9,7 +9,9 @@ pub use ui::{
 };
 
 use clipboard_domain::{UiCommand, UiEvent};
-use lumaclip_application::{ApplicationService, ClipboardObservation, PlatformCapabilities};
+use lumaclip_application::{
+    ApplicationService, ClipboardObservation, GlobalHotkeyPort, PlatformCapabilities,
+};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 /// 常驻壳接收的输入事件
@@ -248,6 +250,20 @@ impl GpuiResidentShell {
             },
             hotkey_registered: false,
         }
+    }
+
+    /// 注入系统全局快捷键端口并返回更新后的常驻壳
+    ///
+    /// 端口在宿主线程创建后再注入，确保需要消息循环的平台注册管理器与 UI 线程一致
+    ///
+    /// @param hotkey 原生或测试快捷键端口
+    /// @return 使用指定快捷键端口的常驻壳
+    pub fn with_hotkey<H>(mut self, hotkey: H) -> Self
+    where
+        H: GlobalHotkeyPort + 'static,
+    {
+        self.service = self.service.with_hotkey(hotkey);
+        self
     }
 
     /// 读取当前壳视图状态

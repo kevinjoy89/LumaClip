@@ -2635,6 +2635,9 @@ pub mod macos;
 /// Linux X11 文本剪切板平台边界
 pub mod x11;
 
+#[cfg(feature = "native-hotkey")]
+pub mod native_hotkey;
+
 #[cfg(test)]
 mod tests {
     use super::fakes::{
