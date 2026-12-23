@@ -320,9 +320,19 @@ fn native_observation_source() -> Box<dyn ClipboardObservationPort> {
     }
     #[cfg(target_os = "macos")]
     {
-        return Box::new(lumaclip_application::macos::MacTextCapture::new(
-            lumaclip_application::macos::native::MacNativeBoundary::default(),
-        ));
+        return match lumaclip_application::macos::native::MacPasteboardChangeListener::new() {
+            Ok(listener) => Box::new(lumaclip_application::macos::MacTextCapture::new(listener))
+                as Box<dyn ClipboardObservationPort>,
+            Err(error) => {
+                eprintln!(
+                    "macOS AppKit clipboard listener unavailable ({}): {}; using pbpaste polling fallback",
+                    error.code, error.message
+                );
+                Box::new(lumaclip_application::macos::MacTextCapture::new(
+                    lumaclip_application::macos::native::MacNativeBoundary::default(),
+                )) as Box<dyn ClipboardObservationPort>
+            }
+        };
     }
     #[cfg(target_os = "linux")]
     {

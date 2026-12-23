@@ -389,6 +389,8 @@ pub mod native {
         AutoPastePort, CapabilityStatus, ClipboardRepresentation, ClipboardRepresentations,
         ForegroundWindowPort, GlobalHotkeyPort, PortError,
     };
+    use objc2_app_kit::NSPasteboard;
+    use std::time::Duration;
 
     /// 通过 `pbpaste` 和 `pbcopy` 接入 macOS 系统剪切板
     ///
@@ -503,6 +505,87 @@ pub mod native {
             }
             write_plain_text(self, representations)
         }
+    }
+
+    /// 使用 AppKit `NSPasteboard.changeCount` 等待系统剪切板所有权变化。
+    ///
+    /// macOS 没有公开的剪切板变更通知，`changeCount` 是系统提供的原生变化令牌。
+    /// 监听器只在令牌未变化时短暂休眠，内容仍由 `MacCommandClipboard` 读取，
+    /// 因此 `pbpaste` 失败时错误会继续向上层传播。构造失败或宿主不使用此端口时，
+    /// 上层可继续选择 `MacCommandClipboard` 作为轮询 fallback。
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-23
+    #[derive(Debug)]
+    pub struct MacPasteboardChangeListener {
+        command: MacCommandClipboard,
+        last_change_count: u64,
+        wait_interval: Duration,
+    }
+
+    impl MacPasteboardChangeListener {
+        /// 创建从当前系统剪切板令牌开始监听的实例。
+        ///
+        /// 没有 AppKit pasteboard（例如无桌面会话的测试进程）时返回稳定错误，
+        /// 调用方可切换到 `MacCommandClipboard` 轮询 fallback。
+        pub fn new() -> Result<Self, PortError> {
+            Self::with_interval(Duration::from_millis(50))
+        }
+
+        /// 使用自定义等待间隔创建监听器，便于宿主和测试调整响应延迟。
+        pub fn with_interval(wait_interval: Duration) -> Result<Self, PortError> {
+            Ok(Self {
+                command: MacCommandClipboard,
+                last_change_count: current_change_count()?,
+                wait_interval,
+            })
+        }
+
+        /// 返回监听器最近消费的 AppKit 变化令牌。
+        pub fn last_change_count(&self) -> u64 {
+            self.last_change_count
+        }
+    }
+
+    impl MacClipboardApi for MacPasteboardChangeListener {
+        fn next_change(&mut self) -> Result<MacClipboardSnapshot, crate::PortError> {
+            loop {
+                let change_count = current_change_count()?;
+                if change_count != self.last_change_count {
+                    self.last_change_count = change_count;
+                    let mut snapshot = self.command.next_change()?;
+                    snapshot.change_count = change_count;
+                    return Ok(snapshot);
+                }
+                std::thread::sleep(self.wait_interval);
+            }
+        }
+
+        fn write_text(&mut self, text: &str) -> Result<(), crate::PortError> {
+            self.command.write_text(text)
+        }
+
+        fn write_representations(
+            &mut self,
+            representations: &ClipboardRepresentations,
+            mode: clipboard_domain::PasteMode,
+        ) -> Result<(), crate::PortError> {
+            self.command.write_representations(representations, mode)
+        }
+
+        fn capabilities(&self) -> super::MacClipboardCapabilities {
+            self.command.capabilities()
+        }
+    }
+
+    fn current_change_count() -> Result<u64, PortError> {
+        std::panic::catch_unwind(|| NSPasteboard::generalPasteboard().changeCount().max(0) as u64)
+            .map_err(|_| {
+                PortError::new(
+                    "native_clipboard_unavailable",
+                    "NSPasteboard generalPasteboard 在当前桌面会话不可用",
+                )
+            })
     }
 
     /// 尝试读取指定的 UTF-8 剪切板表示并追加到集合
@@ -621,6 +704,19 @@ pub mod native {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// AppKit 变化令牌监听器应从当前令牌开始，不重复消费已有剪切板内容。
+        #[test]
+        fn change_listener_starts_at_current_pasteboard_count() {
+            if let Ok(listener) =
+                MacPasteboardChangeListener::with_interval(Duration::from_millis(1))
+            {
+                assert_eq!(
+                    listener.last_change_count(),
+                    current_change_count().unwrap()
+                );
+            }
+        }
 
         /// HTML 读取应追加安全的 HTML 表示
         #[test]
