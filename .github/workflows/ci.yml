@@ -15,14 +15,59 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
+      - name: Verify shell script syntax
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          for script in scripts/release/*.sh scripts/benchmark/*.sh; do
+            bash -n "$script"
+          done
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxfixes-dev libxrandr-dev \
+            libxi-dev libxcursor-dev
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Run tests
         run: cargo test --workspace --all-features --locked
-      - name: Run deterministic performance smoke test
+      - name: Install Linux X11 integration test dependencies
         if: runner.os == 'Linux'
-        run: scripts/benchmark/run.sh
+        run: sudo apt-get install -y --no-install-recommends xvfb xauth xclip xdotool
+      - name: Run real X11 clipboard integration test
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test --locked -p lumaclip-application --all-features x11::selection_owner::tests::native_selection_owner_serves_every_representation -- --ignored --exact
+      - name: Run deterministic state-layer performance smoke test
+        if: runner.os == 'Linux'
+        run: bash scripts/benchmark/run.sh
+      - name: Run Unix install lifecycle smoke test
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/release/smoke.sh
+      - name: Validate PowerShell release scripts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem scripts/release/*.ps1 | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.Message }
+              $failed = $true
+            }
+          }
+          if ($failed) { exit 1 }
       - name: Build workspace
         run: cargo build --workspace --all-features --locked

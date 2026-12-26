@@ -173,6 +173,25 @@ impl GlobalHotkeyPort for NativeGlobalHotkey {
         self.registered = Some(hotkey);
         Ok(())
     }
+
+    /// 注销当前已注册的全局快捷键
+    ///
+    /// 只有用户明确要求更换快捷键时才会调用，注册路径自身仍拒绝静默替换
+    ///
+    /// @return 注销成功或没有已注册快捷键时返回 `Ok(())`
+    /// @throws PortError 平台注销失败时返回
+    fn unregister(&mut self) -> Result<(), PortError> {
+        let Some(current) = self.registered else {
+            return Ok(());
+        };
+        let Some(manager) = self.manager.as_ref() else {
+            self.registered = None;
+            return Ok(());
+        };
+        manager.unregister(current).map_err(Self::map_error)?;
+        self.registered = None;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -206,5 +225,20 @@ mod tests {
             "occupied".into(),
         ));
         assert_eq!(error.code, "hotkey_conflict");
+    }
+
+    /// 验证注销快捷键会清空已注册状态
+    #[test]
+    fn unregister_clears_registered_shortcut() {
+        let first: HotKey = "CmdOrCtrl+Shift+V".parse().unwrap();
+        let mut port = NativeGlobalHotkey {
+            manager: None,
+            registered: Some(first),
+            unavailable_reason: Some("测试端口".into()),
+        };
+
+        port.unregister().expect("未接入管理器时应安全清空状态");
+
+        assert!(port.registered_hotkey().is_none());
     }
 }

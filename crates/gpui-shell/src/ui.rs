@@ -1,4 +1,6 @@
-use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SearchPage, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SearchPage, SensitiveState, UiEvent};
+use lumaclip_application::{ClipboardRepresentation, ClipboardRepresentations};
+use std::cmp::Ordering;
 
 /// Library 页面共享的搜索、列表和清空确认状态
 ///
@@ -72,6 +74,15 @@ impl LibraryState {
                     upsert_recent_record(&mut self.results, record);
                 }
             }
+            UiEvent::ClipboardRestored(record) => {
+                if self.search_text.is_empty() {
+                    upsert_recent_record(&mut self.results, record);
+                } else if let Some(existing) =
+                    self.results.iter_mut().find(|item| item.id == record.id)
+                {
+                    *existing = record.clone();
+                }
+            }
             UiEvent::ClipboardDeleted { id } => {
                 self.results.retain(|record| record.id != *id);
                 self.selected_ids.retain(|value| value != id);
@@ -87,6 +98,363 @@ impl LibraryState {
             }
             _ => {}
         }
+    }
+}
+
+/// 搜索输入框的平台无关编辑状态
+///
+/// 该状态使用字节偏移保存内容，并在与 GPUI 交互时转换为 UTF-16 范围，
+/// 以统一处理光标、选区、IME 组合文本与 Unicode 边界
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-25
+#[cfg(any(feature = "native-gpui", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SearchInputState {
+    /// 当前搜索文本
+    content: String,
+    /// 当前选区，保存为字符边界的 UTF-8 字节范围
+    selection: std::ops::Range<usize>,
+    /// 选区方向是否反向
+    selection_reversed: bool,
+    /// 当前 IME 组合文本范围，保存为 UTF-8 字节范围
+    marked: Option<std::ops::Range<usize>>,
+}
+
+/// 将 UTF-16 偏移安全转换为 UTF-8 字节偏移
+///
+/// 偏移越界时夹紧到文本末尾，落在代理项中间时回退到所属字符起始位置
+///
+/// @param text 要转换的文本
+/// @param offset_utf16 UTF-16 偏移
+/// @return 位于 UTF-8 字符边界上的字节偏移
+#[cfg(any(feature = "native-gpui", test))]
+fn utf16_to_byte_offset(text: &str, offset_utf16: usize) -> usize {
+    let mut utf16_offset = 0;
+    for (byte_offset, character) in text.char_indices() {
+        if utf16_offset >= offset_utf16 {
+            return byte_offset;
+        }
+        let next_utf16_offset = utf16_offset + character.len_utf16();
+        if offset_utf16 < next_utf16_offset {
+            return byte_offset;
+        }
+        utf16_offset = next_utf16_offset;
+    }
+    text.len()
+}
+
+/// 将 UTF-8 字节偏移安全转换为 UTF-16 偏移
+///
+/// 非字符边界或越界偏移会先夹紧到合法字符边界
+///
+/// @param text 要转换的文本
+/// @param offset_byte UTF-8 字节偏移
+/// @return 对应的 UTF-16 偏移
+#[cfg(any(feature = "native-gpui", test))]
+fn byte_to_utf16_offset(text: &str, offset_byte: usize) -> usize {
+    let mut offset_byte = offset_byte.min(text.len());
+    while !text.is_char_boundary(offset_byte) {
+        offset_byte -= 1;
+    }
+    text[..offset_byte].encode_utf16().count()
+}
+
+/// 将 UTF-16 范围规范化为有效的字节范围和 UTF-16 范围
+///
+/// @param text 范围所属文本
+/// @param range_utf16 原始 UTF-16 范围
+/// @return 不跨越字符边界的字节范围与对应的 UTF-16 范围
+#[cfg(any(feature = "native-gpui", test))]
+fn normalize_utf16_range(
+    text: &str,
+    range_utf16: &std::ops::Range<usize>,
+) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    let (start, end) = if range_utf16.start <= range_utf16.end {
+        (range_utf16.start, range_utf16.end)
+    } else {
+        (range_utf16.end, range_utf16.start)
+    };
+    let start_byte = utf16_to_byte_offset(text, start);
+    let end_byte = utf16_to_byte_offset(text, end);
+    (
+        start_byte..end_byte,
+        byte_to_utf16_offset(text, start_byte)..byte_to_utf16_offset(text, end_byte),
+    )
+}
+
+#[cfg(any(feature = "native-gpui", test))]
+impl SearchInputState {
+    /// 创建以文本末尾为初始光标的搜索输入状态
+    ///
+    /// @param content 初始搜索文本
+    /// @return 搜索输入状态
+    pub(crate) fn new(content: impl Into<String>) -> Self {
+        let content = content.into();
+        let cursor = content.len();
+        Self {
+            content,
+            selection: cursor..cursor,
+            selection_reversed: false,
+            marked: None,
+        }
+    }
+
+    /// 返回当前搜索文本
+    ///
+    /// @return 当前搜索文本
+    pub(crate) fn content(&self) -> &str {
+        &self.content
+    }
+
+    /// 返回当前选区对应的 UTF-16 范围
+    ///
+    /// @return 选区范围
+    pub(crate) fn selected_range_utf16(&self) -> std::ops::Range<usize> {
+        byte_to_utf16_offset(&self.content, self.selection.start)
+            ..byte_to_utf16_offset(&self.content, self.selection.end)
+    }
+
+    /// 返回当前选区方向是否反向
+    ///
+    /// @return 光标位于选区起点时返回 `true`
+    #[cfg(feature = "native-gpui")]
+    pub(crate) fn selection_reversed(&self) -> bool {
+        self.selection_reversed
+    }
+
+    /// 返回当前组合文本对应的 UTF-16 范围
+    ///
+    /// @return 存在 IME 组合文本时返回组合范围
+    pub(crate) fn marked_range_utf16(&self) -> Option<std::ops::Range<usize>> {
+        self.marked.as_ref().map(|range| {
+            byte_to_utf16_offset(&self.content, range.start)
+                ..byte_to_utf16_offset(&self.content, range.end)
+        })
+    }
+
+    /// 返回搜索文本按 UTF-16 编码计算的长度
+    ///
+    /// @return UTF-16 码元数量
+    pub(crate) fn text_length_utf16(&self) -> usize {
+        self.content.encode_utf16().count()
+    }
+
+    /// 读取 UTF-16 范围对应的文本及规范化后的实际范围
+    ///
+    /// @param range_utf16 请求读取的 UTF-16 范围
+    /// @return 范围内的文本与避免拆分代理对的规范化 UTF-16 范围
+    pub(crate) fn text_for_range_utf16(
+        &self,
+        range_utf16: std::ops::Range<usize>,
+    ) -> (String, std::ops::Range<usize>) {
+        let (byte_range, normalized_utf16) = normalize_utf16_range(&self.content, &range_utf16);
+        (self.content[byte_range].to_owned(), normalized_utf16)
+    }
+
+    /// 设置 UTF-16 选区
+    ///
+    /// @param range_utf16 新的 UTF-16 选区范围
+    pub(crate) fn set_selected_range_utf16(&mut self, range_utf16: std::ops::Range<usize>) {
+        self.selection = normalize_utf16_range(&self.content, &range_utf16).0;
+        self.selection_reversed = false;
+    }
+
+    /// 解析协议传入的替换范围
+    ///
+    /// 优先使用显式范围，其次使用当前组合范围，最后使用选区
+    ///
+    /// @param range_utf16 协议提供的 UTF-16 范围
+    /// @return 当前文本中应替换的字节范围
+    fn replacement_range(
+        &self,
+        range_utf16: Option<std::ops::Range<usize>>,
+    ) -> std::ops::Range<usize> {
+        match range_utf16 {
+            Some(range) => normalize_utf16_range(&self.content, &range).0,
+            None => self
+                .marked
+                .clone()
+                .unwrap_or_else(|| self.selection.clone()),
+        }
+    }
+
+    /// 替换选区或指定范围的文本并结束组合状态
+    ///
+    /// @param range_utf16 显式 UTF-16 替换范围，传入 `None` 时替换组合范围或选区
+    /// @param new_text 替换后的文本
+    pub(crate) fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+    ) {
+        let range = self.replacement_range(range_utf16);
+        let mut next = String::with_capacity(self.content.len() - range.len() + new_text.len());
+        next.push_str(&self.content[..range.start]);
+        next.push_str(new_text);
+        next.push_str(&self.content[range.end..]);
+        self.content = next;
+        let cursor = range.start + new_text.len();
+        self.selection = cursor..cursor;
+        self.selection_reversed = false;
+        self.marked = None;
+    }
+
+    /// 替换文本并标记新的 IME 组合范围
+    ///
+    /// @param range_utf16 显式 UTF-16 替换范围，传入 `None` 时替换组合范围或选区
+    /// @param new_text 新的组合文本
+    /// @param new_selected_range_utf16 相对于新组合文本的 UTF-16 选区
+    pub(crate) fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<std::ops::Range<usize>>,
+    ) {
+        let range = self.replacement_range(range_utf16);
+        let mut next = String::with_capacity(self.content.len() - range.len() + new_text.len());
+        next.push_str(&self.content[..range.start]);
+        next.push_str(new_text);
+        next.push_str(&self.content[range.end..]);
+        self.content = next;
+        let inserted = range.start..range.start + new_text.len();
+        self.marked = (!new_text.is_empty()).then_some(inserted.clone());
+        let inserted_len_utf16 = new_text.encode_utf16().count();
+        self.selection = new_selected_range_utf16
+            .map(|selected| {
+                let start_utf16 = selected.start.min(inserted_len_utf16);
+                let end_utf16 = selected.end.min(inserted_len_utf16).max(start_utf16);
+                range.start + utf16_to_byte_offset(new_text, start_utf16)
+                    ..range.start + utf16_to_byte_offset(new_text, end_utf16)
+            })
+            .unwrap_or_else(|| inserted.end..inserted.end);
+        self.selection_reversed = false;
+    }
+
+    /// 清除 IME 组合标记但保留当前组合文本
+    ///
+    /// 该行为对应平台原生的 `unmarkText` 协议
+    ///
+    /// @return 存在组合文本并已清除标记时返回 `true`
+    pub(crate) fn unmark_text(&mut self) -> bool {
+        self.marked.take().is_some()
+    }
+
+    /// 取消 IME 组合并移除尚未提交的组合文本
+    ///
+    /// @return 移除组合文本时返回 `true`
+    pub(crate) fn cancel_composition(&mut self) -> bool {
+        let Some(range) = self.marked.take() else {
+            return false;
+        };
+        self.content.replace_range(range.clone(), "");
+        self.selection = range.start..range.start;
+        self.selection_reversed = false;
+        true
+    }
+
+    /// 结束键盘编辑并清除尚未提交的 IME 组合标记
+    ///
+    /// 已出现的组合文本保留在搜索内容中，焦点离开搜索框后不会继续被平台视为组合状态
+    ///
+    /// @return 清除组合标记时返回 `true`
+    pub(crate) fn finish_keyboard_editing(&mut self) -> bool {
+        self.selection_reversed = false;
+        self.unmark_text()
+    }
+
+    /// 向左移动光标或把选区折叠到起点
+    pub(crate) fn move_cursor_left(&mut self) {
+        self.finish_keyboard_editing();
+        let target = if self.selection.is_empty() {
+            self.previous_char_boundary(self.selection.start)
+        } else {
+            self.selection.start
+        };
+        self.selection = target..target;
+    }
+
+    /// 向右移动光标或把选区折叠到终点
+    pub(crate) fn move_cursor_right(&mut self) {
+        self.finish_keyboard_editing();
+        let target = if self.selection.is_empty() {
+            self.next_char_boundary(self.selection.end)
+        } else {
+            self.selection.end
+        };
+        self.selection = target..target;
+    }
+
+    /// 删除当前选区或光标前一个 Unicode 标量
+    ///
+    /// @return 发生删除时返回 `true`
+    pub(crate) fn delete_backward(&mut self) -> bool {
+        if self.cancel_composition() {
+            return true;
+        }
+        let range = if self.selection.is_empty() {
+            let start = self.previous_char_boundary(self.selection.start);
+            start..self.selection.start
+        } else {
+            self.selection.clone()
+        };
+        self.remove_range(range)
+    }
+
+    /// 删除当前选区或光标后一个 Unicode 标量
+    ///
+    /// @return 发生删除时返回 `true`
+    pub(crate) fn delete_forward(&mut self) -> bool {
+        if self.cancel_composition() {
+            return true;
+        }
+        let range = if self.selection.is_empty() {
+            self.selection.start..self.next_char_boundary(self.selection.end)
+        } else {
+            self.selection.clone()
+        };
+        self.remove_range(range)
+    }
+
+    /// 返回指定字节位置前一个字符边界的字节偏移
+    ///
+    /// @param byte_offset 当前字符边界上的字节偏移
+    /// @return 前一个字符边界的字节偏移
+    fn previous_char_boundary(&self, byte_offset: usize) -> usize {
+        let byte_offset = byte_offset.min(self.content.len());
+        self.content[..byte_offset]
+            .chars()
+            .next_back()
+            .map(|character| byte_offset - character.len_utf8())
+            .unwrap_or(0)
+    }
+
+    /// 返回指定字节位置后一个字符边界的字节偏移
+    ///
+    /// @param byte_offset 当前字符边界上的字节偏移
+    /// @return 后一个字符边界的字节偏移
+    fn next_char_boundary(&self, byte_offset: usize) -> usize {
+        let byte_offset = byte_offset.min(self.content.len());
+        self.content[byte_offset..]
+            .chars()
+            .next()
+            .map(|character| byte_offset + character.len_utf8())
+            .unwrap_or(self.content.len())
+    }
+
+    /// 删除指定字节范围并把光标放到删除起点
+    ///
+    /// @param range 待删除的字节范围
+    /// @return 范围非空且发生删除时返回 `true`
+    fn remove_range(&mut self, range: std::ops::Range<usize>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        self.content.replace_range(range.clone(), "");
+        self.selection = range.start..range.start;
+        self.selection_reversed = false;
+        self.marked = None;
+        true
     }
 }
 
@@ -265,6 +633,8 @@ pub enum Locale {
 /// @since 2026-12-23
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StringKey {
+    /// 产品名称，中文界面呈现为“流光剪”，英文界面呈现为“Luma Clip”
+    AppName,
     /// 搜索框占位符
     SearchPlaceholder,
     /// 快速选择器名称
@@ -293,6 +663,8 @@ pub enum StringKey {
     SelectItem,
     /// 删除当前已选条目
     DeleteSelected,
+    /// 撤销最近一次删除
+    UndoDelete,
     /// 清理普通历史
     ClearHistory,
     /// 请求清空全部历史
@@ -305,6 +677,12 @@ pub enum StringKey {
     SelectedCount,
     /// 设置页面名称
     Settings,
+    /// 从托盘打开历史
+    OpenHistory,
+    /// 从托盘打开 Library
+    OpenLibrary,
+    /// 从托盘退出应用
+    Quit,
     /// 语言字段
     Language,
     /// 主题字段
@@ -337,6 +715,14 @@ pub enum StringKey {
     English,
     /// 关闭快速选择器
     ClosePicker,
+    /// 锁定快速选择器
+    LockPicker,
+    /// 解锁快速选择器
+    UnlockPicker,
+    /// 快速选择器已锁定
+    PickerLocked,
+    /// 快速选择器未锁定
+    PickerUnlocked,
     /// 搜索框焦点状态
     SearchFocused,
     /// 结果列表焦点状态
@@ -359,6 +745,78 @@ pub enum StringKey {
     Paused,
     /// 正在运行状态
     Running,
+    /// 设置页的全局快捷键字段
+    Hotkey,
+    /// 配置全局快捷键操作
+    ConfigureHotkey,
+    /// 录入全局快捷键提示
+    HotkeyPrompt,
+    /// 全局快捷键更新成功提示
+    HotkeyUpdated,
+    /// 历史条目类型字段
+    TypeField,
+    /// 历史条目安全摘要字段
+    SummaryField,
+    /// 复制时间字段
+    CopiedAt,
+    /// 未知复制时间
+    UnknownTime,
+    /// 历史条目格式数量模板
+    RepresentationCount,
+    /// 历史条目大小字段
+    SizeField,
+    /// 隐私状态字段
+    PrivacyStatus,
+    /// 普通内容隐私状态
+    PrivacyNormal,
+    /// 敏感内容未保存状态
+    PrivacyExcluded,
+    /// 待复核隐私状态
+    PrivacyPendingReview,
+    /// 敏感内容隐藏摘要
+    SensitiveSummaryHidden,
+    /// 快速选择器结果数量模板
+    ResultCount,
+    /// Library 历史数量模板
+    HistoryCount,
+    /// 能力可用状态
+    CapabilityAvailable,
+    /// 剪切板能力名称
+    CapabilityClipboard,
+    /// 全局快捷键能力名称
+    CapabilityGlobalHotkey,
+    /// 自动粘贴能力名称
+    CapabilityAutoPaste,
+    /// 前台窗口恢复能力名称
+    CapabilityForegroundWindow,
+    /// 历史恢复提示模板
+    HistoryRecoveryNotice,
+    /// 历史不可用提示模板
+    HistoryUnavailableNotice,
+    /// 历史保留清理失败提示模板
+    RetentionCleanupNotice,
+    /// 启动期主存储损坏恢复提示模板
+    StartupHistoryRecoveredNotice,
+    /// 启动期主存储读取失败提示模板
+    StartupHistoryReadFailedNotice,
+    /// 全局快捷键冲突提示模板
+    HotkeyConflictNotice,
+    /// 全局快捷键不可用提示模板
+    HotkeyUnavailableNotice,
+    /// 未知命令提示
+    UnknownCommandNotice,
+    /// 剪切板写回完成状态
+    ClipboardUpdatedStatus,
+    /// 自动粘贴命令发送状态
+    PasteCompletedStatus,
+    /// 自动粘贴失败状态模板
+    PasteFailedStatus,
+    /// 删除后可撤销状态模板
+    DeleteUndoAvailableStatus,
+    /// 已恢复删除条目状态模板
+    DeleteUndoCompletedStatus,
+    /// 没有可撤销删除状态
+    DeleteUndoUnavailableStatus,
 }
 
 /// 本地化文本访问器
@@ -386,6 +844,8 @@ impl Localizer {
     /// @return 静态本地化文本
     pub fn text(self, key: StringKey) -> &'static str {
         match (self.locale, key) {
+            (Locale::ZhCn, StringKey::AppName) => "流光剪",
+            (Locale::EnUs, StringKey::AppName) => "Luma Clip",
             (Locale::ZhCn, StringKey::SearchPlaceholder) => "搜索剪切板历史",
             (Locale::EnUs, StringKey::SearchPlaceholder) => "Search clipboard history",
             (Locale::ZhCn, StringKey::QuickPicker) => "快速选择器",
@@ -414,6 +874,8 @@ impl Localizer {
             (Locale::EnUs, StringKey::SelectItem) => "Select item",
             (Locale::ZhCn, StringKey::DeleteSelected) => "删除已选条目",
             (Locale::EnUs, StringKey::DeleteSelected) => "Delete selected items",
+            (Locale::ZhCn, StringKey::UndoDelete) => "撤销删除",
+            (Locale::EnUs, StringKey::UndoDelete) => "Undo delete",
             (Locale::ZhCn, StringKey::ClearHistory) => "清理普通历史",
             (Locale::EnUs, StringKey::ClearHistory) => "Clear history",
             (Locale::ZhCn, StringKey::ClearAll) => "清空全部历史",
@@ -426,6 +888,12 @@ impl Localizer {
             (Locale::EnUs, StringKey::SelectedCount) => "selected",
             (Locale::ZhCn, StringKey::Settings) => "设置",
             (Locale::EnUs, StringKey::Settings) => "Settings",
+            (Locale::ZhCn, StringKey::OpenHistory) => "打开历史",
+            (Locale::EnUs, StringKey::OpenHistory) => "Open history",
+            (Locale::ZhCn, StringKey::OpenLibrary) => "打开 Library",
+            (Locale::EnUs, StringKey::OpenLibrary) => "Open Library",
+            (Locale::ZhCn, StringKey::Quit) => "退出",
+            (Locale::EnUs, StringKey::Quit) => "Quit",
             (Locale::ZhCn, StringKey::Language) => "语言",
             (Locale::EnUs, StringKey::Language) => "Language",
             (Locale::ZhCn, StringKey::Theme) => "主题",
@@ -458,6 +926,14 @@ impl Localizer {
             (Locale::EnUs, StringKey::English) => "English",
             (Locale::ZhCn, StringKey::ClosePicker) => "关闭快速选择器",
             (Locale::EnUs, StringKey::ClosePicker) => "Close Quick Picker",
+            (Locale::ZhCn, StringKey::LockPicker) => "锁定快速选择器",
+            (Locale::EnUs, StringKey::LockPicker) => "Lock Quick Picker",
+            (Locale::ZhCn, StringKey::UnlockPicker) => "解锁快速选择器",
+            (Locale::EnUs, StringKey::UnlockPicker) => "Unlock Quick Picker",
+            (Locale::ZhCn, StringKey::PickerLocked) => "快速选择器已锁定",
+            (Locale::EnUs, StringKey::PickerLocked) => "Quick Picker locked",
+            (Locale::ZhCn, StringKey::PickerUnlocked) => "快速选择器未锁定",
+            (Locale::EnUs, StringKey::PickerUnlocked) => "Quick Picker unlocked",
             (Locale::ZhCn, StringKey::SearchFocused) => "搜索框已聚焦",
             (Locale::EnUs, StringKey::SearchFocused) => "Search field focused",
             (Locale::ZhCn, StringKey::ResultListFocused) => "结果列表已聚焦",
@@ -480,11 +956,237 @@ impl Localizer {
             (Locale::EnUs, StringKey::Paused) => "Paused",
             (Locale::ZhCn, StringKey::Running) => "运行中",
             (Locale::EnUs, StringKey::Running) => "Running",
+            (Locale::ZhCn, StringKey::Hotkey) => "全局快捷键",
+            (Locale::EnUs, StringKey::Hotkey) => "Global shortcut",
+            (Locale::ZhCn, StringKey::ConfigureHotkey) => "配置全局快捷键",
+            (Locale::EnUs, StringKey::ConfigureHotkey) => "Configure global shortcut",
+            (Locale::ZhCn, StringKey::HotkeyPrompt) => {
+                "请输入新的全局快捷键后按回车确认，按 Esc 取消"
+            }
+            (Locale::EnUs, StringKey::HotkeyPrompt) => {
+                "Type a new global shortcut and press Enter, or press Esc to cancel"
+            }
+            (Locale::ZhCn, StringKey::HotkeyUpdated) => "全局快捷键已更新",
+            (Locale::EnUs, StringKey::HotkeyUpdated) => "Global shortcut updated",
+            (Locale::ZhCn, StringKey::TypeField) => "类型",
+            (Locale::EnUs, StringKey::TypeField) => "Type",
+            (Locale::ZhCn, StringKey::SummaryField) => "安全摘要",
+            (Locale::EnUs, StringKey::SummaryField) => "Safe summary",
+            (Locale::ZhCn, StringKey::CopiedAt) => "复制时间",
+            (Locale::EnUs, StringKey::CopiedAt) => "Copied at",
+            (Locale::ZhCn, StringKey::UnknownTime) => "时间未知",
+            (Locale::EnUs, StringKey::UnknownTime) => "Unknown time",
+            (Locale::ZhCn, StringKey::RepresentationCount) => "{count} 种格式",
+            (Locale::EnUs, StringKey::RepresentationCount) => "{count} formats",
+            (Locale::ZhCn, StringKey::SizeField) => "大小",
+            (Locale::EnUs, StringKey::SizeField) => "Size",
+            (Locale::ZhCn, StringKey::PrivacyStatus) => "隐私状态",
+            (Locale::EnUs, StringKey::PrivacyStatus) => "Privacy status",
+            (Locale::ZhCn, StringKey::PrivacyNormal) => "普通内容",
+            (Locale::EnUs, StringKey::PrivacyNormal) => "Normal content",
+            (Locale::ZhCn, StringKey::PrivacyExcluded) => "敏感内容，不保存",
+            (Locale::EnUs, StringKey::PrivacyExcluded) => "Sensitive content, not saved",
+            (Locale::ZhCn, StringKey::PrivacyPendingReview) => "待复核",
+            (Locale::EnUs, StringKey::PrivacyPendingReview) => "Pending review",
+            (Locale::ZhCn, StringKey::SensitiveSummaryHidden) => "敏感内容已隐藏",
+            (Locale::EnUs, StringKey::SensitiveSummaryHidden) => "Sensitive content hidden",
+            (Locale::ZhCn, StringKey::ResultCount) => "{count} 条结果",
+            (Locale::EnUs, StringKey::ResultCount) => "{count} results",
+            (Locale::ZhCn, StringKey::HistoryCount) => "{count} 条历史",
+            (Locale::EnUs, StringKey::HistoryCount) => "{count} history items",
+            (Locale::ZhCn, StringKey::CapabilityAvailable) => "可用",
+            (Locale::EnUs, StringKey::CapabilityAvailable) => "available",
+            (Locale::ZhCn, StringKey::CapabilityClipboard) => "剪切板",
+            (Locale::EnUs, StringKey::CapabilityClipboard) => "Clipboard",
+            (Locale::ZhCn, StringKey::CapabilityGlobalHotkey) => "全局快捷键",
+            (Locale::EnUs, StringKey::CapabilityGlobalHotkey) => "Global hotkey",
+            (Locale::ZhCn, StringKey::CapabilityAutoPaste) => "自动粘贴",
+            (Locale::EnUs, StringKey::CapabilityAutoPaste) => "Automatic paste",
+            (Locale::ZhCn, StringKey::CapabilityForegroundWindow) => "前台窗口恢复",
+            (Locale::EnUs, StringKey::CapabilityForegroundWindow) => "Foreground restore",
+            (Locale::ZhCn, StringKey::HistoryRecoveryNotice) => {
+                "历史数据暂时无法读取（{code}），已切换到恢复历史；原数据保持不变，请先备份后再排查"
+            }
+            (Locale::EnUs, StringKey::HistoryRecoveryNotice) => {
+                "Clipboard history is temporarily unavailable ({code}). Switched to recovery history. Original data remains unchanged. Back it up before troubleshooting"
+            }
+            (Locale::ZhCn, StringKey::HistoryUnavailableNotice) => {
+                "历史数据无法读取（{code}），恢复历史也无法创建；请先备份并清理损坏的数据目录后重试"
+            }
+            (Locale::EnUs, StringKey::HistoryUnavailableNotice) => {
+                "Clipboard history is unavailable ({code}) and recovery history could not be created. Back up and clean the corrupted data directory before retrying"
+            }
+            (Locale::ZhCn, StringKey::RetentionCleanupNotice) => {
+                "历史保留清理未能写入（{code}），本次历史仍可正常读取；请检查数据目录的写权限或可用空间"
+            }
+            (Locale::EnUs, StringKey::RetentionCleanupNotice) => {
+                "History retention cleanup could not be written ({code}). History remains readable. Check write permissions or free space in the data directory"
+            }
+            (Locale::ZhCn, StringKey::StartupHistoryRecoveredNotice) => {
+                "历史主存储已损坏（{code}），已切换到恢复历史；损坏的原数据保持不变，请先备份后再排查"
+            }
+            (Locale::EnUs, StringKey::StartupHistoryRecoveredNotice) => {
+                "Primary clipboard history is corrupted ({code}). Switched to recovery history. The original data remains unchanged. Back it up before troubleshooting"
+            }
+            (Locale::ZhCn, StringKey::StartupHistoryReadFailedNotice) => {
+                "历史主存储暂时无法读取（{code}），已从本地备份历史读取；主存储原数据保持不变，请先备份后再排查"
+            }
+            (Locale::EnUs, StringKey::StartupHistoryReadFailedNotice) => {
+                "Primary clipboard history is temporarily unreadable ({code}). Loaded from the local backup history. Original primary data remains unchanged. Back it up before troubleshooting"
+            }
+            (Locale::ZhCn, StringKey::HotkeyConflictNotice) => {
+                "全局快捷键已被占用（{code}），请在设置中重新配置"
+            }
+            (Locale::EnUs, StringKey::HotkeyConflictNotice) => {
+                "The global shortcut is already in use ({code}). Choose another shortcut in Settings"
+            }
+            (Locale::ZhCn, StringKey::HotkeyUnavailableNotice) => {
+                "全局快捷键暂时不可用（{code}），其他功能仍可使用"
+            }
+            (Locale::EnUs, StringKey::HotkeyUnavailableNotice) => {
+                "Global shortcuts are temporarily unavailable ({code}). Other features remain available"
+            }
+            (Locale::ZhCn, StringKey::UnknownCommandNotice) => {
+                "无法识别的命令（unknown_command）；已忽略输入，可用命令：open、library、search <text>、pause、settings、clear、confirm、cancel、hotkey、escape、quit"
+            }
+            (Locale::EnUs, StringKey::UnknownCommandNotice) => {
+                "Unrecognized command (unknown_command); input ignored. Available commands: open, library, search <text>, pause, settings, clear, confirm, cancel, hotkey, escape, quit"
+            }
+            (Locale::ZhCn, StringKey::ClipboardUpdatedStatus) => "剪切板已写回",
+            (Locale::EnUs, StringKey::ClipboardUpdatedStatus) => "Clipboard updated",
+            (Locale::ZhCn, StringKey::PasteCompletedStatus) => "自动粘贴命令已发送",
+            (Locale::EnUs, StringKey::PasteCompletedStatus) => "Automatic paste command sent",
+            (Locale::ZhCn, StringKey::PasteFailedStatus) => {
+                "剪切板已写回，自动粘贴失败：{reason}"
+            }
+            (Locale::EnUs, StringKey::PasteFailedStatus) => {
+                "Clipboard updated; automatic paste failed: {reason}"
+            }
+            (Locale::ZhCn, StringKey::DeleteUndoAvailableStatus) => {
+                "{count} 项已删除，可撤销"
+            }
+            (Locale::EnUs, StringKey::DeleteUndoAvailableStatus) => {
+                "{count} deleted, undo available"
+            }
+            (Locale::ZhCn, StringKey::DeleteUndoCompletedStatus) => "已恢复 {count} 项",
+            (Locale::EnUs, StringKey::DeleteUndoCompletedStatus) => {
+                "Restored {count} items"
+            }
+            (Locale::ZhCn, StringKey::DeleteUndoUnavailableStatus) => "没有可撤销的删除",
+            (Locale::EnUs, StringKey::DeleteUndoUnavailableStatus) => {
+                "No deletion to undo"
+            }
+        }
+    }
+
+    /// 使用占位符值填充本地化模板
+    ///
+    /// @param key 文本模板键
+    /// @param values 占位符名称与替换值列表
+    /// @return 替换后的本地化文本
+    pub fn template(self, key: StringKey, values: &[(&str, &str)]) -> String {
+        let mut text = self.text(key).to_owned();
+        for (name, value) in values {
+            let placeholder = format!("{{{name}}}");
+            text = text.replace(&placeholder, value);
+        }
+        text
+    }
+
+    /// 使用稳定错误码填充本地化模板
+    ///
+    /// @param key 文本模板键
+    /// @param code 稳定错误码
+    /// @return 替换错误码后的本地化文本
+    pub fn format_code(self, key: StringKey, code: &str) -> String {
+        self.template(key, &[("code", code)])
+    }
+
+    /// 使用数量填充本地化模板
+    ///
+    /// @param key 文本模板键
+    /// @param count 条目数量
+    /// @return 替换数量后的本地化文本
+    pub fn format_count(self, key: StringKey, count: usize) -> String {
+        let value = count.to_string();
+        self.template(key, &[("count", value.as_str())])
+    }
+}
+
+/// Library 页面维护动作的焦点目标
+///
+/// 行级维护动作保留结果索引，全局维护动作对应页面工具栏和确认层中的按钮
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-24
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryActionTarget {
+    /// 切换指定结果行的批量选择状态
+    ToggleSelection {
+        /// 结果在 Library 列表中的索引
+        index: usize,
+    },
+    /// 固定或取消固定指定结果
+    TogglePinned {
+        /// 结果在 Library 列表中的索引
+        index: usize,
+    },
+    /// 删除指定结果
+    DeleteResult {
+        /// 结果在 Library 列表中的索引
+        index: usize,
+    },
+    /// 忽略指定结果的来源应用
+    IgnoreSource {
+        /// 结果在 Library 列表中的索引
+        index: usize,
+    },
+    /// 删除当前已批量选中的结果
+    DeleteSelected,
+    /// 撤销最近一次删除
+    UndoDelete,
+    /// 清空未固定历史
+    ClearHistory,
+    /// 请求清空全部历史并进入确认层
+    ClearAll,
+    /// 确认清空全部历史
+    ConfirmClearAll,
+    /// 取消清空全部历史
+    CancelClearAll,
+    /// 关闭 Library 页面
+    Close,
+}
+
+impl LibraryActionTarget {
+    /// 返回行级维护动作对应的 Library 结果索引
+    ///
+    /// @return 行级动作返回结果索引，全局动作返回 `None`
+    pub(crate) fn row_index(self) -> Option<usize> {
+        match self {
+            Self::ToggleSelection { index }
+            | Self::TogglePinned { index }
+            | Self::DeleteResult { index }
+            | Self::IgnoreSource { index } => Some(index),
+            _ => None,
+        }
+    }
+
+    /// 将行级维护动作移动到指定结果行
+    ///
+    /// @param index 新的结果索引
+    /// @return 行级动作返回迁移后的目标，全局动作返回 `None`
+    pub(crate) fn at_row(self, index: usize) -> Option<Self> {
+        match self {
+            Self::ToggleSelection { .. } => Some(Self::ToggleSelection { index }),
+            Self::TogglePinned { .. } => Some(Self::TogglePinned { index }),
+            Self::DeleteResult { .. } => Some(Self::DeleteResult { index }),
+            Self::IgnoreSource { .. } => Some(Self::IgnoreSource { index }),
+            _ => None,
         }
     }
 }
 
-/// 快速选择器中的焦点目标
+/// 快速选择器与 Library 页面使用的焦点目标
 ///
 /// @author LumaClip Contributors
 /// @since 2026-12-23
@@ -492,10 +1194,14 @@ impl Localizer {
 pub enum FocusTarget {
     /// 搜索输入框
     Search,
+    /// 锁定按钮
+    Lock,
     /// 历史结果条目及其索引
     Result(usize),
     /// 预览区域
     Preview,
+    /// Library 页面的维护动作
+    LibraryAction(LibraryActionTarget),
 }
 
 /// 快速选择器接受的键盘输入
@@ -524,8 +1230,12 @@ pub enum KeyInput {
     Escape,
     /// 切换固定状态
     TogglePinned,
+    /// 锁定或解锁快速选择器
+    ToggleLock,
     /// 删除当前条目
     Delete,
+    /// 撤销最近一次删除
+    UndoDelete,
     /// 在焦点目标间向前移动
     Tab,
     /// 在焦点目标间向后移动
@@ -542,14 +1252,20 @@ pub enum PickerAction {
     Noop,
     /// 焦点发生变化
     FocusChanged(FocusTarget),
+    /// 已加载结果不足以继续向下移动，需要从服务层给出的下一页偏移继续取结果
+    LoadMore { offset: u32 },
     /// 关闭选择器
     Close,
     /// 选择条目
     Select { id: i64, mode: PasteMode },
     /// 切换条目固定状态
     TogglePinned { id: i64 },
+    /// 快速选择器锁定状态变化
+    ToggleLock { locked: bool },
     /// 删除条目
     Delete { id: i64 },
+    /// 撤销最近一次删除
+    UndoDelete,
 }
 
 /// 快速选择器接受的鼠标输入
@@ -564,12 +1280,16 @@ pub enum PointerInput {
     SelectResult { index: usize },
     /// 点击条目固定按钮
     TogglePinned { index: usize },
+    /// 点击快速选择器锁定按钮
+    ToggleLock,
     /// 点击条目删除按钮
     DeleteResult { index: usize },
     /// 点击条目批量选择按钮
     ToggleSelection { index: usize },
     /// 删除当前已批量选中的条目
     DeleteSelected,
+    /// 点击删除撤销按钮
+    UndoDelete,
     /// 忽略条目的来源应用
     IgnoreSource { index: usize },
     /// 点击关闭按钮
@@ -606,6 +1326,18 @@ pub struct QuickPickerState {
     pub preview_visible: bool,
     /// 是否只显示纯文本预览
     pub plain_text_preview: bool,
+    /// 快速选择器是否被用户锁定以在失焦后保持打开
+    picker_locked: bool,
+    /// 服务层返回的下一页偏移，`None` 表示已加载全部结果
+    next_offset: Option<u32>,
+    /// 当前预览条目标识，避免焦点移到预览区后丢失来源条目
+    preview_record_id: Option<i64>,
+    /// 最近一次删除是否可撤销
+    pub delete_undo_available: bool,
+    /// 最近一次删除可撤销的条目数量
+    pub delete_undo_count: usize,
+    /// Library 页面最近聚焦的结果行索引，用于返回行级维护动作时恢复位置
+    library_focus_row: usize,
 }
 
 impl Default for QuickPickerState {
@@ -617,6 +1349,12 @@ impl Default for QuickPickerState {
             focus_visible: true,
             preview_visible: false,
             plain_text_preview: false,
+            picker_locked: false,
+            next_offset: None,
+            preview_record_id: None,
+            delete_undo_available: false,
+            delete_undo_count: 0,
+            library_focus_row: 0,
         }
     }
 }
@@ -627,6 +1365,10 @@ impl QuickPickerState {
     /// @param text 新的搜索文本
     pub fn set_search_text(&mut self, text: impl Into<String>) {
         self.search_text = text.into();
+        self.preview_visible = false;
+        self.preview_record_id = None;
+        self.focused = FocusTarget::Search;
+        self.next_offset = None;
     }
 
     /// 打开快速选择器并将焦点交给搜索框
@@ -638,7 +1380,34 @@ impl QuickPickerState {
         self.focus_visible = true;
         self.preview_visible = false;
         self.plain_text_preview = false;
+        self.picker_locked = false;
+        self.next_offset = None;
+        self.preview_record_id = None;
         PickerAction::FocusChanged(self.focused)
+    }
+
+    /// 判断快速选择器是否处于锁定状态
+    ///
+    /// @return 锁定后失焦保持打开时返回 `true`
+    pub fn is_locked(&self) -> bool {
+        self.picker_locked
+    }
+
+    /// 设置快速选择器锁定状态
+    ///
+    /// @param locked 是否锁定
+    pub fn set_locked(&mut self, locked: bool) {
+        self.picker_locked = locked;
+    }
+
+    /// 切换快速选择器锁定状态
+    ///
+    /// @return 更新后的锁定状态变化动作
+    pub fn toggle_lock(&mut self) -> PickerAction {
+        self.picker_locked = !self.picker_locked;
+        PickerAction::ToggleLock {
+            locked: self.picker_locked,
+        }
     }
 
     /// 关闭快速选择器并清除预览状态
@@ -646,6 +1415,9 @@ impl QuickPickerState {
     /// @return 关闭动作
     pub fn close(&mut self) -> PickerAction {
         self.preview_visible = false;
+        self.plain_text_preview = false;
+        self.preview_record_id = None;
+        self.picker_locked = false;
         PickerAction::Close
     }
 
@@ -654,11 +1426,38 @@ impl QuickPickerState {
     /// @param page 应用服务返回的搜索页
     pub fn apply_search_page(&mut self, page: &SearchPage) {
         self.results = page.items.clone();
+        self.next_offset = page.next_offset;
+        if self
+            .preview_record_id
+            .is_some_and(|id| !self.results.iter().any(|record| record.id == id))
+        {
+            self.preview_visible = false;
+            self.plain_text_preview = false;
+            self.preview_record_id = None;
+        }
         if self.results.is_empty() {
             self.focused = FocusTarget::Search;
         } else if let FocusTarget::Result(index) = self.focused {
             self.focused = FocusTarget::Result(index.min(self.results.len() - 1));
+        } else if matches!(self.focused, FocusTarget::Preview) && !self.preview_visible {
+            self.focused = FocusTarget::Result(0);
         }
+        self.focus_visible = true;
+    }
+
+    /// 把下一页结果追加到已加载列表
+    ///
+    /// 只更新选择器自身，避免分页片段覆盖 Library 持有的完整结果集
+    ///
+    /// @param page 应用服务返回的下一页结果
+    pub fn append_search_page(&mut self, page: &SearchPage) {
+        for record in page.items.iter() {
+            // 两次检索之间排序可能变化，同一标识的结果只保留首次出现的一份
+            if !self.results.iter().any(|item| item.id == record.id) {
+                self.results.push(record.clone());
+            }
+        }
+        self.next_offset = page.next_offset;
         self.focus_visible = true;
     }
 
@@ -667,6 +1466,13 @@ impl QuickPickerState {
     /// @return 当前焦点目标
     pub fn focus(&self) -> FocusTarget {
         self.focused
+    }
+
+    /// 读取服务层返回的下一页偏移
+    ///
+    /// @return 还有更多结果时返回下一页偏移，已加载全部结果时返回 `None`
+    pub fn next_offset(&self) -> Option<u32> {
+        self.next_offset
     }
 
     /// 判断焦点是否可见
@@ -685,10 +1491,30 @@ impl QuickPickerState {
             KeyInput::ArrowDown => self.move_selection(1),
             KeyInput::ArrowUp => self.move_selection(-1),
             KeyInput::ArrowLeft | KeyInput::ArrowRight => PickerAction::Noop,
+            KeyInput::Enter if matches!(self.focused, FocusTarget::Lock) => self.toggle_lock(),
+            KeyInput::Enter | KeyInput::ShiftEnter
+                if matches!(
+                    self.focused,
+                    FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete)
+                ) =>
+            {
+                self.undo_delete()
+            }
             KeyInput::Enter => self.select(PasteMode::Default),
             KeyInput::ShiftEnter => self.select(PasteMode::PlainText),
+            KeyInput::ToggleLock => self.toggle_lock(),
             KeyInput::Space => {
+                if matches!(self.focused, FocusTarget::Lock) {
+                    return self.toggle_lock();
+                }
+                if matches!(
+                    self.focused,
+                    FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete)
+                ) {
+                    return self.undo_delete();
+                }
                 if matches!(self.focused, FocusTarget::Result(_)) {
+                    self.preview_record_id = self.focused_record().map(|record| record.id);
                     self.preview_visible = true;
                     self.plain_text_preview = false;
                     self.focused = FocusTarget::Preview;
@@ -697,6 +1523,7 @@ impl QuickPickerState {
             }
             KeyInput::ShiftSpace => {
                 if matches!(self.focused, FocusTarget::Result(_)) {
+                    self.preview_record_id = self.focused_record().map(|record| record.id);
                     self.preview_visible = true;
                     self.plain_text_preview = true;
                     self.focused = FocusTarget::Preview;
@@ -706,9 +1533,21 @@ impl QuickPickerState {
             KeyInput::Escape => self.close(),
             KeyInput::TogglePinned => self.toggle_pinned(),
             KeyInput::Delete => self.delete(),
+            KeyInput::UndoDelete => self.undo_delete(),
             KeyInput::Tab => self.cycle_focus(1),
             KeyInput::ShiftTab => self.cycle_focus(-1),
         }
+    }
+
+    /// 返回当前预览中的历史条目
+    ///
+    /// @return 未显示预览或条目已从结果中移除时返回 `None`
+    pub fn preview_record(&self) -> Option<&ClipRecord> {
+        if !self.preview_visible {
+            return None;
+        }
+        let id = self.preview_record_id?;
+        self.results.iter().find(|record| record.id == id)
     }
 
     /// 处理鼠标输入
@@ -730,10 +1569,16 @@ impl QuickPickerState {
                 self.focus_result(index);
                 self.toggle_pinned()
             }
+            PointerInput::ToggleLock => {
+                self.focused = FocusTarget::Lock;
+                self.focus_visible = true;
+                self.toggle_lock()
+            }
             PointerInput::DeleteResult { index } => {
                 self.focus_result(index);
                 self.delete()
             }
+            PointerInput::UndoDelete => self.undo_delete(),
             PointerInput::ToggleSelection { .. }
             | PointerInput::DeleteSelected
             | PointerInput::IgnoreSource { .. } => PickerAction::Noop,
@@ -752,31 +1597,17 @@ impl QuickPickerState {
         localizer: Localizer,
     ) -> Option<SemanticNode> {
         let record = self.results.get(index)?;
-        let kind = match record.kind {
-            ClipKind::Text => StringKey::TextItem,
-            ClipKind::Html => StringKey::HtmlItem,
-            ClipKind::Image => StringKey::ImageItem,
-            ClipKind::FileUri => StringKey::FileItem,
-        };
-        let source = record
-            .source_app
-            .as_ref()
-            .and_then(|value| value.display_name.as_deref())
-            .or_else(|| {
-                record
-                    .source_app
-                    .as_ref()
-                    .map(|value| value.process_name.as_str())
-            })
-            .unwrap_or_else(|| localizer.text(StringKey::UnknownSource));
-        let preview = truncate_summary(&record.preview, 120);
+        let kind = localizer.text(record_kind_key(record.kind));
+        let source =
+            record_source(record).unwrap_or_else(|| localizer.text(StringKey::UnknownSource));
+        let copied_at = format_copy_time(record.created_at_ms)
+            .unwrap_or_else(|| localizer.text(StringKey::UnknownTime).to_owned());
         Some(SemanticNode {
-            name: format!("{}: {}", localizer.text(kind), preview),
+            name: record_accessibility_label(record, localizer.locale),
             description: format!(
-                "{}；{}：{}",
-                localizer.text(kind),
+                "{kind}, {}: {source}, {}: {copied_at}",
                 localizer.text(StringKey::Source),
-                source
+                localizer.text(StringKey::CopiedAt),
             ),
         })
     }
@@ -804,10 +1635,50 @@ impl QuickPickerState {
                 name: localizer.text(StringKey::SearchPlaceholder).into(),
                 description: localizer.text(StringKey::HistoryList).into(),
             },
+            FocusTarget::Lock => SemanticNode {
+                name: localizer
+                    .text(if self.picker_locked {
+                        StringKey::UnlockPicker
+                    } else {
+                        StringKey::LockPicker
+                    })
+                    .into(),
+                description: localizer
+                    .text(if self.picker_locked {
+                        StringKey::PickerLocked
+                    } else {
+                        StringKey::PickerUnlocked
+                    })
+                    .into(),
+            },
             FocusTarget::Preview => SemanticNode {
                 name: localizer.text(StringKey::Preview).into(),
                 description: localizer.text(StringKey::HistoryList).into(),
             },
+            FocusTarget::LibraryAction(action) => {
+                let pinned = action
+                    .row_index()
+                    .and_then(|index| self.results.get(index))
+                    .is_some_and(|record| record.pinned);
+                let key = match action {
+                    LibraryActionTarget::ToggleSelection { .. } => StringKey::SelectItem,
+                    LibraryActionTarget::TogglePinned { .. } if pinned => StringKey::Unpin,
+                    LibraryActionTarget::TogglePinned { .. } => StringKey::Pin,
+                    LibraryActionTarget::DeleteResult { .. } => StringKey::Delete,
+                    LibraryActionTarget::IgnoreSource { .. } => StringKey::IgnoreSource,
+                    LibraryActionTarget::DeleteSelected => StringKey::DeleteSelected,
+                    LibraryActionTarget::UndoDelete => StringKey::UndoDelete,
+                    LibraryActionTarget::ClearHistory => StringKey::ClearHistory,
+                    LibraryActionTarget::ClearAll => StringKey::ClearAll,
+                    LibraryActionTarget::ConfirmClearAll => StringKey::Confirm,
+                    LibraryActionTarget::CancelClearAll => StringKey::Cancel,
+                    LibraryActionTarget::Close => StringKey::ClosePicker,
+                };
+                SemanticNode {
+                    name: localizer.text(key).into(),
+                    description: String::new(),
+                }
+            }
             FocusTarget::Result(index) => self
                 .semantic_name_for_result_with(index, localizer)
                 .unwrap_or_else(|| SemanticNode {
@@ -828,29 +1699,149 @@ impl QuickPickerState {
         }
         let current = match self.focused {
             FocusTarget::Result(index) => index as isize,
+            FocusTarget::LibraryAction(action) => {
+                action.row_index().map(|index| index as isize).unwrap_or(-1)
+            }
             _ => -1,
         };
-        let next = (current + delta).clamp(0, self.results.len() as isize - 1) as usize;
+        let last = self.results.len() as isize - 1;
+        // 向下越过已加载结果的末尾时继续拉取下一页，而不是把焦点卡在最后一条
+        // 偏移取自服务层返回值，排序在两次检索间变化时不会重复请求同一段结果
+        if delta > 0 && current >= last {
+            if let Some(offset) = self.next_offset {
+                return PickerAction::LoadMore { offset };
+            }
+        }
+        let next = (current + delta).clamp(0, last) as usize;
         self.focus_result(next);
         PickerAction::FocusChanged(self.focused)
     }
 
-    /// 在搜索框、结果和预览之间循环焦点
+    /// 在搜索框、结果、预览和锁定按钮之间循环焦点
     ///
     /// @param delta 循环方向
     /// @return 焦点变化动作
     fn cycle_focus(&mut self, delta: isize) -> PickerAction {
-        let count = self.results.len() + 1;
+        self.cycle_focus_with_lock(delta, true)
+    }
+
+    /// 在 Library 的搜索框、维护动作、当前结果行操作和预览之间循环焦点
+    ///
+    /// Library 对虚拟列表使用单一活动行，Tab 只进入当前结果行的四个维护按钮，
+    /// 方向键负责切换活动行，避免上万条结果产生线性增长的 Tab 停靠点
+    ///
+    /// @param delta 循环方向
+    /// @param result_count Library 当前结果数量
+    /// @param delete_undo_available 是否存在可用的删除撤销动作
+    /// @param clear_all_confirmation_pending 是否正在显示清空全部确认层
+    /// @return 焦点变化动作
+    pub(crate) fn cycle_library_focus(
+        &mut self,
+        delta: isize,
+        result_count: usize,
+        delete_undo_available: bool,
+        clear_all_confirmation_pending: bool,
+    ) -> PickerAction {
+        let clamped_row = self.library_focus_row.min(result_count.saturating_sub(1));
+        let active_row = match self.focused {
+            FocusTarget::Result(index) => index.min(result_count.saturating_sub(1)),
+            FocusTarget::LibraryAction(action) => action
+                .row_index()
+                .map(|index| index.min(result_count.saturating_sub(1)))
+                .unwrap_or(clamped_row),
+            _ => clamped_row,
+        };
+        let mut stops = Vec::with_capacity(13);
+        stops.push(FocusTarget::Search);
+        if delete_undo_available {
+            stops.push(FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete));
+        }
+        stops.push(FocusTarget::LibraryAction(
+            LibraryActionTarget::DeleteSelected,
+        ));
+        stops.push(FocusTarget::LibraryAction(
+            LibraryActionTarget::ClearHistory,
+        ));
+        stops.push(FocusTarget::LibraryAction(LibraryActionTarget::ClearAll));
+        stops.push(FocusTarget::LibraryAction(LibraryActionTarget::Close));
+        if result_count > 0 {
+            stops.push(FocusTarget::Result(active_row));
+            stops.push(FocusTarget::LibraryAction(
+                LibraryActionTarget::ToggleSelection { index: active_row },
+            ));
+            stops.push(FocusTarget::LibraryAction(
+                LibraryActionTarget::TogglePinned { index: active_row },
+            ));
+            stops.push(FocusTarget::LibraryAction(
+                LibraryActionTarget::DeleteResult { index: active_row },
+            ));
+            stops.push(FocusTarget::LibraryAction(
+                LibraryActionTarget::IgnoreSource { index: active_row },
+            ));
+        }
+        stops.push(FocusTarget::Preview);
+        if clear_all_confirmation_pending {
+            stops.push(FocusTarget::LibraryAction(
+                LibraryActionTarget::ConfirmClearAll,
+            ));
+            stops.push(FocusTarget::LibraryAction(
+                LibraryActionTarget::CancelClearAll,
+            ));
+        }
+        let current = match stops.iter().position(|target| *target == self.focused) {
+            Some(index) => index as isize,
+            None if delta > 0 => -1,
+            None => stops.len() as isize,
+        };
+        let next = (current + delta).rem_euclid(stops.len() as isize) as usize;
+        self.focused = stops[next];
+        if let Some(index) = match self.focused {
+            FocusTarget::Result(index) => Some(index),
+            FocusTarget::LibraryAction(action) => action.row_index(),
+            _ => None,
+        } {
+            self.library_focus_row = index;
+        }
+        self.focus_visible = true;
+        PickerAction::FocusChanged(self.focused)
+    }
+
+    /// 在焦点槽位间循环移动，并按页面决定是否包含撤销、预览与锁定按钮
+    ///
+    /// @param delta 循环方向
+    /// @param include_lock 是否包含快速选择器锁定按钮
+    /// @return 焦点变化动作
+    fn cycle_focus_with_lock(&mut self, delta: isize, include_lock: bool) -> PickerAction {
+        let undo_slot = usize::from(self.delete_undo_available);
+        let preview_slot = usize::from(self.preview_visible);
+        let lock_slot = usize::from(include_lock);
+        let count = 1 + undo_slot + self.results.len() + preview_slot + lock_slot;
+        let result_start = 1 + undo_slot;
+        let preview_index = result_start + self.results.len();
+        let lock_index = preview_index + preview_slot;
         let current = match self.focused {
             FocusTarget::Search => 0,
-            FocusTarget::Result(index) => index + 1,
-            FocusTarget::Preview => count,
+            FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete)
+                if self.delete_undo_available =>
+            {
+                1
+            }
+            FocusTarget::Result(index) => result_start + index,
+            FocusTarget::Preview => preview_index,
+            FocusTarget::Lock => lock_index,
+            FocusTarget::LibraryAction(_) => 0,
         } as isize;
         let next = (current + delta).rem_euclid(count as isize) as usize;
         self.focused = if next == 0 {
             FocusTarget::Search
+        } else if undo_slot == 1 && next == 1 {
+            FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete)
+        } else if next < preview_index {
+            FocusTarget::Result(next - result_start)
+        } else if preview_slot == 1 && next == preview_index {
+            FocusTarget::Preview
         } else {
-            FocusTarget::Result(next - 1)
+            FocusTarget::Lock
         };
         self.focus_visible = true;
         PickerAction::FocusChanged(self.focused)
@@ -861,7 +1852,9 @@ impl QuickPickerState {
     /// @param index 结果索引
     fn focus_result(&mut self, index: usize) {
         if let Some(last) = self.results.len().checked_sub(1) {
-            self.focused = FocusTarget::Result(index.min(last));
+            let index = index.min(last);
+            self.focused = FocusTarget::Result(index);
+            self.library_focus_row = index;
             self.focus_visible = true;
         }
     }
@@ -872,6 +1865,14 @@ impl QuickPickerState {
     /// @return 选择动作或空动作
     fn select(&self, mode: PasteMode) -> PickerAction {
         match self.focused {
+            FocusTarget::Lock => PickerAction::Noop,
+            FocusTarget::Preview => self
+                .preview_record()
+                .map(|record| PickerAction::Select {
+                    id: record.id,
+                    mode,
+                })
+                .unwrap_or(PickerAction::Noop),
             FocusTarget::Result(index) => self
                 .results
                 .get(index)
@@ -888,27 +1889,42 @@ impl QuickPickerState {
     ///
     /// @return 固定动作或空动作
     fn toggle_pinned(&self) -> PickerAction {
-        match self.focused {
-            FocusTarget::Result(index) => self
-                .results
-                .get(index)
-                .map(|record| PickerAction::TogglePinned { id: record.id })
-                .unwrap_or(PickerAction::Noop),
-            _ => PickerAction::Noop,
-        }
+        self.focused_record()
+            .map(|record| PickerAction::TogglePinned { id: record.id })
+            .unwrap_or(PickerAction::Noop)
     }
 
     /// 为当前结果生成删除动作
     ///
     /// @return 删除动作或空动作
     fn delete(&self) -> PickerAction {
+        self.focused_record()
+            .map(|record| PickerAction::Delete { id: record.id })
+            .unwrap_or(PickerAction::Noop)
+    }
+
+    /// 在存在删除撤销槽时生成撤销动作
+    ///
+    /// @return 可撤销时返回撤销动作，否则返回空动作
+    fn undo_delete(&self) -> PickerAction {
+        if self.delete_undo_available {
+            PickerAction::UndoDelete
+        } else {
+            PickerAction::Noop
+        }
+    }
+
+    /// 返回当前键盘焦点对应的历史条目
+    ///
+    /// @return 结果条目或正在预览的条目，焦点在搜索框时返回 `None`
+    fn focused_record(&self) -> Option<&ClipRecord> {
         match self.focused {
-            FocusTarget::Result(index) => self
-                .results
-                .get(index)
-                .map(|record| PickerAction::Delete { id: record.id })
-                .unwrap_or(PickerAction::Noop),
-            _ => PickerAction::Noop,
+            FocusTarget::Result(index) => self.results.get(index),
+            FocusTarget::LibraryAction(action) => {
+                action.row_index().and_then(|index| self.results.get(index))
+            }
+            FocusTarget::Preview => self.preview_record(),
+            FocusTarget::Search | FocusTarget::Lock => None,
         }
     }
 }
@@ -931,8 +1947,16 @@ pub struct UiState {
     pub locale: Locale,
     /// 快速选择器状态
     pub picker: QuickPickerState,
+    /// 设置页当前获得键盘焦点的操作索引
+    pub settings_focus_index: usize,
     /// 最近一次需要用户注意的操作状态
     pub status_message: Option<String>,
+    /// 当前已注册的全局快捷键描述
+    pub registered_hotkey: String,
+    /// 设置页是否正在录入新的全局快捷键
+    pub hotkey_input_active: bool,
+    /// 设置页正在录入的全局快捷键草案
+    pub hotkey_draft: String,
 }
 
 impl Default for UiState {
@@ -944,7 +1968,11 @@ impl Default for UiState {
             motion: MotionPolicy::new(false),
             locale: Locale::ZhCn,
             picker: QuickPickerState::default(),
+            settings_focus_index: 0,
             status_message: None,
+            registered_hotkey: String::new(),
+            hotkey_input_active: false,
+            hotkey_draft: String::new(),
         }
     }
 }
@@ -987,6 +2015,35 @@ impl UiState {
         self.locale = locale;
     }
 
+    /// 进入全局快捷键录入状态
+    ///
+    /// 录入期间设置页不再响应普通快捷键导航，只接受文本输入与确认取消
+    ///
+    /// @param current 当前已注册的快捷键描述
+    pub fn begin_hotkey_input(&mut self, current: impl Into<String>) {
+        self.registered_hotkey = current.into();
+        self.hotkey_draft.clear();
+        self.hotkey_input_active = true;
+        self.status_message = Some(self.localizer().text(StringKey::HotkeyPrompt).to_owned());
+    }
+
+    /// 取消全局快捷键录入状态
+    pub fn cancel_hotkey_input(&mut self) {
+        self.hotkey_input_active = false;
+        self.hotkey_draft.clear();
+        self.status_message = None;
+    }
+
+    /// 完成全局快捷键录入并记录新的快捷键描述
+    ///
+    /// @param shortcut 注册成功的快捷键描述
+    pub fn finish_hotkey_input(&mut self, shortcut: impl Into<String>) {
+        self.registered_hotkey = shortcut.into();
+        self.hotkey_input_active = false;
+        self.hotkey_draft.clear();
+        self.status_message = Some(self.localizer().text(StringKey::HotkeyUpdated).to_owned());
+    }
+
     /// 获取当前本地化文本访问器
     ///
     /// @return 本地化文本访问器
@@ -1006,6 +2063,112 @@ impl UiState {
     /// @return 关闭动作
     pub fn close_picker(&mut self) -> PickerAction {
         self.picker.close()
+    }
+
+    /// 设置快速选择器锁定状态
+    ///
+    /// @param locked 是否锁定快速选择器
+    pub fn set_picker_locked(&mut self, locked: bool) {
+        self.picker.set_locked(locked);
+    }
+
+    /// 切换快速选择器锁定状态
+    ///
+    /// @return 锁定状态变化动作
+    pub fn toggle_picker_lock(&mut self) -> PickerAction {
+        self.picker.toggle_lock()
+    }
+
+    /// 重置 Library 页面的初始搜索焦点并清除临时预览状态
+    pub(crate) fn reset_library_focus(&mut self) {
+        self.picker.focused = FocusTarget::Search;
+        self.picker.focus_visible = true;
+        self.picker.preview_visible = false;
+        self.picker.plain_text_preview = false;
+        self.picker.preview_record_id = None;
+        self.picker.library_focus_row = 0;
+    }
+
+    /// 在 Library 页面的搜索、维护动作和结果行之间循环焦点
+    ///
+    /// @param delta 循环方向
+    /// @param result_count Library 当前结果数量
+    /// @param delete_undo_available 是否存在可用的删除撤销动作
+    /// @param clear_all_confirmation_pending 是否正在显示清空全部确认层
+    /// @return 焦点变化动作
+    pub(crate) fn cycle_library_focus(
+        &mut self,
+        delta: isize,
+        result_count: usize,
+        delete_undo_available: bool,
+        clear_all_confirmation_pending: bool,
+    ) -> PickerAction {
+        self.picker.cycle_library_focus(
+            delta,
+            result_count,
+            delete_undo_available,
+            clear_all_confirmation_pending,
+        )
+    }
+
+    /// 将 Library 行级维护动作移动到相邻结果行
+    ///
+    /// @param delta 行移动方向
+    /// @param result_count Library 当前结果数量
+    /// @return 焦点变化时返回对应动作，否则返回 `None`
+    pub(crate) fn move_library_row_action(
+        &mut self,
+        delta: isize,
+        result_count: usize,
+    ) -> Option<PickerAction> {
+        let FocusTarget::LibraryAction(action) = self.picker.focused else {
+            return None;
+        };
+        let current = action.row_index()?;
+        if result_count == 0 {
+            return None;
+        }
+        let next = (current as isize + delta).clamp(0, result_count as isize - 1) as usize;
+        let next_action = action.at_row(next)?;
+        self.picker.focused = FocusTarget::LibraryAction(next_action);
+        self.picker.library_focus_row = next;
+        self.picker.focus_visible = true;
+        Some(PickerAction::FocusChanged(self.picker.focused))
+    }
+
+    /// 直接设置 Library 逻辑焦点并同步活动结果行
+    ///
+    /// @param target 新的焦点目标
+    pub(crate) fn set_library_focus(&mut self, target: FocusTarget) {
+        self.picker.focused = target;
+        self.picker.focus_visible = true;
+        if let Some(row) = match target {
+            FocusTarget::Result(index) => Some(index),
+            FocusTarget::LibraryAction(action) => action.row_index(),
+            _ => None,
+        } {
+            self.picker.library_focus_row = row;
+        }
+    }
+
+    /// 返回 Library 最近聚焦的结果行索引
+    ///
+    /// @return 活动结果行索引
+    pub(crate) fn library_focus_row(&self) -> usize {
+        self.picker.library_focus_row
+    }
+
+    /// 在设置操作之间循环移动键盘焦点
+    ///
+    /// @param delta 移动方向
+    /// @param count 设置操作总数
+    pub fn cycle_settings_focus(&mut self, delta: isize, count: usize) {
+        if count == 0 {
+            self.settings_focus_index = 0;
+            return;
+        }
+        self.settings_focus_index =
+            (self.settings_focus_index as isize + delta).rem_euclid(count as isize) as usize;
     }
 
     /// 处理键盘输入
@@ -1056,8 +2219,27 @@ impl UiState {
             name: localizer.text(StringKey::SearchPlaceholder).into(),
             description: localizer.text(StringKey::HistoryList).into(),
         }];
+        if self.picker.delete_undo_available {
+            nodes.push(SemanticNode {
+                name: localizer.text(StringKey::UndoDelete).into(),
+                description: localizer.format_count(
+                    StringKey::DeleteUndoAvailableStatus,
+                    self.picker.delete_undo_count,
+                ),
+            });
+        }
         nodes.extend(
             (0..self.picker.results.len()).filter_map(|index| self.semantic_name_for_result(index)),
+        );
+        if let Some(record) = self.picker.preview_record() {
+            nodes.push(SemanticNode {
+                name: localizer.text(StringKey::Preview).into(),
+                description: truncate_summary(&record.preview, 120),
+            });
+        }
+        nodes.push(
+            self.picker
+                .semantic_name_for_target(FocusTarget::Lock, localizer),
         );
         nodes
     }
@@ -1073,11 +2255,99 @@ impl UiState {
                     upsert_recent_record(&mut self.picker.results, record);
                 }
             }
+            UiEvent::ClipboardRestored(record) => {
+                if self.picker.search_text.is_empty() {
+                    upsert_recent_record(&mut self.picker.results, record);
+                } else if let Some(existing) = self
+                    .picker
+                    .results
+                    .iter_mut()
+                    .find(|item| item.id == record.id)
+                {
+                    *existing = record.clone();
+                }
+            }
             UiEvent::ClipboardDeleted { id } => {
+                let removed_index = self
+                    .picker
+                    .results
+                    .iter()
+                    .position(|record| record.id == *id);
                 self.picker.results.retain(|record| record.id != *id);
+                let preview_deleted = self.picker.preview_record_id == Some(*id);
+                if preview_deleted {
+                    self.picker.preview_visible = false;
+                    self.picker.plain_text_preview = false;
+                    self.picker.preview_record_id = None;
+                }
                 if self.picker.results.is_empty() {
                     self.picker.focused = FocusTarget::Search;
+                } else if preview_deleted {
+                    // 预览条目被删除后聚焦到删除位置的相邻有效结果，避免焦点停留在已清除的预览区
+                    let neighbor = removed_index
+                        .unwrap_or(0)
+                        .min(self.picker.results.len() - 1);
+                    self.picker.focused = FocusTarget::Result(neighbor);
+                } else if let FocusTarget::Result(index) = self.picker.focused {
+                    // 删除尾部结果可能让焦点索引越界，夹紧到最后一条仍有效的结果
+                    self.picker.focused =
+                        FocusTarget::Result(index.min(self.picker.results.len() - 1));
                 }
+                self.picker.focus_visible = true;
+            }
+            UiEvent::DeleteUndoAvailable { count } => {
+                self.picker.delete_undo_available = true;
+                self.picker.delete_undo_count = *count;
+                self.status_message = Some(
+                    self.localizer()
+                        .format_count(StringKey::DeleteUndoAvailableStatus, *count),
+                );
+            }
+            UiEvent::DeleteUndoUnavailable => {
+                self.picker.delete_undo_available = false;
+                self.picker.delete_undo_count = 0;
+                self.status_message = Some(
+                    self.localizer()
+                        .text(StringKey::DeleteUndoUnavailableStatus)
+                        .to_owned(),
+                );
+                if matches!(
+                    self.picker.focused,
+                    FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete)
+                ) {
+                    self.picker.focused = if self.picker.results.is_empty() {
+                        FocusTarget::Search
+                    } else {
+                        FocusTarget::Result(0)
+                    };
+                }
+            }
+            UiEvent::DeleteUndoCompleted { count } => {
+                self.picker.delete_undo_available = false;
+                self.picker.delete_undo_count = 0;
+                self.status_message = Some(
+                    self.localizer()
+                        .format_count(StringKey::DeleteUndoCompletedStatus, *count),
+                );
+                if self.picker.results.is_empty() {
+                    self.picker.focused = FocusTarget::Search;
+                } else {
+                    self.picker.focused = match self.picker.focused {
+                        FocusTarget::Search => FocusTarget::Result(0),
+                        FocusTarget::Result(index) => {
+                            FocusTarget::Result(index.min(self.picker.results.len() - 1))
+                        }
+                        FocusTarget::LibraryAction(action) => FocusTarget::Result(
+                            action
+                                .row_index()
+                                .unwrap_or(0)
+                                .min(self.picker.results.len() - 1),
+                        ),
+                        FocusTarget::Preview => FocusTarget::Result(0),
+                        FocusTarget::Lock => FocusTarget::Lock,
+                    };
+                }
+                self.picker.focus_visible = true;
             }
             UiEvent::ClipboardUpdated(record) => {
                 if self.picker.search_text.is_empty() {
@@ -1092,36 +2362,595 @@ impl UiState {
                 }
             }
             UiEvent::ClipboardWriteCompleted { .. } => {
-                self.status_message = Some(match self.locale {
-                    Locale::ZhCn => "剪切板已写回".into(),
-                    Locale::EnUs => "Clipboard updated".into(),
-                });
+                self.status_message = Some(
+                    self.localizer()
+                        .text(StringKey::ClipboardUpdatedStatus)
+                        .to_owned(),
+                );
             }
             UiEvent::PasteCompleted { .. } => {
-                self.status_message = Some(match self.locale {
-                    Locale::ZhCn => "已自动粘贴".into(),
-                    Locale::EnUs => "Pasted automatically".into(),
-                });
+                self.status_message = Some(
+                    self.localizer()
+                        .text(StringKey::PasteCompletedStatus)
+                        .to_owned(),
+                );
             }
             UiEvent::PasteFailed { reason, .. } => {
-                self.status_message = Some(match self.locale {
-                    Locale::ZhCn => format!("剪切板已写回，自动粘贴失败：{reason}"),
-                    Locale::EnUs => format!("Clipboard updated; automatic paste failed: {reason}"),
-                });
+                let reason = localized_unavailable_reason(self.locale, reason);
+                self.status_message = Some(
+                    self.localizer()
+                        .template(StringKey::PasteFailedStatus, &[("reason", reason.as_str())]),
+                );
             }
-            UiEvent::Error { message, .. } => self.status_message = Some(message.clone()),
+            UiEvent::Error { code, .. } => {
+                self.status_message = Some(localized_error_message(self.locale, code))
+            }
             _ => {}
         }
     }
 }
 
-/// 将最新历史条目插入列表首位并移除旧副本
+/// 将稳定错误代码映射为当前界面语言的提示
+///
+/// 平台适配器返回的原始说明可能包含路径、剪切板正文或另一种语言，界面只使用稳定错误码
+/// 生成文案，不直接展示原始说明；未知代码仅在符合有界稳定标识时附带错误码
+///
+/// @param locale 当前界面语言
+/// @param code 稳定错误代码
+/// @return 面向用户的本地化提示，可信错误码或通用失败文案
+fn localized_error_message(locale: Locale, code: &str) -> String {
+    if let Some(message) = localized_error_code(locale, code) {
+        return message.to_owned();
+    }
+    match stable_error_code(code) {
+        Some(code) => match locale {
+            Locale::ZhCn => format!("操作失败（错误码：{code}）"),
+            Locale::EnUs => format!("Operation failed (error code: {code})"),
+        },
+        None => match locale {
+            Locale::ZhCn => "操作失败".to_owned(),
+            Locale::EnUs => "Operation failed".to_owned(),
+        },
+    }
+}
+
+/// 提取可安全展示的有界稳定错误码
+///
+/// 只接受长度不超过 64、以小写 ASCII 字母开头且仅含小写字母、数字与下划线的标识，
+/// 防止路径、剪贴板正文或原始系统说明被当作错误码回显
+///
+/// @param code 待检查的错误码
+/// @return 合法时返回去除首尾空白后的稳定错误码，否则返回 `None`
+pub(crate) fn stable_error_code(code: &str) -> Option<&str> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    if !chars.next().is_some_and(|ch| ch.is_ascii_lowercase()) {
+        return None;
+    }
+    chars
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+        .then_some(trimmed)
+}
+
+/// 将稳定错误代码映射为当前界面语言文案
+///
+/// @param locale 当前界面语言
+/// @param code 稳定错误代码
+/// @return 已知代码返回本地化文案，未识别代码返回 `None`
+fn localized_error_code(locale: Locale, code: &str) -> Option<&'static str> {
+    let code = code.trim();
+    let message = match (locale, code) {
+        (Locale::ZhCn, "auto_paste_failed") => "自动粘贴失败",
+        (Locale::ZhCn, "auto_paste_unavailable") => "当前平台未接入自动粘贴后端",
+        (Locale::ZhCn, "blocking_path_forbidden") => "当前路径不允许阻塞平台调用",
+        (Locale::ZhCn, "capture_unsupported") => "当前平台不支持剪切板采集",
+        (Locale::ZhCn, "clear_all_confirmation_required") => "清空全部历史前需要二次确认",
+        (Locale::ZhCn, "clip_not_found") => "未找到剪切板条目",
+        (Locale::ZhCn, "clipboard_change_monitor_unavailable") => "剪切板变化监听不可用",
+        (Locale::ZhCn, "clipboard_changed_during_read") => "剪切板在读取期间持续变化",
+        (Locale::ZhCn, "clipboard_idle") => "剪切板当前没有可读取内容",
+        (Locale::ZhCn, "clipboard_read_failed") => "无法读取剪切板",
+        (Locale::ZhCn, "clipboard_size_limit_exceeded") => "剪切板对象超过单项大小限制",
+        (Locale::ZhCn, "clipboard_unavailable") => "剪切板能力不可用",
+        (Locale::ZhCn, "clipboard_write_failed") => "剪切板写入失败",
+        (Locale::ZhCn, "clipboard_write_unavailable") => "无法写入剪切板",
+        (Locale::ZhCn, "foreground_capture_failed") => "无法记录原前台窗口",
+        (Locale::ZhCn, "foreground_restore_failed") => "无法恢复原前台窗口",
+        (Locale::ZhCn, "foreground_unavailable") => "当前平台未接入前台窗口后端",
+        (Locale::ZhCn, "history_decode_failed") => "剪切板历史无法解析",
+        (Locale::ZhCn, "history_mirror_aborted") => "历史镜像写入已取消",
+        (Locale::ZhCn, "history_read_failed") => "无法读取剪切板历史",
+        (Locale::ZhCn, "history_recovered") => "剪切板历史已从恢复副本加载",
+        (Locale::ZhCn, "history_unavailable") => "剪切板历史不可用",
+        (Locale::ZhCn, "history_write_failed") => "无法保存剪切板历史",
+        (Locale::ZhCn, "hotkey_conflict") => "全局快捷键已被占用，请在设置中重新配置",
+        (Locale::ZhCn, "hotkey_invalid") => "全局快捷键格式无效",
+        (Locale::ZhCn, "hotkey_unavailable") => "全局快捷键不可用",
+        (Locale::ZhCn, "macos_clipboard_read_failed") => "无法读取 macOS 剪切板",
+        (Locale::ZhCn, "mark_used_failed") => "无法更新最近使用时间",
+        (Locale::ZhCn, "native_clipboard_unavailable") => "原生剪切板在当前桌面会话不可用",
+        (Locale::ZhCn, "native_pasteboard_unavailable") => "原生粘贴板不可用",
+        (Locale::ZhCn, "platform_command_failed") => "平台命令执行失败",
+        (Locale::ZhCn, "plain_text_unavailable") => "该条目没有可用的纯文本回退",
+        (Locale::ZhCn, "rich_rejected") => "目标应用拒绝了富文本内容",
+        (Locale::ZhCn, "settings_corrupt") => {
+            "设置文件损坏或不完整，已使用安全默认值（settings_corrupt）"
+        }
+        (Locale::ZhCn, "settings_read_failed") => {
+            "无法读取设置文件，已使用安全默认值（settings_read_failed）"
+        }
+        (Locale::ZhCn, "settings_version_unsupported") => {
+            "设置文件版本不受支持，已使用安全默认值（settings_version_unsupported）"
+        }
+        (Locale::ZhCn, "settings_write_failed") => {
+            "无法保存设置，本次运行继续使用当前设置（settings_write_failed）"
+        }
+        (Locale::ZhCn, "source_app_invalid") => "来源应用标识无效",
+        (Locale::ZhCn, "source_ignore_unsupported") => "当前平台不支持忽略来源应用",
+        (Locale::ZhCn, "thumbnail_degraded") => "缩略图生成失败",
+        (Locale::ZhCn, "thumbnail_generation_unavailable") => "缩略图生成能力不可用",
+        (Locale::ZhCn, "thumbnail_queue_full") => "缩略图队列已满",
+        (Locale::ZhCn, "thumbnail_schedule_failed") => "无法调度缩略图生成",
+        (Locale::ZhCn, "unsupported") => "当前平台不支持该操作",
+        (Locale::ZhCn, "wayland_portal_event_stream") => {
+            "Wayland 快捷键事件流暂时不可用，请从托盘手动打开历史"
+        }
+        (Locale::ZhCn, "window_gone") => "原前台窗口已不存在",
+        (Locale::EnUs, "auto_paste_failed") => "Automatic paste failed",
+        (Locale::EnUs, "auto_paste_unavailable") => {
+            "The automatic paste backend is not connected on this platform"
+        }
+        (Locale::EnUs, "blocking_path_forbidden") => {
+            "A blocking platform call is not allowed on this path"
+        }
+        (Locale::EnUs, "capture_unsupported") => {
+            "Clipboard capture is not supported on this platform"
+        }
+        (Locale::EnUs, "clear_all_confirmation_required") => {
+            "Clearing all history requires confirmation"
+        }
+        (Locale::EnUs, "clip_not_found") => "Clipboard item not found",
+        (Locale::EnUs, "clipboard_change_monitor_unavailable") => {
+            "Clipboard change monitoring is unavailable"
+        }
+        (Locale::EnUs, "clipboard_changed_during_read") => {
+            "The clipboard kept changing during the read"
+        }
+        (Locale::EnUs, "clipboard_idle") => "The clipboard has no readable content",
+        (Locale::EnUs, "clipboard_read_failed") => "Unable to read the clipboard",
+        (Locale::EnUs, "clipboard_size_limit_exceeded") => {
+            "The clipboard item exceeds the size limit"
+        }
+        (Locale::EnUs, "clipboard_unavailable") => "Clipboard access is unavailable",
+        (Locale::EnUs, "clipboard_write_failed") => "Failed to write to the clipboard",
+        (Locale::EnUs, "clipboard_write_unavailable") => "Unable to write to the clipboard",
+        (Locale::EnUs, "foreground_capture_failed") => {
+            "Unable to record the previous foreground window"
+        }
+        (Locale::EnUs, "foreground_restore_failed") => {
+            "Unable to restore the previous foreground window"
+        }
+        (Locale::EnUs, "foreground_unavailable") => {
+            "The foreground window backend is not connected on this platform"
+        }
+        (Locale::EnUs, "history_decode_failed") => "Clipboard history could not be decoded",
+        (Locale::EnUs, "history_mirror_aborted") => "History mirror write was cancelled",
+        (Locale::EnUs, "history_read_failed") => "Unable to read clipboard history",
+        (Locale::EnUs, "history_recovered") => {
+            "Clipboard history was loaded from a recovery copy"
+        }
+        (Locale::EnUs, "history_unavailable") => "Clipboard history is unavailable",
+        (Locale::EnUs, "history_write_failed") => "Unable to save clipboard history",
+        (Locale::EnUs, "hotkey_conflict") => {
+            "The global shortcut is already in use. Choose another shortcut in Settings"
+        }
+        (Locale::EnUs, "hotkey_invalid") => "The global shortcut is not valid",
+        (Locale::EnUs, "hotkey_unavailable") => "Global shortcuts are unavailable",
+        (Locale::EnUs, "macos_clipboard_read_failed") => {
+            "Unable to read the macOS clipboard"
+        }
+        (Locale::EnUs, "mark_used_failed") => "Unable to update the recent use time",
+        (Locale::EnUs, "native_clipboard_unavailable") => {
+            "The native clipboard is unavailable in the current desktop session"
+        }
+        (Locale::EnUs, "native_pasteboard_unavailable") => {
+            "The native pasteboard is unavailable"
+        }
+        (Locale::EnUs, "platform_command_failed") => "A platform command failed",
+        (Locale::EnUs, "plain_text_unavailable") => {
+            "This item has no plain text fallback"
+        }
+        (Locale::EnUs, "rich_rejected") => {
+            "The target application rejected rich content"
+        }
+        (Locale::EnUs, "settings_corrupt") => {
+            "The settings file is corrupted or incomplete; safe defaults are in use (settings_corrupt)"
+        }
+        (Locale::EnUs, "settings_read_failed") => {
+            "Unable to read the settings file; safe defaults are in use (settings_read_failed)"
+        }
+        (Locale::EnUs, "settings_version_unsupported") => {
+            "The settings version is not supported; safe defaults are in use (settings_version_unsupported)"
+        }
+        (Locale::EnUs, "settings_write_failed") => {
+            "Unable to save settings; current in-memory settings will continue (settings_write_failed)"
+        }
+        (Locale::EnUs, "source_app_invalid") => {
+            "The source application identifier is invalid"
+        }
+        (Locale::EnUs, "source_ignore_unsupported") => {
+            "Ignoring source applications is not supported on this platform"
+        }
+        (Locale::EnUs, "thumbnail_degraded") => "Thumbnail generation failed",
+        (Locale::EnUs, "thumbnail_generation_unavailable") => {
+            "Thumbnail generation is unavailable"
+        }
+        (Locale::EnUs, "thumbnail_queue_full") => "The thumbnail queue is full",
+        (Locale::EnUs, "thumbnail_schedule_failed") => {
+            "Unable to schedule thumbnail generation"
+        }
+        (Locale::EnUs, "unsupported") => {
+            "This operation is not supported on the current platform"
+        }
+        (Locale::EnUs, "wayland_portal_event_stream") => {
+            "Wayland shortcut events are temporarily unavailable. Open history from the tray instead"
+        }
+        (Locale::EnUs, "window_gone") => "The previous foreground window no longer exists",
+        _ => return None,
+    };
+    Some(message)
+}
+
+/// 将平台返回的能力不可用或粘贴失败原因转换为当前界面语言文案
+///
+/// 已知的平台中文原因、稳定错误代码与本地化提示模板会映射为当前语言的可读文案；
+/// 未知或不可信原因只返回有界且本地化的通用说明，不会回显原文
+///
+/// @param locale 当前界面语言
+/// @param reason 平台返回的原始原因
+/// @return 面向用户的本地化原因
+pub fn localized_unavailable_reason(locale: Locale, reason: &str) -> String {
+    let trimmed = reason.trim();
+    if let Some((key, code)) = localized_template_code(trimmed) {
+        if let Some(code) = stable_error_code(code) {
+            return Localizer::new(locale).format_code(key, code);
+        }
+        return unavailable_reason_fallback(locale).to_owned();
+    }
+    match locale {
+        Locale::ZhCn => {
+            if let Some(message) = localized_error_code(Locale::ZhCn, trimmed) {
+                return message.to_owned();
+            }
+            if !trimmed.is_ascii() && known_unavailable_reason_en(trimmed).is_some() {
+                return trimmed.to_owned();
+            }
+            unavailable_reason_fallback(locale).to_owned()
+        }
+        Locale::EnUs => {
+            if let Some(message) = known_unavailable_reason_en(trimmed) {
+                return message.to_owned();
+            }
+            if let Some(message) = localized_error_code(Locale::EnUs, trimmed) {
+                return message.to_owned();
+            }
+            unavailable_reason_fallback(locale).to_owned()
+        }
+    }
+}
+
+/// 返回未知或不可信原因的有界本地化通用说明
+///
+/// @param locale 当前界面语言
+/// @return 不包含原始输入的通用原因文案
+fn unavailable_reason_fallback(locale: Locale) -> &'static str {
+    match locale {
+        Locale::ZhCn => "原因不可用",
+        Locale::EnUs => "reason unavailable",
+    }
+}
+
+/// 将已知的平台中文不可用原因映射为稳定英文文案
+///
+/// @param reason 平台返回的原始原因
+/// @return 已知原因返回英文文案，否则返回 `None`
+fn known_unavailable_reason_en(reason: &str) -> Option<&'static str> {
+    match reason {
+        "未获得 macOS Accessibility 辅助功能权限" => {
+            Some("Accessibility permission is required")
+        }
+        "当前构建无法独立确认 macOS Accessibility 授权" => {
+            Some("This build cannot verify Accessibility permission")
+        }
+        "当前会话无法访问 NSPasteboard" => {
+            Some("NSPasteboard is unavailable in the current session")
+        }
+        "自动粘贴需要可独立确认的 macOS Accessibility 授权" => {
+            Some("Automatic paste requires Accessibility permission")
+        }
+        "需要在系统设置中允许辅助功能" => {
+            Some("Allow Accessibility access in System Settings")
+        }
+        "自动粘贴权限不可用" => Some("Automatic paste permission is unavailable"),
+        "权限不足" => Some("Permission is insufficient"),
+        "未找到 osascript 自动粘贴边界" => {
+            Some("The osascript automatic paste helper is unavailable")
+        }
+        "AppKit NSPasteboard 不可用，无法安全读取剪切板敏感声明；pbpaste/pbcopy 仅保留纯文本写回" => {
+            Some(
+                "AppKit NSPasteboard is unavailable; clipboard sensitivity markers cannot be read safely and pbpaste/pbcopy only support plain-text writeback",
+            )
+        }
+        "System Events 自动化查询不可用" => Some("System Events automation is unavailable"),
+        "NSWorkspace 未返回当前前台应用" => {
+            Some("macOS did not return the current foreground application")
+        }
+        "未找到可用的 NSPasteboard、pbpaste 或 pbcopy 剪切板边界" => {
+            Some("No usable macOS clipboard interface is available")
+        }
+        "NSPasteboard generalPasteboard 在当前桌面会话不可用" => {
+            Some("NSPasteboard is unavailable in the current desktop session")
+        }
+        "未找到 powershell.exe 系统边界" => Some("PowerShell is unavailable"),
+        "Windows 原生热键端口等待宿主消息循环接入" => {
+            Some("The Windows global shortcut service is not connected")
+        }
+        "macOS 原生热键端口等待宿主消息循环接入" => {
+            Some("The macOS global shortcut service is not connected")
+        }
+        "PowerShell 未返回当前 Windows 前台窗口" => {
+            Some("PowerShell did not return the current foreground window")
+        }
+        "没有可恢复的 Windows 前台窗口" => {
+            Some("There is no previous Windows foreground window to restore")
+        }
+        "没有可恢复的 macOS 前台应用" => {
+            Some("There is no previous macOS foreground application to restore")
+        }
+        "原前台应用已退出，无法恢复窗口" => {
+            Some("The previous foreground application exited before it could be restored")
+        }
+        "无法取消隐藏原前台应用" => {
+            Some("Unable to unhide the previous foreground application")
+        }
+        "无法激活原前台应用" => {
+            Some("Unable to activate the previous foreground application")
+        }
+        "原前台应用未在限定时间内激活" => {
+            Some("The previous foreground application did not become active in time")
+        }
+        "无法确认原前台窗口状态" => {
+            Some("Unable to confirm the previous foreground window state")
+        }
+        "原前台窗口已关闭或无法恢复" => {
+            Some("The previous foreground window closed or could not be restored")
+        }
+        "原前台应用在窗口恢复后不再处于激活状态" => {
+            Some("The previous foreground application is no longer active after window restoration")
+        }
+        "原前台应用尚未在后续事件循环回合激活" => Some(
+            "The previous foreground application is not active yet in the next event loop turn",
+        ),
+        "原前台应用尚未激活" => {
+            Some("The previous foreground application is not active yet")
+        }
+        "没有可恢复的前台目标" => {
+            Some("There is no previous foreground target to restore")
+        }
+        "macOS 前台窗口捕获必须在主线程执行" => {
+            Some("macOS foreground window capture must run on the main thread")
+        }
+        "macOS 前台窗口恢复必须在主线程执行" => {
+            Some("macOS foreground window restoration must run on the main thread")
+        }
+        "无法驱动 macOS 主运行循环" => Some("Unable to drive the macOS main run loop"),
+        "无法驱动主运行循环" => Some("Unable to drive the main run loop"),
+        "无法恢复原前台窗口" => Some("Unable to restore the previous foreground window"),
+        "自动粘贴失败，请手动粘贴" => Some("Automatic paste failed. Paste manually"),
+        "当前进程没有可用的 X11 DISPLAY" => Some("X11 DISPLAY is unavailable"),
+        "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip" => {
+            Some("Only xsel is available; xclip is required to check X11 sensitivity markers")
+        }
+        "未找到 xclip 或 xsel 剪切板命令" => {
+            Some("xclip or xsel is required for clipboard access")
+        }
+        "未找到 xdotool，窗口恢复和自动粘贴不可用" => {
+            Some("xdotool is required for window restore and automatic paste")
+        }
+        "X11 原生热键端口等待宿主消息循环接入" => {
+            Some("The X11 global shortcut service is not connected")
+        }
+        "xdotool 未返回当前前台窗口" => {
+            Some("xdotool did not return the current foreground window")
+        }
+        "没有可恢复的 X11 前台窗口" => {
+            Some("There is no previous X11 foreground window to restore")
+        }
+        "X11 窗口属性不可用" => Some("X11 window properties are unavailable"),
+        "Wayland compositor 安全策略不保证自动粘贴，请手动粘贴" => {
+            Some("The Wayland compositor does not guarantee automatic paste. Paste manually")
+        }
+        "Wayland 不提供可靠的原前台窗口恢复接口" => {
+            Some("Wayland does not provide reliable foreground window restoration")
+        }
+        "尚未探测 data-control 协议" | "compositor 未发布 data-control 协议" => {
+            Some("The Wayland data-control protocol is unavailable")
+        }
+        "尚未探测 GlobalShortcuts portal"
+        | "Wayland GlobalShortcuts portal 尚未接入，保留手动打开路径"
+        | "GlobalShortcuts portal 不可用" => {
+            Some("The Wayland GlobalShortcuts portal is unavailable")
+        }
+        "当前进程不是 Wayland 会话" => {
+            Some("This process is not running in a Wayland session")
+        }
+        "当前会话不是可识别的 Wayland 会话" => {
+            Some("This session is not a recognized Wayland session")
+        }
+        "当前 Wayland 会话未提供 X11 全局快捷键后端" => {
+            Some("X11 global shortcuts are unavailable in this Wayland session")
+        }
+        "当前 Wayland 会话未提供可靠的前台窗口恢复能力" => {
+            Some("Reliable foreground window restoration is unavailable in this Wayland session")
+        }
+        "当前 Wayland 会话未提供可靠的自动粘贴能力" => {
+            Some("Reliable automatic paste is unavailable in this Wayland session")
+        }
+        "未找到可用的 wl-paste/wl-copy data-control 边界，保留手动复制路径" => {
+            Some("The wl-paste/wl-copy clipboard interface is unavailable. Copy manually")
+        }
+        "原前台窗口已关闭" => Some("The previous foreground window has closed"),
+        "窗口属性不可见" => Some("The window properties are not visible"),
+        "来源应用信息不可用" => Some("Source application information is unavailable"),
+        "快捷键已被其他应用占用" => Some("The global shortcut is already in use"),
+        "全局快捷键尚未注册" => Some("The global shortcut is not registered yet"),
+        "当前平台未接入剪切板边界" => {
+            Some("The clipboard interface is not connected on this platform")
+        }
+        "当前平台未接入自动粘贴边界" => {
+            Some("The automatic paste interface is not connected on this platform")
+        }
+        "当前平台未接入前台窗口边界" => {
+            Some("The foreground window interface is not connected on this platform")
+        }
+        "当前平台未接入全局快捷键边界" => {
+            Some("The global shortcut interface is not connected on this platform")
+        }
+        "当前平台未接入剪切板后端" => {
+            Some("The clipboard backend is not connected on this platform")
+        }
+        "当前平台未接入自动粘贴后端" => {
+            Some("The automatic paste backend is not connected on this platform")
+        }
+        "当前平台未接入前台窗口后端" => {
+            Some("The foreground window backend is not connected on this platform")
+        }
+        "当前平台未提供全局快捷键后端" => {
+            Some("Global shortcut support is unavailable on this platform")
+        }
+        "当前平台未提供 global-hotkey 后端" => {
+            Some("The global-hotkey backend is unavailable on this platform")
+        }
+        "auto_paste_failed" => Some("Automatic paste failed. Paste manually"),
+        _ => None,
+    }
+}
+
+/// 从本地化提示模板中提取稳定错误码
+///
+/// 平台能力原因可能保存为已格式化的历史、快捷键等提示文案，这里按模板识别后重新
+/// 使用目标语言渲染，避免跨语言回退时丢失错误码或混入另一种语言
+///
+/// @param reason 平台返回或启动期生成的提示文本
+/// @return 匹配模板时返回模板键与提取出的稳定错误码
+fn localized_template_code(reason: &str) -> Option<(StringKey, &str)> {
+    let template_keys = [
+        StringKey::HistoryRecoveryNotice,
+        StringKey::HistoryUnavailableNotice,
+        StringKey::RetentionCleanupNotice,
+        StringKey::StartupHistoryRecoveredNotice,
+        StringKey::StartupHistoryReadFailedNotice,
+        StringKey::HotkeyConflictNotice,
+        StringKey::HotkeyUnavailableNotice,
+    ];
+    for key in template_keys {
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            let template = Localizer::new(locale).text(key);
+            let Some((prefix, suffix)) = template.split_once("{code}") else {
+                continue;
+            };
+            let Some(remainder) = reason.strip_prefix(prefix) else {
+                continue;
+            };
+            let Some(code) = remainder.strip_suffix(suffix) else {
+                continue;
+            };
+            if let Some(code) = stable_error_code(code) {
+                if template_code_allowed(code) {
+                    return Some((key, code));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 判断提示模板中的错误码是否属于已知稳定代码集合
+///
+/// 只允许项目自身生成的历史与快捷键提示代码进入模板，避免伪造模板夹带任意文本
+///
+/// @param code 从提示模板提取出的稳定错误码
+/// @return 属于已知模板错误码集合时返回 `true`
+fn template_code_allowed(code: &str) -> bool {
+    matches!(
+        code,
+        "history_decode_failed"
+            | "history_read_failed"
+            | "history_write_failed"
+            | "history_unavailable"
+            | "history_recovered"
+            | "history_mirror_aborted"
+            | "hotkey_conflict"
+            | "hotkey_invalid"
+            | "hotkey_unavailable"
+            | "unknown_error"
+    )
+}
+
+/// 判断文本是否包含中日韩字符或全角标点
+///
+/// @param text 待检查文本
+/// @return 包含需要本地化处理的中文等字符时返回 `true`
+#[cfg(test)]
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{3000}'..='\u{303F}'
+                | '\u{3040}'..='\u{30FF}'
+                | '\u{3400}'..='\u{4DBF}'
+                | '\u{4E00}'..='\u{9FFF}'
+                | '\u{AC00}'..='\u{D7AF}'
+                | '\u{F900}'..='\u{FAFF}'
+                | '\u{FF00}'..='\u{FFEF}'
+        )
+    })
+}
+
+/// 按默认最近排序比较两个历史条目
+///
+/// @param left 左侧条目
+/// @param right 右侧条目
+/// @return 排序比较结果
+fn compare_recent_records(left: &ClipRecord, right: &ClipRecord) -> Ordering {
+    let left_activity = left
+        .last_used_at_ms
+        .unwrap_or(left.created_at_ms)
+        .max(left.created_at_ms);
+    let right_activity = right
+        .last_used_at_ms
+        .unwrap_or(right.created_at_ms)
+        .max(right.created_at_ms);
+    right_activity
+        .cmp(&left_activity)
+        .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
+        .then_with(|| right.id.cmp(&left.id))
+}
+
+/// 将历史条目更新到默认最近排序位置并移除旧副本
 ///
 /// @param records 待更新的历史条目列表
 /// @param record 最新历史条目
 fn upsert_recent_record(records: &mut Vec<ClipRecord>, record: &ClipRecord) {
     records.retain(|item| item.id != record.id);
-    records.insert(0, record.clone());
+    let insert_at = records
+        .iter()
+        .position(|item| compare_recent_records(record, item) == Ordering::Less)
+        .unwrap_or(records.len());
+    records.insert(insert_at, record.clone());
 }
 
 /// 截断屏幕阅读器摘要，避免超长正文阻塞导航
@@ -1129,12 +2958,832 @@ fn upsert_recent_record(records: &mut Vec<ClipRecord>, record: &ClipRecord) {
 /// @param value 原始摘要
 /// @param limit 最大字符数
 /// @return 截断后的摘要
-fn truncate_summary(value: &str, limit: usize) -> String {
+pub(crate) fn truncate_summary(value: &str, limit: usize) -> String {
     let mut chars = value.chars();
     let summary: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {
         format!("{summary}…")
     } else {
         summary
+    }
+}
+
+/// 返回历史条目类型对应的本地化字符串键
+///
+/// @param kind 历史条目类型
+/// @return 类型字符串键
+pub(crate) fn record_kind_key(kind: ClipKind) -> StringKey {
+    match kind {
+        ClipKind::Text => StringKey::TextItem,
+        ClipKind::Html => StringKey::HtmlItem,
+        ClipKind::Image => StringKey::ImageItem,
+        ClipKind::FileUri => StringKey::FileItem,
+    }
+}
+
+/// 返回历史条目来源应用的展示名称
+///
+/// @param item 历史条目
+/// @return 来源应用可用时返回显示名称或进程标识
+pub(crate) fn record_source(item: &ClipRecord) -> Option<&str> {
+    item.source_app
+        .as_ref()
+        .and_then(|value| value.display_name.as_deref())
+        .or_else(|| {
+            item.source_app
+                .as_ref()
+                .map(|value| value.process_name.as_str())
+        })
+}
+
+/// 生成不泄露敏感正文且不执行富文本标记的安全摘要
+///
+/// 敏感条目只返回隐藏说明，HTML 表示统一转换为纯文本后再截断
+///
+/// @param item 历史条目
+/// @param plain_only 是否优先使用纯文本表示
+/// @param representations 可选的内容表示集合
+/// @param limit 最大字符数
+/// @param localizer 本地化文本访问器
+/// @return 可安全展示或朗读的摘要
+pub(crate) fn safe_record_summary(
+    item: &ClipRecord,
+    plain_only: bool,
+    representations: Option<&ClipboardRepresentations>,
+    limit: usize,
+    localizer: Localizer,
+) -> String {
+    if item.sensitive != SensitiveState::Normal {
+        return localizer.text(StringKey::SensitiveSummaryHidden).to_owned();
+    }
+    let raw = if plain_only {
+        item.plain_text
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .or_else(|| representations.and_then(|values| values.preview_source()))
+            .unwrap_or_else(|| item.preview.clone())
+    } else if !item.preview.is_empty() {
+        item.preview.clone()
+    } else {
+        representations
+            .and_then(|values| values.preview_source())
+            .unwrap_or_default()
+    };
+    let plain = if item.kind == ClipKind::Html {
+        ClipboardRepresentations::new([ClipboardRepresentation::Html(raw)])
+            .preview_source()
+            .unwrap_or_default()
+    } else {
+        raw
+    };
+    truncate_summary(&plain, limit)
+}
+
+/// 将 Unix 毫秒时间戳格式化为可读的 UTC 时间
+///
+/// 非法或超出支持范围的时间戳返回 `None`，由调用方使用本地化未知时间文案
+///
+/// @param created_at_ms 条目复制时间
+/// @return 格式化为 `YYYY-MM-DD HH:MM:SS UTC` 的时间文本
+pub(crate) fn format_copy_time(created_at_ms: i64) -> Option<String> {
+    if created_at_ms < 0 {
+        return None;
+    }
+    let total_seconds = created_at_ms / 1000;
+    let days = total_seconds / 86_400;
+    let seconds_of_day = total_seconds % 86_400;
+    let shifted = days.checked_add(719_468)?;
+    let era = shifted / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    if month <= 2 {
+        year += 1;
+    }
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC"
+    ))
+}
+
+/// 将字节数格式化为紧凑可读的大小文本
+///
+/// @param bytes 字节数
+/// @return 带单位的可读大小
+#[cfg(any(feature = "native-gpui", test))]
+fn format_size_bytes(bytes: usize) -> String {
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    if bytes < KIB {
+        format!("{bytes} B")
+    } else if bytes < MIB {
+        format!("{:.1} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    }
+}
+
+/// 计算历史条目在表示集合或记录字段中的字节数
+///
+/// @param item 历史条目
+/// @param representations 可选的内容表示集合
+/// @return 条目可展示的数据量
+#[cfg(any(feature = "native-gpui", test))]
+fn record_size_bytes(
+    item: &ClipRecord,
+    representations: Option<&ClipboardRepresentations>,
+) -> usize {
+    if let Some(values) = representations {
+        if !values.is_empty() {
+            return lumaclip_application::ClipboardObservation::with_representations(
+                values.clone(),
+                None,
+                0,
+            )
+            .size_bytes();
+        }
+    }
+    item.plain_text
+        .as_ref()
+        .map_or_else(|| item.preview.len(), String::len)
+}
+
+/// 生成包含类型、安全摘要、来源和复制时间的屏幕阅读器名称
+///
+/// @param item 历史条目
+/// @param locale 当前界面语言
+/// @return 可供屏幕阅读器读取的完整条目名称
+pub(crate) fn record_accessibility_label(item: &ClipRecord, locale: Locale) -> String {
+    let localizer = Localizer::new(locale);
+    let kind = localizer.text(record_kind_key(item.kind));
+    let summary = safe_record_summary(item, false, None, 120, localizer);
+    let source = record_source(item).unwrap_or_else(|| localizer.text(StringKey::UnknownSource));
+    let copied_at = format_copy_time(item.created_at_ms)
+        .unwrap_or_else(|| localizer.text(StringKey::UnknownTime).to_owned());
+    format!(
+        "{kind}: {summary}, {}: {source}, {}: {copied_at}",
+        localizer.text(StringKey::Source),
+        localizer.text(StringKey::CopiedAt)
+    )
+}
+
+/// 构造 Library 预览面的纯文本详情列表
+///
+/// 列表包含类型、安全摘要、来源、复制时间、格式数量、大小与隐私状态，
+/// 敏感内容不展示正文，HTML 内容只以纯文本摘要出现
+///
+/// @param item 当前预览的历史条目
+/// @param representations 可选的内容表示集合
+/// @param locale 当前界面语言
+/// @return 可直接逐行渲染或朗读的本地化纯文本列表
+#[cfg(any(feature = "native-gpui", test))]
+pub(crate) fn library_preview_lines(
+    item: &ClipRecord,
+    representations: Option<&ClipboardRepresentations>,
+    locale: Locale,
+) -> Vec<String> {
+    let localizer = Localizer::new(locale);
+    let summary = safe_record_summary(item, false, representations, 400, localizer);
+    let source = record_source(item).unwrap_or_else(|| localizer.text(StringKey::UnknownSource));
+    let copied_at = format_copy_time(item.created_at_ms)
+        .unwrap_or_else(|| localizer.text(StringKey::UnknownTime).to_owned());
+    let format_count = representations
+        .filter(|values| !values.is_empty())
+        .map(ClipboardRepresentations::len)
+        .unwrap_or_else(|| usize::from(item.plain_text.is_some() || !item.preview.is_empty()));
+    let privacy = match item.sensitive {
+        SensitiveState::Normal => localizer.text(StringKey::PrivacyNormal),
+        SensitiveState::Excluded => localizer.text(StringKey::PrivacyExcluded),
+        SensitiveState::PendingReview => localizer.text(StringKey::PrivacyPendingReview),
+    };
+    vec![
+        format!(
+            "{}: {}",
+            localizer.text(StringKey::TypeField),
+            localizer.text(record_kind_key(item.kind))
+        ),
+        format!("{}: {summary}", localizer.text(StringKey::SummaryField)),
+        format!("{}: {source}", localizer.text(StringKey::Source)),
+        format!("{}: {copied_at}", localizer.text(StringKey::CopiedAt)),
+        localizer.format_count(StringKey::RepresentationCount, format_count),
+        format!(
+            "{}: {}",
+            localizer.text(StringKey::SizeField),
+            format_size_bytes(record_size_bytes(item, representations))
+        ),
+        format!("{}: {privacy}", localizer.text(StringKey::PrivacyStatus)),
+    ]
+}
+
+/// 虚拟列表统一行高计算边界
+///
+/// 根据窗口字体缩放与行高推导 Library 虚拟列表行高和缩略图尺寸，
+/// 避免绘制路径写死固定像素导致系统字体缩放时行内容被裁切
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-25
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LibraryRowMetrics {
+    /// 窗口基准字体大小（像素）
+    rem_size: f32,
+    /// 窗口当前文本行高（像素）
+    line_height: f32,
+}
+
+impl LibraryRowMetrics {
+    /// 创建虚拟列表行高计算边界
+    ///
+    /// @param rem_size 窗口基准字体大小（像素）
+    /// @param line_height 窗口当前文本行高（像素）
+    /// @return 可计算行高与缩略图尺寸的度量边界
+    pub fn from_font_metrics(rem_size: f32, line_height: f32) -> Self {
+        Self {
+            rem_size,
+            line_height,
+        }
+    }
+
+    /// 计算虚拟列表的确定行高
+    ///
+    /// 正常字体缩放按基准 16px 对应 80px 线性缩放，并保留按行高计算的阅读底线；
+    /// 非有限或非正的字体基准回退默认行高，极端缩放夹紧在可读上下界内
+    ///
+    /// @return 像素单位行高
+    pub fn row_height(self) -> f32 {
+        const DEFAULT_REM_SIZE: f32 = 16.0;
+        const DEFAULT_LINE_HEIGHT: f32 = 20.0;
+        const DEFAULT_ROW_HEIGHT: f32 = 80.0;
+        const MIN_ROW_HEIGHT: f32 = 56.0;
+        const MAX_ROW_HEIGHT: f32 = 192.0;
+
+        if !self.rem_size.is_finite() || self.rem_size <= 0.0 {
+            return DEFAULT_ROW_HEIGHT;
+        }
+        let scaled_from_rem = DEFAULT_ROW_HEIGHT * (self.rem_size / DEFAULT_REM_SIZE);
+        let line_height = if self.line_height.is_finite() && self.line_height > 0.0 {
+            self.line_height
+        } else {
+            DEFAULT_LINE_HEIGHT * (self.rem_size / DEFAULT_REM_SIZE)
+        };
+        let reading_floor = line_height * 3.0 + 20.0;
+        scaled_from_rem
+            .max(reading_floor)
+            .clamp(MIN_ROW_HEIGHT, MAX_ROW_HEIGHT)
+    }
+
+    /// 计算行内缩略图的可适配边长
+    ///
+    /// @return 不超过 64px 且不会超出当前行高内容区的缩略图边长
+    pub fn thumbnail_size(self) -> f32 {
+        (self.row_height() - 16.0).clamp(24.0, 64.0)
+    }
+}
+
+#[cfg(test)]
+mod search_input_tests {
+    use super::SearchInputState;
+
+    /// 验证 IME 组合文本可标记并提交
+    #[test]
+    fn composition_text_can_be_marked_and_committed() {
+        let mut input = SearchInputState::new("");
+
+        input.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        assert_eq!(input.content(), "ni");
+        assert_eq!(input.marked_range_utf16(), Some(0..2));
+        assert_eq!(input.selected_range_utf16(), 2..2);
+
+        input.replace_text_in_range(None, "你");
+        assert_eq!(input.content(), "你");
+        assert_eq!(input.marked_range_utf16(), None);
+        assert_eq!(input.selected_range_utf16(), 1..1);
+    }
+
+    /// 验证组合更新会替换已标记范围
+    #[test]
+    fn composition_updates_replace_the_marked_range() {
+        let mut input = SearchInputState::new("abc");
+
+        input.replace_and_mark_text_in_range(None, "n", Some(1..1));
+        input.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        assert_eq!(input.content(), "abcni");
+        assert_eq!(input.marked_range_utf16(), Some(3..5));
+
+        input.replace_and_mark_text_in_range(None, "你", Some(1..1));
+        assert_eq!(input.content(), "abc你");
+        assert_eq!(input.marked_range_utf16(), Some(3..4));
+
+        input.replace_text_in_range(None, "你");
+        assert_eq!(input.content(), "abc你");
+        assert_eq!(input.marked_range_utf16(), None);
+        assert_eq!(input.selected_range_utf16(), 4..4);
+    }
+
+    /// 验证用空文本替换可取消组合
+    #[test]
+    fn composition_can_be_cancelled_by_replacing_it_with_empty_text() {
+        let mut input = SearchInputState::new("abc");
+
+        input.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        input.replace_and_mark_text_in_range(Some(3..5), "", Some(0..0));
+
+        assert_eq!(input.content(), "abc");
+        assert_eq!(input.marked_range_utf16(), None);
+        assert_eq!(input.selected_range_utf16(), 3..3);
+    }
+
+    /// 验证取消组合只移除临时文本
+    #[test]
+    fn cancel_composition_removes_only_the_provisional_text() {
+        let mut input = SearchInputState::new("abc");
+
+        input.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        input.cancel_composition();
+
+        assert_eq!(input.content(), "abc");
+        assert_eq!(input.marked_range_utf16(), None);
+        assert_eq!(input.selected_range_utf16(), 3..3);
+    }
+
+    /// 验证取消标记保留组合文本并清除标记范围
+    #[test]
+    fn unmark_keeps_composed_text_and_clears_the_marked_range() {
+        let mut input = SearchInputState::new("");
+
+        input.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+        input.unmark_text();
+
+        assert_eq!(input.content(), "ni");
+        assert_eq!(input.marked_range_utf16(), None);
+        assert_eq!(input.selected_range_utf16(), 2..2);
+    }
+
+    /// 验证 UTF-16 范围可选择和替换非 BMP 文本
+    #[test]
+    fn utf16_ranges_select_and_replace_non_bmp_text() {
+        let mut input = SearchInputState::new("e🙂漢");
+
+        assert_eq!(input.text_length_utf16(), 4);
+        assert_eq!(input.text_for_range_utf16(1..3), ("🙂".to_owned(), 1..3));
+
+        input.set_selected_range_utf16(1..3);
+        assert_eq!(input.selected_range_utf16(), 1..3);
+        input.replace_text_in_range(None, "界");
+        assert_eq!(input.content(), "e界漢");
+        assert_eq!(input.selected_range_utf16(), 2..2);
+        assert_eq!(input.text_length_utf16(), 3);
+    }
+
+    /// 验证多表情替换后 UTF-16 光标位置正确
+    #[test]
+    fn utf16_ranges_track_caret_after_multi_emoji_replacement() {
+        let mut input = SearchInputState::new("A🙂Z");
+
+        input.set_selected_range_utf16(1..3);
+        input.replace_text_in_range(Some(1..3), "🙂🙂");
+        assert_eq!(input.content(), "A🙂🙂Z");
+        assert_eq!(input.selected_range_utf16(), 5..5);
+
+        input.replace_text_in_range(Some(1..5), "漢");
+        assert_eq!(input.content(), "A漢Z");
+        assert_eq!(input.selected_range_utf16(), 2..2);
+    }
+
+    /// 验证非 BMP 文本组合选区使用 UTF-16 偏移
+    #[test]
+    fn composition_marked_selection_uses_utf16_offsets_for_non_bmp_text() {
+        let mut input = SearchInputState::new("A🙂Z");
+
+        input.replace_and_mark_text_in_range(Some(1..3), "é🙂", Some(1..3));
+
+        assert_eq!(input.content(), "Aé🙂Z");
+        assert_eq!(input.marked_range_utf16(), Some(1..4));
+        assert_eq!(input.selected_range_utf16(), 2..4);
+    }
+
+    /// 验证 UTF-16 范围不会拆分代理对
+    #[test]
+    fn utf16_ranges_never_split_of_surrogate_pair() {
+        let input = SearchInputState::new("e🙂z");
+
+        assert_eq!(input.text_for_range_utf16(1..2), (String::new(), 1..1));
+        assert_eq!(input.text_for_range_utf16(2..3), ("🙂".to_owned(), 1..3));
+        assert_eq!(input.text_for_range_utf16(0..99), ("e🙂z".to_owned(), 0..4));
+    }
+
+    /// 验证退格删除选区或前一个标量
+    #[test]
+    fn keyboard_backspace_removes_selection_or_previous_scalar() {
+        let mut input = SearchInputState::new("A🙂B");
+        input.set_selected_range_utf16(1..3);
+        assert!(input.delete_backward());
+        assert_eq!(input.content(), "AB");
+        assert_eq!(input.selected_range_utf16(), 1..1);
+
+        input.set_selected_range_utf16(2..2);
+        assert!(input.delete_backward());
+        assert_eq!(input.content(), "A");
+        assert_eq!(input.selected_range_utf16(), 1..1);
+    }
+
+    /// 验证向前删除移除选区或后一个标量
+    #[test]
+    fn keyboard_forward_delete_removes_selection_or_next_scalar() {
+        let mut input = SearchInputState::new("e🙂z");
+        input.set_selected_range_utf16(1..1);
+        assert!(input.delete_forward());
+        assert_eq!(input.content(), "ez");
+        assert_eq!(input.selected_range_utf16(), 1..1);
+
+        input.set_selected_range_utf16(0..1);
+        assert!(input.delete_forward());
+        assert_eq!(input.content(), "z");
+        assert_eq!(input.selected_range_utf16(), 0..0);
+    }
+
+    /// 验证左右导航跳过代理对
+    #[test]
+    fn keyboard_horizontal_navigation_skips_surrogate_pairs() {
+        let mut input = SearchInputState::new("e🙂漢");
+
+        input.move_cursor_left();
+        assert_eq!(input.selected_range_utf16(), 3..3);
+        input.move_cursor_left();
+        assert_eq!(input.selected_range_utf16(), 1..1);
+        input.move_cursor_left();
+        assert_eq!(input.selected_range_utf16(), 0..0);
+
+        input.move_cursor_right();
+        assert_eq!(input.selected_range_utf16(), 1..1);
+        input.move_cursor_right();
+        assert_eq!(input.selected_range_utf16(), 3..3);
+        input.move_cursor_right();
+        assert_eq!(input.selected_range_utf16(), 4..4);
+    }
+
+    /// 验证键盘编辑清理清除组合标记但保留文本
+    #[test]
+    fn keyboard_cleanup_clears_marked_composition_without_dropping_text() {
+        let mut input = SearchInputState::new("abc");
+        input.replace_and_mark_text_in_range(None, "ni", Some(2..2));
+
+        assert!(input.finish_keyboard_editing());
+        assert_eq!(input.content(), "abcni");
+        assert_eq!(input.marked_range_utf16(), None);
+        assert_eq!(input.selected_range_utf16(), 5..5);
+        assert!(!input.finish_keyboard_editing());
+    }
+}
+
+#[cfg(test)]
+mod quick_picker_focus_tests {
+    use super::*;
+
+    /// 构造快速选择器焦点测试使用的历史条目
+    ///
+    /// @param id 条目标识
+    /// @param preview 预览文本
+    /// @return 测试用历史条目
+    fn focus_test_record(id: i64, preview: &str) -> ClipRecord {
+        ClipRecord {
+            id,
+            kind: ClipKind::Text,
+            preview: preview.into(),
+            plain_text: Some(preview.into()),
+            source_app: None,
+            created_at_ms: id,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: SensitiveState::Normal,
+        }
+    }
+
+    /// 撤销删除可用时 Tab 循环必须包含快速选择器撤销按钮
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-29
+    #[test]
+    fn quick_picker_tab_cycle_includes_undo_delete_when_available() {
+        let mut picker = QuickPickerState {
+            results: vec![
+                focus_test_record(1, "first"),
+                focus_test_record(2, "second"),
+            ],
+            preview_visible: true,
+            delete_undo_available: true,
+            ..QuickPickerState::default()
+        };
+        let undo = FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete);
+
+        assert_eq!(
+            picker.handle_key(KeyInput::Tab),
+            PickerAction::FocusChanged(undo)
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::Tab),
+            PickerAction::FocusChanged(FocusTarget::Result(0))
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::Tab),
+            PickerAction::FocusChanged(FocusTarget::Result(1))
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::Tab),
+            PickerAction::FocusChanged(FocusTarget::Preview)
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::Tab),
+            PickerAction::FocusChanged(FocusTarget::Lock)
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::Tab),
+            PickerAction::FocusChanged(FocusTarget::Search)
+        );
+
+        assert_eq!(
+            picker.handle_key(KeyInput::ShiftTab),
+            PickerAction::FocusChanged(FocusTarget::Lock)
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::ShiftTab),
+            PickerAction::FocusChanged(FocusTarget::Preview)
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::ShiftTab),
+            PickerAction::FocusChanged(FocusTarget::Result(1))
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::ShiftTab),
+            PickerAction::FocusChanged(FocusTarget::Result(0))
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::ShiftTab),
+            PickerAction::FocusChanged(undo)
+        );
+        assert_eq!(
+            picker.handle_key(KeyInput::ShiftTab),
+            PickerAction::FocusChanged(FocusTarget::Search)
+        );
+    }
+
+    /// 快速选择器撤销按钮聚焦时确认键与空格键必须激活撤销动作
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-29
+    #[test]
+    fn quick_picker_undo_focus_activates_with_enter_and_space() {
+        let undo = FocusTarget::LibraryAction(LibraryActionTarget::UndoDelete);
+        let mut picker = QuickPickerState {
+            delete_undo_available: true,
+            focused: undo,
+            ..QuickPickerState::default()
+        };
+
+        assert_eq!(picker.handle_key(KeyInput::Enter), PickerAction::UndoDelete);
+        assert_eq!(
+            picker.handle_key(KeyInput::ShiftEnter),
+            PickerAction::UndoDelete
+        );
+        assert_eq!(picker.handle_key(KeyInput::Space), PickerAction::UndoDelete);
+
+        picker.delete_undo_available = false;
+        assert_eq!(picker.handle_key(KeyInput::Enter), PickerAction::Noop);
+        assert_eq!(picker.handle_key(KeyInput::Space), PickerAction::Noop);
+    }
+}
+
+#[cfg(test)]
+mod localization_and_preview_tests {
+    use super::*;
+    use clipboard_domain::SourceApp;
+
+    /// 构造可复用的本地化测试历史条目
+    ///
+    /// @param kind 条目类型
+    /// @param preview 预览文本
+    /// @param created_at_ms 复制时间戳
+    /// @return 测试用历史条目
+    fn preview_test_record(kind: ClipKind, preview: &str, created_at_ms: i64) -> ClipRecord {
+        ClipRecord {
+            id: 1,
+            kind,
+            preview: preview.into(),
+            plain_text: (kind == ClipKind::Text).then(|| preview.to_owned()),
+            source_app: Some(SourceApp {
+                process_name: "notes".into(),
+                display_name: Some("Notes".into()),
+            }),
+            created_at_ms,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: SensitiveState::Normal,
+        }
+    }
+
+    /// 结果数量、能力与提示模板应同时支持中英文且英文不混入中文
+    #[test]
+    fn localized_templates_support_english_and_chinese() {
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+
+        assert_eq!(zh.format_count(StringKey::ResultCount, 4), "4 条结果");
+        assert_eq!(en.format_count(StringKey::ResultCount, 4), "4 results");
+        assert_eq!(zh.format_count(StringKey::HistoryCount, 12), "12 条历史");
+        assert_eq!(
+            en.format_count(StringKey::HistoryCount, 12),
+            "12 history items"
+        );
+        assert_eq!(
+            zh.format_count(StringKey::RepresentationCount, 2),
+            "2 种格式"
+        );
+        assert_eq!(
+            en.format_count(StringKey::RepresentationCount, 2),
+            "2 formats"
+        );
+
+        let en_notice = en.format_code(StringKey::HotkeyUnavailableNotice, "hotkey_unavailable");
+        assert!(en_notice.contains("hotkey_unavailable"));
+        assert!(en_notice.contains("Global shortcuts"));
+        assert!(!contains_cjk(&en_notice));
+
+        let zh_notice = zh.format_code(StringKey::HotkeyUnavailableNotice, "hotkey_unavailable");
+        assert!(zh_notice.contains("全局快捷键"));
+        let translated = localized_unavailable_reason(Locale::EnUs, &zh_notice);
+        assert!(translated.contains("hotkey_unavailable"));
+        assert!(translated.contains("Global shortcuts"));
+        assert!(!contains_cjk(&translated));
+    }
+
+    /// 自动粘贴命令发送状态只确认命令已发送，不得宣称目标应用已完成插入
+    #[test]
+    fn paste_completed_status_reports_command_sent_without_claiming_insertion() {
+        let mut zh = UiState::default();
+        zh.set_locale(Locale::ZhCn);
+        zh.apply_event(&UiEvent::PasteCompleted { id: 1 });
+        assert_eq!(zh.status_message.as_deref(), Some("自动粘贴命令已发送"));
+        assert!(!zh
+            .status_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("已自动粘贴"));
+
+        let mut en = UiState::default();
+        en.set_locale(Locale::EnUs);
+        en.apply_event(&UiEvent::PasteCompleted { id: 1 });
+        assert_eq!(
+            en.status_message.as_deref(),
+            Some("Automatic paste command sent")
+        );
+        assert!(!en
+            .status_message
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Pasted automatically"));
+    }
+
+    /// 屏幕阅读器标签应读出类型、安全摘要、来源和可读复制时间
+    #[test]
+    fn accessibility_label_reads_kind_summary_source_and_time() {
+        let record = preview_test_record(ClipKind::Text, "hello world", 1_700_000_000_000);
+
+        let zh = record_accessibility_label(&record, Locale::ZhCn);
+        assert!(zh.contains("文本"));
+        assert!(zh.contains("hello world"));
+        assert!(zh.contains("来源: Notes"));
+        assert!(zh.contains("复制时间: 2023-11-14 22:13:20 UTC"));
+
+        let en = record_accessibility_label(&record, Locale::EnUs);
+        assert!(en.contains("Text: hello world"));
+        assert!(en.contains("Source: Notes"));
+        assert!(en.contains("Copied at: 2023-11-14 22:13:20 UTC"));
+        assert!(!contains_cjk(&en));
+    }
+
+    /// 敏感条目与 HTML 条目的标签和详情都不得泄露正文或原始标记
+    #[test]
+    fn accessibility_and_preview_redact_sensitive_body_and_html() {
+        let mut sensitive =
+            preview_test_record(ClipKind::Text, "clipboard-secret-body", 1_700_000_000_000);
+        sensitive.plain_text = Some("clipboard-secret-body".into());
+        sensitive.sensitive = SensitiveState::Excluded;
+
+        let label = record_accessibility_label(&sensitive, Locale::EnUs);
+        assert!(!label.contains("clipboard-secret-body"));
+        assert!(label.contains("Sensitive content hidden"));
+
+        let lines = library_preview_lines(&sensitive, None, Locale::EnUs);
+        let joined = lines.join("\n");
+        assert!(!joined.contains("clipboard-secret-body"));
+        assert!(joined.contains("Sensitive content hidden"));
+        assert!(joined.contains("Sensitive content, not saved"));
+
+        let html = preview_test_record(
+            ClipKind::Html,
+            "<script>evil()</script><b>Hello</b>",
+            1_700_000_000_000,
+        );
+        let html_lines = library_preview_lines(&html, None, Locale::ZhCn);
+        let html_joined = html_lines.join("\n");
+        assert!(html_joined.contains("Hello"));
+        assert!(!html_joined.contains("<script"));
+        assert!(!html_joined.contains("<b>"));
+        assert!(!html_joined.contains("evil()"));
+    }
+
+    /// Library 预览应逐项列出类型、来源、时间、格式数量、大小与隐私状态
+    #[test]
+    fn library_preview_lists_metadata_without_raw_html() {
+        let record = preview_test_record(ClipKind::Html, "<b>Hello</b>", 1_700_000_000_000);
+        let representations = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("Hello".into()),
+            ClipboardRepresentation::Html("<b>Hi</b>".into()),
+        ]);
+
+        let zh = library_preview_lines(&record, Some(&representations), Locale::ZhCn);
+        assert_eq!(zh[0], "类型: 富文本");
+        assert!(zh.iter().any(|line| line == "安全摘要: Hello"));
+        assert!(zh.iter().any(|line| line == "来源: Notes"));
+        assert!(zh
+            .iter()
+            .any(|line| line == "复制时间: 2023-11-14 22:13:20 UTC"));
+        assert!(zh.iter().any(|line| line == "2 种格式"));
+        assert!(zh.iter().any(|line| line == "大小: 14 B"));
+        assert!(zh.iter().any(|line| line == "隐私状态: 普通内容"));
+
+        let en = library_preview_lines(&record, Some(&representations), Locale::EnUs);
+        assert_eq!(en[0], "Type: Rich text");
+        assert!(en.iter().any(|line| line == "Safe summary: Hello"));
+        assert!(en.iter().any(|line| line == "Source: Notes"));
+        assert!(en.iter().all(|line| !contains_cjk(line)));
+        assert!(!en.join("\n").contains("<b>"));
+    }
+
+    /// 复制时间格式化应稳定处理纪元、已知时间与非法范围
+    #[test]
+    fn copy_time_format_is_stable_and_bounded() {
+        assert_eq!(
+            format_copy_time(0).as_deref(),
+            Some("1970-01-01 00:00:00 UTC")
+        );
+        assert_eq!(
+            format_copy_time(1_700_000_000_000).as_deref(),
+            Some("2023-11-14 22:13:20 UTC")
+        );
+        assert_eq!(format_copy_time(-1), None);
+        assert_eq!(format_copy_time(i64::MAX), None);
+    }
+
+    /// 虚拟列表行高应随字体缩放变化，并对异常输入有确定默认与夹紧
+    #[test]
+    fn library_row_metrics_default_scale_and_clamp() {
+        let default = LibraryRowMetrics::from_font_metrics(16.0, 20.0);
+        assert_eq!(default.row_height(), 80.0);
+        assert_eq!(default.thumbnail_size(), 64.0);
+
+        let scaled = LibraryRowMetrics::from_font_metrics(24.0, 30.0);
+        assert_eq!(scaled.row_height(), 120.0);
+        assert_eq!(scaled.thumbnail_size(), 64.0);
+
+        let reduced = LibraryRowMetrics::from_font_metrics(12.0, 15.0);
+        assert_eq!(reduced.row_height(), 65.0);
+        assert!(reduced.row_height() < default.row_height());
+        assert_eq!(reduced.thumbnail_size(), 49.0);
+
+        let tiny = LibraryRowMetrics::from_font_metrics(8.0, 10.0);
+        assert_eq!(tiny.row_height(), 56.0);
+        assert_eq!(tiny.thumbnail_size(), 40.0);
+
+        let huge = LibraryRowMetrics::from_font_metrics(64.0, 80.0);
+        assert_eq!(huge.row_height(), 192.0);
+        assert_eq!(huge.thumbnail_size(), 64.0);
+
+        assert_eq!(
+            LibraryRowMetrics::from_font_metrics(f32::NAN, f32::NAN).row_height(),
+            80.0
+        );
+        assert_eq!(
+            LibraryRowMetrics::from_font_metrics(0.0, 0.0).row_height(),
+            80.0
+        );
+        assert_eq!(
+            LibraryRowMetrics::from_font_metrics(-4.0, 20.0).row_height(),
+            80.0
+        );
     }
 }

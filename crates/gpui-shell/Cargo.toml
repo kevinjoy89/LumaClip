@@ -12,6 +12,9 @@ native-gpui = [
     "dep:gpui_platform",
     "gpui_platform/multithreaded",
     "gpui_platform/runtime_shaders",
+    "gpui_platform/font-kit",
+    "gpui_platform/wayland",
+    "gpui_platform/x11",
     "native-hotkey",
     "native-tray",
     "wayland-portal",
@@ -31,3 +34,6 @@ tray-icon = { version = "=0.25.1", default-features = false, optional = true }
 name = "lumaclip-native"
 path = "src/bin/lumaclip_native.rs"
 required-features = ["native-gpui"]
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }

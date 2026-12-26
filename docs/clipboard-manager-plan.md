@@ -1,6 +1,6 @@
 # LumaClip（流光剪）落地方案
 
-> 调研时间为 2026-12-22。本文把开源社区的共性能力收敛成 LumaClip（流光剪）这款开源、免费、离线优先、Rust 实现的桌面剪切板管理器方案。当前目录包含产品方案、架构决策、核心接口和 Spike 基础代码。领域词汇见 [术语表](../GLOSSARY.md)，关键取舍见 [ADR-0001](adr/0001-rust-gpui-local-first.md)、[ADR-0002](adr/0002-clipboard-item-identity.md)、[ADR-0003](adr/0003-resident-lifecycle-and-capability-degradation.md) 和 [ADR-0004](adr/0004-privacy-and-diagnostics-boundary.md)。
+> 调研时间为 2026-12-22。本文把开源社区的共性能力收敛成 LumaClip（流光剪）这款开源、免费、离线优先、Rust 实现的桌面剪切板管理器方案。当前目录包含产品方案、架构决策、核心接口和 Spike 基础代码。领域词汇见 [术语表](../GLOSSARY.md)，关键取舍见 [ADR-0001](adr/0001-rust-gpui-local-first.md)、[ADR-0002](adr/0002-clipboard-item-identity.md)、[ADR-0003](adr/0003-resident-lifecycle-and-capability-degradation.md) 和 [ADR-0004](adr/0004-privacy-and-diagnostics-boundary.md)。本文保留为早期调研与落地方案参考，不是当前实现行为的权威说明。当前需求以 `.scratch/lumaclip-mvp/spec.md` 为准，交互与快捷键以 [跨平台 UI/UX 规范](ui-ux-spec.md) 和当前实现为准，旧方案与当前规格冲突时以后两者为准。
 
 ## 1. 结论摘要
 
@@ -130,9 +130,9 @@
 
 ### 6.2 关键交互约定
 
-- `Enter` 默认执行“复制到剪切板并尝试粘贴”
-- `Shift+Enter` 只复制，不模拟粘贴
-- `Alt+Enter` 纯文本粘贴
+- `Enter` 默认执行“写回全部可用表示到剪切板并尝试自动粘贴”
+- `Shift+Enter` 只写回纯文本表示，随后按自动粘贴设置决定是否模拟粘贴，关闭自动粘贴时只保留纯文本写回
+- 早期草案中的 `Alt+Enter` 纯文本粘贴未进入当前 MVP，纯文本写回使用 `Shift+Enter`
 - `P` 固定/取消固定
 - `Delete` 删除，`Ctrl/Cmd+Delete` 批量清理
 - 选择器失去焦点时默认关闭，设置中可改为保持打开

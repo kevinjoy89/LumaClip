@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/clipboard-domain",
+    "crates/macos-accessibility",
     "crates/application-service",
     "crates/gpui-shell",
 ]

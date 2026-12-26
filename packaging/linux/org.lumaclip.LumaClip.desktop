@@ -1,7 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=LumaClip
-Comment=本地优先的剪切板历史管理器
+Name=Luma Clip
+Name[zh_CN]=流光剪
+Comment=Local-first clipboard history manager
+Comment[zh_CN]=本地优先的剪切板历史管理器
 Exec=lumaclip-native
 TryExec=lumaclip-native
 Terminal=false

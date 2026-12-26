@@ -65,6 +65,8 @@ pub enum UiCommand {
     DeleteMany {
         ids: Vec<i64>,
     },
+    /// 撤销最近一次单条或批量删除
+    UndoDelete,
     ClearHistory,
     /// 请求显示清空全部历史的确认状态
     ClearAll,
@@ -96,6 +98,18 @@ pub enum UiEvent {
     ClipboardUpdated(ClipRecord),
     ClipboardDeleted {
         id: i64,
+    },
+    /// 已从删除快照恢复的历史条目
+    ClipboardRestored(ClipRecord),
+    /// 最近一次删除可撤销及其条目数量
+    DeleteUndoAvailable {
+        count: usize,
+    },
+    /// 当前不存在可用的删除撤销
+    DeleteUndoUnavailable,
+    /// 最近一次删除撤销已完成及其恢复数量
+    DeleteUndoCompleted {
+        count: usize,
     },
     ClipboardWriteCompleted {
         id: i64,

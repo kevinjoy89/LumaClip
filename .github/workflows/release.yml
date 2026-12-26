@@ -15,23 +15,67 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxfixes-dev libxrandr-dev \
+            libxi-dev libxcursor-dev
       - name: Build Unix archive
         if: runner.os != 'Windows'
         run: bash scripts/release/package.sh
+      - name: Resolve Unix archive
+        if: runner.os != 'Windows'
+        id: unix_archive
+        shell: bash
+        run: |
+          archive=""
+          for candidate in dist/*.tar.gz; do
+            if [[ -f "$candidate" ]]; then
+              archive="$candidate"
+              break
+            fi
+          done
+          [[ -n "$archive" ]] || { echo "未找到 Unix 发布归档" >&2; exit 1; }
+          echo "path=$archive" >> "$GITHUB_OUTPUT"
       - name: Verify Unix archive
         if: runner.os != 'Windows'
         shell: bash
-        run: bash scripts/release/verify.sh "$(find dist -maxdepth 1 -type f -name '*.tar.gz' -print -quit)" "$(uname -s | tr '[:upper:]' '[:lower:]')"
+        run: |
+          bash scripts/release/verify.sh "${{ steps.unix_archive.outputs.path }}" \
+            "$(uname -s | tr '[:upper:]' '[:lower:]')"
       - name: Build Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/release/package.ps1
+      - name: Resolve Windows archive
+        if: runner.os == 'Windows'
+        id: windows_archive
+        shell: pwsh
+        run: |
+          $archive = (Get-ChildItem dist/*.zip | Select-Object -First 1).FullName
+          if (-not $archive) { throw '未找到 Windows 发布归档' }
+          "path=$archive" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
       - name: Verify Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/release/verify.ps1 -Archive (Get-ChildItem dist/*.zip | Select-Object -First 1).FullName
+        run: ./scripts/release/verify.ps1 -Archive '${{ steps.windows_archive.outputs.path }}'
+      - name: Smoke test Unix install lifecycle
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          bash scripts/release/smoke.sh "${{ steps.unix_archive.outputs.path }}" \
+            "$(uname -s | tr '[:upper:]' '[:lower:]')"
+      - name: Smoke test Windows install lifecycle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/release/smoke.ps1 -Archive '${{ steps.windows_archive.outputs.path }}'
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
           name: lumaclip-${{ matrix.os }}
           path: dist/*
+          if-no-files-found: error
