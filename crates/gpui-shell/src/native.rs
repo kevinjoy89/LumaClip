@@ -2066,6 +2066,41 @@ struct PickerActivationGuard {
     suppress_restore_deactivation: bool,
 }
 
+/// 单次扫描归类失焦保护关心的选择与恢复事件结果
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RestoreEventSummary {
+    /// 本批事件是否包含剪切板写回完成
+    clipboard_written: bool,
+    /// 本批事件是否包含前台窗口恢复失败
+    restore_failed: bool,
+    /// 本批事件是否包含自动粘贴失败
+    paste_failed: bool,
+}
+
+impl RestoreEventSummary {
+    /// 统计本批界面事件中的写回、恢复失败与粘贴失败信号
+    ///
+    /// @param events 待归类的界面事件列表
+    /// @return 单次扫描得到的事件分类结果
+    fn from_events(events: &[UiEvent]) -> Self {
+        let mut summary = Self::default();
+        for event in events {
+            match event {
+                UiEvent::ClipboardWriteCompleted { .. } => summary.clipboard_written = true,
+                UiEvent::Error {
+                    code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
+                } => summary.restore_failed = true,
+                UiEvent::PasteFailed { .. } => summary.paste_failed = true,
+                _ => {}
+            }
+        }
+        summary
+    }
+}
+
 impl PickerActivationGuard {
     /// 标记即将执行可能恢复原前台的选择流程
     fn arm_restore_deactivation(&mut self) {
@@ -2088,23 +2123,12 @@ impl PickerActivationGuard {
         if !may_restore_foreground {
             return;
         }
-        let clipboard_written = events
-            .iter()
-            .any(|event| matches!(event, UiEvent::ClipboardWriteCompleted { .. }));
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
-            )
-        });
-        if !clipboard_written || restore_failed {
+        let summary = RestoreEventSummary::from_events(events);
+        if !summary.clipboard_written || summary.restore_failed {
             self.clear_restore_deactivation();
             return;
         }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        if summary.paste_failed {
             self.arm_restore_deactivation();
         }
     }
@@ -2116,20 +2140,8 @@ impl PickerActivationGuard {
     ///
     /// @param events 挂起恢复完成时产生的最终应用事件
     fn track_pending_restore_resolution(&mut self, events: &[UiEvent]) {
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
-            )
-        });
-        if restore_failed {
-            self.clear_restore_deactivation();
-            return;
-        }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        let summary = RestoreEventSummary::from_events(events);
+        if !summary.restore_failed && summary.paste_failed {
             self.arm_restore_deactivation();
         } else {
             self.clear_restore_deactivation();
@@ -2152,24 +2164,12 @@ impl PickerActivationGuard {
         flow_resolved: bool,
         has_pending_flow: bool,
     ) {
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
-            )
-        });
-        if restore_failed {
+        let summary = RestoreEventSummary::from_events(events);
+        if summary.restore_failed {
             self.clear_restore_deactivation();
-            return;
-        }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        } else if summary.paste_failed {
             self.arm_restore_deactivation();
-            return;
-        }
-        if flow_resolved && !has_pending_flow {
+        } else if flow_resolved && !has_pending_flow {
             self.clear_restore_deactivation();
         }
     }
@@ -6250,6 +6250,26 @@ mod tests {
         );
         assert_eq!(
             failed_guard.route_activation_change(false, true, false),
+            WindowDeactivationRoute::CloseQuickPicker
+        );
+
+        let mut restore_and_paste_failed_guard = PickerActivationGuard::default();
+        restore_and_paste_failed_guard.arm_restore_deactivation();
+        restore_and_paste_failed_guard.track_projection_outcome_events(
+            &[
+                UiEvent::Error {
+                    code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
+                },
+                UiEvent::PasteFailed {
+                    id: 1,
+                    reason: clipboard_domain::PasteFailureReason::ForegroundRestoreFailed,
+                },
+            ],
+            false,
+            true,
+        );
+        assert_eq!(
+            restore_and_paste_failed_guard.route_activation_change(false, true, false),
             WindowDeactivationRoute::CloseQuickPicker
         );
     }

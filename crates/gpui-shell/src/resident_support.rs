@@ -5,16 +5,19 @@
 
 use crate::ui::stable_error_code;
 use crate::{Locale, Localizer, StringKey};
+use clipboard_domain::{ClipRecord, PasteMode};
 use lumaclip_application::settings::{
     SETTINGS_CORRUPT_ERROR_CODE, SETTINGS_READ_FAILED_ERROR_CODE,
     SETTINGS_VERSION_UNSUPPORTED_ERROR_CODE, SETTINGS_WRITE_FAILED_ERROR_CODE,
 };
-use lumaclip_application::PortError;
 #[cfg(target_os = "macos")]
+use lumaclip_application::{macos::native::MacPasteboardWorkerClient, macos::MacTextCapture};
 use lumaclip_application::{
-    macos::native::MacPasteboardWorkerClient, macos::MacTextCapture, ClipboardObservation,
-    ClipboardObservationPort,
+    AutoPastePort, ClipboardObservation, ClipboardObservationPort, ClipboardPort,
+    ForegroundWindowPort, PortError,
 };
+#[cfg(not(target_os = "macos"))]
+use lumaclip_application::{CapabilityStatus, CapabilityUnavailableReason, PlatformCapabilities};
 use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,26 +42,304 @@ pub fn probe_macos_pasteboard() {
     std::panic::set_hook(previous);
 }
 
-/// macOS AppKit 粘贴板不可用时的空闲采集端口
+/// 剪切板观察不可用时的空闲采集兜底端口
 ///
-/// 该模式无法读取密码管理器声明的敏感类型，采集能力必须保持不可用；
-/// 端口返回空闲而不是伪造观察值或反复报错，避免后台线程借 `pbpaste` 绕过敏感排除
+/// 该模式无法安全读取密码管理器声明的敏感类型，采集能力必须保持不可用；
+/// 端口返回空闲而不是伪造观察值或反复报错，避免后台线程借命令轮询绕过敏感排除
 ///
 /// @author LumaClip Contributors
 /// @since 2026-12-26
-#[cfg(target_os = "macos")]
 #[derive(Default)]
-struct UnavailableMacObservationSource;
+pub struct IdleObservationSource;
 
-#[cfg(target_os = "macos")]
-impl ClipboardObservationPort for UnavailableMacObservationSource {
+impl ClipboardObservationPort for IdleObservationSource {
     /// 保持采集端口空闲
     ///
-    /// @author LumaClip Contributors
-    /// @since 2026-12-26
     /// @return 始终返回 `None`，表示当前没有可采集的观察值
     fn next_observation(&mut self) -> Result<Option<ClipboardObservation>, PortError> {
         Ok(None)
+    }
+}
+
+/// 未接入剪切板写回后端时的保守不可用兜底端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Default)]
+pub struct IdleClipboard;
+
+impl ClipboardPort for IdleClipboard {
+    /// 明确拒绝写回请求而不伪造成功
+    ///
+    /// @param _record 待写回的条目
+    /// @param _mode 写回模式
+    /// @return 始终返回 `clipboard_unavailable` 错误
+    /// @throws PortError 当前平台未接入剪切板后端时返回
+    fn write(&mut self, _record: &ClipRecord, _mode: PasteMode) -> Result<(), PortError> {
+        Err(PortError::new(
+            "clipboard_unavailable",
+            "当前平台未接入剪切板后端",
+        ))
+    }
+}
+
+/// 未接入前台窗口后端时的保守不可用兜底端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Default)]
+pub struct IdleForeground;
+
+impl ForegroundWindowPort for IdleForeground {
+    /// 无前台窗口后端时跳过记录动作
+    ///
+    /// @return 始终返回 `Ok(())`
+    fn remember_current(&mut self) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    /// 明确报告前台窗口恢复不可用而不伪造成功
+    ///
+    /// @return 始终返回 `foreground_unavailable` 错误
+    /// @throws PortError 当前平台未接入前台窗口后端时返回
+    fn restore_previous(&mut self) -> Result<(), PortError> {
+        Err(PortError::new(
+            "foreground_unavailable",
+            "当前平台未接入前台窗口后端",
+        ))
+    }
+}
+
+/// 未接入自动粘贴后端时的保守不可用兜底端口
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Default)]
+pub struct IdleAutoPaste;
+
+impl AutoPastePort for IdleAutoPaste {
+    /// 明确报告自动粘贴不可用而不伪造成功
+    ///
+    /// @return 始终返回 `auto_paste_unavailable` 错误
+    /// @throws PortError 当前平台未接入自动粘贴后端时返回
+    fn paste(&mut self) -> Result<(), PortError> {
+        Err(PortError::new(
+            "auto_paste_unavailable",
+            "当前平台未接入自动粘贴后端",
+        ))
+    }
+}
+
+/// Wayland 会话缺少可靠前台窗口恢复能力时的端口实现
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct UnavailableForeground;
+
+#[cfg(target_os = "linux")]
+impl ForegroundWindowPort for UnavailableForeground {
+    /// 明确报告 Wayland 会话无法恢复原前台窗口
+    ///
+    /// @return 始终返回 `foreground_restore_failed` 错误
+    /// @throws PortError 当前 Wayland 会话缺少可靠前台窗口恢复能力时返回
+    fn restore_previous(&mut self) -> Result<(), PortError> {
+        Err(PortError::new(
+            "foreground_restore_failed",
+            "当前 Wayland 会话未提供可靠的前台窗口恢复能力",
+        ))
+    }
+}
+
+/// Wayland 会话缺少可靠自动粘贴能力时的端口实现
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub struct UnavailableAutoPaste;
+
+#[cfg(target_os = "linux")]
+impl AutoPastePort for UnavailableAutoPaste {
+    /// 明确报告 Wayland 会话无法执行自动粘贴
+    ///
+    /// @return 始终返回 `auto_paste_failed` 错误
+    /// @throws PortError 当前 Wayland 会话缺少可靠自动粘贴能力时返回
+    fn paste(&mut self) -> Result<(), PortError> {
+        Err(PortError::new(
+            "auto_paste_failed",
+            "当前 Wayland 会话未提供可靠的自动粘贴能力",
+        ))
+    }
+}
+
+/// 创建当前平台的剪切板写回端口
+///
+/// @return 平台剪切板写回端口，未支持平台返回保守不可用兜底端口
+pub fn native_clipboard() -> Box<dyn ClipboardPort> {
+    #[cfg(windows)]
+    {
+        return Box::new(
+            lumaclip_application::windows::WindowsTextClipboardAdapter::new(
+                lumaclip_application::windows::native::WindowsNativeBoundary::default(),
+            ),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Box::new(lumaclip_application::macos::MacTextClipboardAdapter::new(
+            lumaclip_application::macos::native::MacNativeBoundary::default(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Box::new(
+                lumaclip_application::wayland::WaylandTextClipboardAdapter::new(
+                    lumaclip_application::wayland::native::WaylandNativeBoundary::default(),
+                ),
+            );
+        }
+        return Box::new(lumaclip_application::x11::X11TextClipboardAdapter::new(
+            lumaclip_application::x11::native::X11NativeBoundary::default(),
+        ));
+    }
+    #[allow(unreachable_code)]
+    Box::new(IdleClipboard)
+}
+
+/// 创建非 macOS 平台的剪切板观察端口
+///
+/// macOS 两个常驻入口分别使用主线程客户端或受监管 helper，通过各自的装配入口构造观察端口
+///
+/// @return 平台剪切板观察端口，未支持平台返回空闲兜底端口
+#[cfg(not(target_os = "macos"))]
+pub fn native_observation_source() -> Box<dyn ClipboardObservationPort> {
+    #[cfg(windows)]
+    {
+        return Box::new(lumaclip_application::windows::WindowsTextCapture::new(
+            lumaclip_application::windows::native::WindowsNativeBoundary::default(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Box::new(lumaclip_application::wayland::WaylandTextCapture::new(
+                lumaclip_application::wayland::native::WaylandNativeBoundary::default(),
+            ));
+        }
+        return Box::new(lumaclip_application::x11::X11TextCapture::new(
+            lumaclip_application::x11::native::X11NativeBoundary::default(),
+        ));
+    }
+    #[allow(unreachable_code)]
+    Box::new(IdleObservationSource)
+}
+
+/// 创建当前平台的前台窗口端口
+///
+/// @return 平台前台窗口端口，Wayland 与未支持平台返回保守不可用兜底端口
+pub fn native_foreground() -> Box<dyn ForegroundWindowPort> {
+    #[cfg(windows)]
+    {
+        return Box::new(
+            lumaclip_application::windows::native::WindowsCommandForeground::default(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Box::new(lumaclip_application::macos::native::MacCommandForeground::default());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Box::new(UnavailableForeground);
+        }
+        return Box::new(lumaclip_application::x11::native::X11CommandForeground::default());
+    }
+    #[allow(unreachable_code)]
+    Box::new(IdleForeground)
+}
+
+/// 创建当前平台的自动粘贴端口
+///
+/// @return 平台自动粘贴端口，Wayland 与未支持平台返回保守不可用兜底端口
+pub fn native_auto_paste() -> Box<dyn AutoPastePort> {
+    #[cfg(windows)]
+    {
+        return Box::new(lumaclip_application::windows::native::WindowsCommandAutoPaste);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return Box::new(lumaclip_application::macos::native::MacCommandAutoPaste);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            return Box::new(UnavailableAutoPaste);
+        }
+        return Box::new(lumaclip_application::x11::native::X11CommandAutoPaste);
+    }
+    #[allow(unreachable_code)]
+    Box::new(IdleAutoPaste)
+}
+
+/// 探测非 macOS 平台启动时的能力快照
+///
+/// 传入 `hotkey_override` 时使用宿主实时快捷键注册状态覆盖探测值（用于 native 入口），
+/// 否则沿用平台边界自身探测结果（用于 CLI 入口）
+///
+/// @param hotkey_override 可选的全局快捷键能力状态覆盖值
+/// @return 当前平台能力快照
+#[cfg(not(target_os = "macos"))]
+pub fn native_capabilities(hotkey_override: Option<CapabilityStatus>) -> PlatformCapabilities {
+    #[cfg(windows)]
+    {
+        let mut capabilities =
+            lumaclip_application::windows::native::WindowsCapabilities::from_environment()
+                .platform_capabilities();
+        if let Some(hotkey) = hotkey_override {
+            capabilities.global_hotkey = hotkey;
+        }
+        return capabilities;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut capabilities = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            if let Some(hotkey) = hotkey_override.as_ref() {
+                let detected = lumaclip_application::wayland::WaylandCapabilities::from_process();
+                lumaclip_application::wayland::WaylandCapabilities::from_current_environment(
+                    detected.data_control.clone(),
+                    hotkey.clone(),
+                )
+                .platform_capabilities()
+            } else {
+                lumaclip_application::wayland::WaylandCapabilities::from_process()
+                    .platform_capabilities()
+            }
+        } else {
+            lumaclip_application::x11::X11Capabilities::from_environment().platform_capabilities()
+        };
+        if let Some(hotkey) = hotkey_override {
+            capabilities.global_hotkey = hotkey;
+        }
+        return capabilities;
+    }
+    #[allow(unreachable_code)]
+    PlatformCapabilities {
+        clipboard: CapabilityStatus::Unavailable {
+            reason: CapabilityUnavailableReason::ClipboardBoundaryNotConnected,
+        },
+        global_hotkey: hotkey_override.unwrap_or(CapabilityStatus::Unavailable {
+            reason: CapabilityUnavailableReason::GlobalHotkeyBoundaryNotConnected,
+        }),
+        auto_paste: CapabilityStatus::Unavailable {
+            reason: CapabilityUnavailableReason::AutoPasteBoundaryNotConnected,
+        },
+        foreground_window: CapabilityStatus::Unavailable {
+            reason: CapabilityUnavailableReason::ForegroundWindowBoundaryNotConnected,
+        },
     }
 }
 
@@ -79,7 +360,7 @@ pub fn macos_observation_source(
         Ok(client) => Box::new(MacTextCapture::new(client)),
         Err(error) => {
             eprintln!("{}", macos_listener_unavailable_log(&error));
-            Box::new(UnavailableMacObservationSource)
+            Box::new(IdleObservationSource)
         }
     }
 }
@@ -773,5 +1054,62 @@ mod tests {
                 "提示泄露正文：{notice}"
             );
         }
+    }
+
+    /// 共享兜底端口桩必须保持空闲或返回明确不可用错误，不得伪造成功
+    #[test]
+    fn idle_fallback_ports_report_unavailable_instead_of_faking_success() {
+        let mut observer = IdleObservationSource;
+        assert!(observer
+            .next_observation()
+            .expect("空闲观察端口不应报错")
+            .is_none());
+
+        let record = ClipRecord {
+            id: 1,
+            kind: clipboard_domain::ClipKind::Text,
+            preview: "sample".into(),
+            plain_text: Some("sample".into()),
+            source_app: None,
+            created_at_ms: 0,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: clipboard_domain::SensitiveState::Normal,
+        };
+        let mut clipboard = IdleClipboard;
+        let clipboard_error = clipboard
+            .write(&record, PasteMode::Default)
+            .expect_err("兜底剪切板端口不得伪造写回成功");
+        assert_eq!(clipboard_error.code, "clipboard_unavailable");
+
+        let mut foreground = IdleForeground;
+        assert!(foreground.remember_current().is_ok());
+        let foreground_error = foreground
+            .restore_previous()
+            .expect_err("兜底前台窗口端口不得伪造恢复成功");
+        assert_eq!(foreground_error.code, "foreground_unavailable");
+
+        let mut auto_paste = IdleAutoPaste;
+        let paste_error = auto_paste
+            .paste()
+            .expect_err("兜底自动粘贴端口不得伪造粘贴成功");
+        assert_eq!(paste_error.code, "auto_paste_unavailable");
+    }
+
+    /// Wayland 不可用端口桩必须返回稳定的前台恢复与自动粘贴失败码
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_unavailable_ports_return_stable_failure_codes() {
+        let mut foreground = UnavailableForeground;
+        let foreground_error = foreground
+            .restore_previous()
+            .expect_err("Wayland 不可用前台端口必须失败");
+        assert_eq!(foreground_error.code, "foreground_restore_failed");
+
+        let mut auto_paste = UnavailableAutoPaste;
+        let paste_error = auto_paste
+            .paste()
+            .expect_err("Wayland 不可用自动粘贴端口必须失败");
+        assert_eq!(paste_error.code, "auto_paste_failed");
     }
 }
