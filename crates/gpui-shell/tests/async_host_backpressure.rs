@@ -11,7 +11,9 @@
 //! @since 2026-12-29
 
 use clipboard_domain::fixtures::generate_records;
-use clipboard_domain::{ClipKind, ClipRecord, SearchPage, SearchQuery, SensitiveState, UiEvent};
+use clipboard_domain::{
+    ClipKind, ClipRecord, PinnedFilter, SearchPage, SearchQuery, SensitiveState, UiEvent,
+};
 use lumaclip_application::capture_actor::{
     CaptureStorageActor, CaptureStorageActorSubmitError, CaptureStorageCommand, CaptureStorageCore,
     CaptureStorageInput, CaptureStorageOutput, CAPTURE_STORAGE_ACTOR_CAPTURE_QUEUE_BYTES,
@@ -1009,7 +1011,8 @@ fn capture_actor_output_queue_capacity_64_applies_backpressure() {
         text: "noop".to_owned(),
         offset: 0,
         limit: 20,
-        include_pinned: true,
+        kind: None,
+        pinned_filter: PinnedFilter::All,
     };
     for request_id in 1..=66 {
         actor

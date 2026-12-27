@@ -13,7 +13,7 @@ use crate::{
     ColorScheme, FocusTarget, KeyInput, LibraryActionTarget, LibraryState, Locale, PickerAction,
     PointerInput, ShellInput, ShellView, ThemeMode, TrayCommand, UiState, SETTINGS_ACTIONS,
 };
-use clipboard_domain::{ErrorCode, PasteMode, SearchPage, SearchQuery, UiEvent};
+use clipboard_domain::{ErrorCode, PasteMode, PinnedFilter, SearchPage, SearchQuery, UiEvent};
 use lumaclip_application::capture_actor::{
     CaptureClipboardCommand, CaptureEffectCompletion, CaptureEffectRequest, CaptureStorageActor,
     CaptureStorageActorSubmitError, CaptureStorageCommand, CaptureStorageInput,
@@ -807,7 +807,12 @@ impl ShellProjection {
             .library
             .apply_event(&UiEvent::SearchPage(page.clone()));
         self.view.quick_picker_empty = self.view.ui.picker.results.is_empty();
-        if self.view.ui.picker.search_text.is_empty() && page.total as usize <= page.items.len() {
+        let unfiltered = if self.view.library_visible {
+            self.view.library.search_text.is_empty() && !self.view.library.has_active_filters()
+        } else {
+            self.view.ui.picker.search_text.is_empty()
+        };
+        if unfiltered && page.total as usize <= page.items.len() {
             let live_ids = page
                 .items
                 .iter()
@@ -2424,6 +2429,27 @@ impl AsyncResidentHost {
                         ignored: true,
                     });
                 }
+                PointerInput::SetLibraryKindFilter(kind) => {
+                    self.projection.view.library.set_kind_filter(kind);
+                    let text = self.projection.view.library.search_text.clone();
+                    self.queue_search_replace(text, u32::MAX);
+                    self.projection.touch();
+                    return Ok(());
+                }
+                PointerInput::SetLibraryPinnedFilter(filter) => {
+                    self.projection.view.library.set_pinned_filter(filter);
+                    let text = self.projection.view.library.search_text.clone();
+                    self.queue_search_replace(text, u32::MAX);
+                    self.projection.touch();
+                    return Ok(());
+                }
+                PointerInput::ResetLibraryFilters => {
+                    self.projection.view.library.reset_filters();
+                    self.projection.view.ui.set_search_text(String::new());
+                    self.queue_search_replace(String::new(), u32::MAX);
+                    self.projection.touch();
+                    return Ok(());
+                }
                 PointerInput::CloseClicked => return self.request_close_library(),
                 PointerInput::ToggleLock => return Ok(()),
                 _ => {}
@@ -2890,13 +2916,22 @@ impl AsyncResidentHost {
         }
         let query_id = self.allocate_query_id();
         self.projection.set_active_query_id(query_id);
+        let (kind, pinned_filter) = if self.projection.view.library_visible {
+            (
+                self.projection.view.library.kind_filter,
+                self.projection.view.library.pinned_filter,
+            )
+        } else {
+            (None, PinnedFilter::All)
+        };
         self.pending_search = Some(SearchSpec {
             query_id,
             query: SearchQuery {
                 text,
                 offset: 0,
                 limit,
-                include_pinned: true,
+                kind,
+                pinned_filter,
             },
             mode: SearchExecutionMode::Replace,
         });
@@ -2923,7 +2958,8 @@ impl AsyncResidentHost {
                 text: self.projection.view.ui.picker.search_text.clone(),
                 offset,
                 limit: 100,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             mode: SearchExecutionMode::Append,
         });
@@ -3901,7 +3937,8 @@ mod tests {
             text: String::new(),
             offset: 0,
             limit,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         }
     }
 
@@ -6776,6 +6813,94 @@ mod tests {
             .expect("最后重新打开 Library 应成功");
         assert!(pump_until(&mut host, |host| {
             host.view().library.results.len() == 1
+        }));
+    }
+
+    /// 验证 AsyncResidentHost 中 Library 筛选条件在开关窗与切页后保留并支持一键重置
+    #[test]
+    fn async_host_library_filters_persist_across_close_reopen_and_reset() {
+        let mut text_item = sample_record(1, "note", 10);
+        text_item.kind = clipboard_domain::ClipKind::Text;
+        let mut html_pinned = sample_record(2, "rich", 20);
+        html_pinned.kind = clipboard_domain::ClipKind::Html;
+        html_pinned.pinned = true;
+        let mut html_unpinned = sample_record(3, "rich two", 30);
+        html_unpinned.kind = clipboard_domain::ClipKind::Html;
+        let entries = vec![
+            (text_item, ClipboardRepresentations::from_plain_text("note")),
+            (
+                html_pinned,
+                ClipboardRepresentations::new([
+                    lumaclip_application::ClipboardRepresentation::Html("<p>rich</p>".into()),
+                ]),
+            ),
+            (
+                html_unpinned,
+                ClipboardRepresentations::new([
+                    lumaclip_application::ClipboardRepresentation::Html("<p>rich two</p>".into()),
+                ]),
+            ),
+        ];
+        let TestHost { mut host, .. } =
+            spawn_test_host(entries, FakeDeferredForeground::new("editor"), None, true);
+
+        host.request_open_library().expect("打开 Library 应成功");
+        assert!(pump_until(&mut host, |host| {
+            host.view().library.results.len() == 3
+        }));
+
+        host.dispatch_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(clipboard_domain::ClipKind::Html),
+        )))
+        .expect("设置类型筛选应成功");
+        host.dispatch_input(ShellInput::Pointer(PointerInput::SetLibraryPinnedFilter(
+            PinnedFilter::PinnedOnly,
+        )))
+        .expect("设置固定筛选应成功");
+        assert!(pump_until(&mut host, |host| {
+            host.view()
+                .library
+                .results
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+                == vec![2]
+        }));
+
+        // 关闭并重开 Library 后筛选条件仍保留
+        host.request_close_library().expect("关闭 Library 应成功");
+        host.request_open_library().expect("重开 Library 应成功");
+        assert_eq!(
+            host.view().library.kind_filter,
+            Some(clipboard_domain::ClipKind::Html)
+        );
+        assert_eq!(host.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert!(pump_until(&mut host, |host| {
+            host.view()
+                .library
+                .results
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+                == vec![2]
+        }));
+
+        // 切到 Quick Picker 仍返回全部历史，不继承 Library 筛选
+        host.request_open_quick_picker()
+            .expect("打开 Quick Picker 应成功");
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.picker.results.len() == 3
+        }));
+
+        // 回到 Library 一键重置恢复全部结果
+        host.request_open_library().expect("回到 Library 应成功");
+        host.dispatch_input(ShellInput::Pointer(PointerInput::ResetLibraryFilters))
+            .expect("重置筛选应成功");
+        assert_eq!(host.view().library.kind_filter, None);
+        assert_eq!(host.view().library.pinned_filter, PinnedFilter::All);
+        assert_eq!(host.view().library.search_text, "");
+        assert!(pump_until(&mut host, |host| {
+            host.view().library.results.len() == 3
         }));
     }
 

@@ -8,7 +8,8 @@ use super::{
     MAX_THUMBNAIL_RECOVERY_BATCH_ENTRIES, THUMBNAIL_RECOVERY_PAGE_SIZE,
 };
 use clipboard_domain::{
-    ClipKind, ClipRecord, ErrorCode, SearchPage, SearchQuery, SensitiveState, SourceApp,
+    ClipKind, ClipRecord, ErrorCode, PinnedFilter, SearchPage, SearchQuery, SensitiveState,
+    SourceApp,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -1155,7 +1156,8 @@ impl HistoryCore {
             text: String::new(),
             offset: scan_offset,
             limit,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         };
         let Ok(page) = self.history.search(&query) else {
             return;
@@ -1645,7 +1647,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(search.revision, 2);
@@ -1772,6 +1775,44 @@ mod tests {
         assert!(core.get(1).unwrap().is_none());
     }
 
+    /// 验证默认删除撤销窗口在 9.999 秒内仍可恢复，达到 10 秒后自动失效
+    #[test]
+    fn default_ten_second_delete_undo_window_boundary() {
+        assert_eq!(DELETE_UNDO_WINDOW, Duration::from_secs(10));
+        let record = ClipRecord {
+            id: 1,
+            kind: ClipKind::Text,
+            preview: "ten-second".into(),
+            plain_text: Some("ten-second".into()),
+            source_app: None,
+            created_at_ms: 1,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: SensitiveState::Normal,
+        };
+        let clock = ManualClock::new();
+        let mut core =
+            HistoryCore::new(FakeHistory::with_record(record.clone())).with_clock(clock.clone());
+
+        core.delete(1, None).unwrap();
+        clock.advance(Duration::from_millis(9_999));
+        let restored = core.undo_delete(None).unwrap().batch.unwrap();
+        assert_eq!(
+            restored.events,
+            vec![
+                UiEvent::ClipboardRestored(record),
+                UiEvent::DeleteUndoCompleted { count: 1 },
+            ]
+        );
+
+        core.delete(1, None).unwrap();
+        clock.advance(Duration::from_secs(10));
+        assert!(core.expire_delete_undo_if_needed());
+        let expired = core.undo_delete(None).unwrap();
+        assert_eq!(expired.events, vec![UiEvent::DeleteUndoUnavailable]);
+        assert!(core.get(1).unwrap().is_none());
+    }
+
     /// 验证来源策略提交递增修订号而搜索失败不递增
     #[test]
     fn source_policy_commit_increments_revision_and_failed_search_does_not() {
@@ -1804,7 +1845,8 @@ mod tests {
                 text: "x".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: false,
+                kind: None,
+                pinned_filter: PinnedFilter::UnpinnedOnly,
             })
             .is_err());
         assert_eq!(failing.history_revision(), 0);

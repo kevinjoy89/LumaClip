@@ -34,12 +34,39 @@ pub struct SourceApp {
     pub display_name: Option<String>,
 }
 
+/// 历史检索时的固定状态筛选条件
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PinnedFilter {
+    /// 同时包含固定与非固定条目
+    #[default]
+    All,
+    /// 仅包含固定条目
+    PinnedOnly,
+    /// 仅包含非固定条目
+    UnpinnedOnly,
+}
+
+impl PinnedFilter {
+    /// 判断指定固定状态是否满足当前筛选条件
+    ///
+    /// @param pinned 条目是否已固定
+    /// @return 满足筛选条件时返回 `true`
+    pub fn matches(self, pinned: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::PinnedOnly => pinned,
+            Self::UnpinnedOnly => !pinned,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchQuery {
     pub text: String,
     pub offset: u32,
     pub limit: u32,
-    pub include_pinned: bool,
+    pub kind: Option<ClipKind>,
+    pub pinned_filter: PinnedFilter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -489,23 +516,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_command_keeps_pagination_contract() {
-        let command = UiCommand::Search(SearchQuery {
+    fn search_command_keeps_pagination_and_filter_contract() {
+        let query = SearchQuery {
             text: "rust".into(),
             offset: 20,
             limit: 50,
-            include_pinned: true,
-        });
+            kind: Some(ClipKind::Html),
+            pinned_filter: PinnedFilter::PinnedOnly,
+        };
+        let command = UiCommand::Search(query.clone());
 
-        assert_eq!(
-            command,
-            UiCommand::Search(SearchQuery {
-                text: "rust".into(),
-                offset: 20,
-                limit: 50,
-                include_pinned: true,
-            })
-        );
+        assert_eq!(command, UiCommand::Search(query));
+        assert_eq!(PinnedFilter::default(), PinnedFilter::All);
+        assert!(PinnedFilter::All.matches(true));
+        assert!(PinnedFilter::All.matches(false));
+        assert!(PinnedFilter::PinnedOnly.matches(true));
+        assert!(!PinnedFilter::PinnedOnly.matches(false));
+        assert!(!PinnedFilter::UnpinnedOnly.matches(true));
+        assert!(PinnedFilter::UnpinnedOnly.matches(false));
     }
 
     #[test]

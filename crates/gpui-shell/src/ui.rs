@@ -1,6 +1,6 @@
 use clipboard_domain::{
-    ClipKind, ClipRecord, ErrorCode, PasteFailureReason, PasteMode, SearchPage, SensitiveState,
-    UiEvent,
+    ClipKind, ClipRecord, ErrorCode, PasteFailureReason, PasteMode, PinnedFilter, SearchPage,
+    SensitiveState, UiEvent,
 };
 use lumaclip_application::update::{UpdateErrorCode, UpdateState};
 use lumaclip_application::{
@@ -18,6 +18,10 @@ use std::cmp::Ordering;
 pub struct LibraryState {
     /// 当前搜索文本
     pub search_text: String,
+    /// 当前内容类型筛选（`None` 表示全部）
+    pub kind_filter: Option<ClipKind>,
+    /// 当前固定状态筛选
+    pub pinned_filter: PinnedFilter,
     /// 当前搜索结果
     pub results: Vec<clipboard_domain::ClipRecord>,
     /// 当前批量维护选中的条目标识
@@ -34,6 +38,47 @@ impl LibraryState {
     pub fn set_search_text(&mut self, text: impl Into<String>) -> &str {
         self.search_text = text.into();
         &self.search_text
+    }
+
+    /// 设置内容类型筛选条件
+    ///
+    /// @param kind 目标内容类型，`None` 表示全部类型
+    /// @return 更新后的内容类型筛选
+    pub fn set_kind_filter(&mut self, kind: Option<ClipKind>) -> Option<ClipKind> {
+        self.kind_filter = kind;
+        self.kind_filter
+    }
+
+    /// 设置固定状态筛选条件
+    ///
+    /// @param filter 目标固定状态筛选
+    /// @return 更新后的固定状态筛选
+    pub fn set_pinned_filter(&mut self, filter: PinnedFilter) -> PinnedFilter {
+        self.pinned_filter = filter;
+        self.pinned_filter
+    }
+
+    /// 重置搜索文本与全部筛选条件为默认状态
+    pub fn reset_filters(&mut self) {
+        self.search_text.clear();
+        self.kind_filter = None;
+        self.pinned_filter = PinnedFilter::All;
+    }
+
+    /// 判断当前是否启用了内容类型或固定状态筛选
+    ///
+    /// @return 任一筛选非默认值时返回 `true`
+    pub fn has_active_filters(&self) -> bool {
+        self.kind_filter.is_some() || self.pinned_filter != PinnedFilter::All
+    }
+
+    /// 判断记录是否满足当前内容类型与固定状态筛选条件
+    ///
+    /// @param record 待检查的历史记录
+    /// @return 满足全部已启用筛选条件时返回 `true`
+    pub fn matches_filters(&self, record: &ClipRecord) -> bool {
+        self.kind_filter.is_none_or(|kind| record.kind == kind)
+            && self.pinned_filter.matches(record.pinned)
     }
 
     /// 切换一个历史条目的批量选中状态
@@ -76,31 +121,32 @@ impl LibraryState {
             UiEvent::ClearAllConfirmationRequired => self.clear_all_confirmation_pending = true,
             UiEvent::ClearAllConfirmationCancelled => self.clear_all_confirmation_pending = false,
             UiEvent::ClipboardAdded(record) => {
-                if self.search_text.is_empty() {
+                if self.search_text.is_empty() && self.matches_filters(record) {
                     upsert_recent_record(&mut self.results, record);
                 }
             }
-            UiEvent::ClipboardRestored(record) => {
+            UiEvent::ClipboardRestored(record) | UiEvent::ClipboardUpdated(record) => {
                 if self.search_text.is_empty() {
-                    upsert_recent_record(&mut self.results, record);
-                } else if let Some(existing) =
-                    self.results.iter_mut().find(|item| item.id == record.id)
+                    if self.matches_filters(record) {
+                        upsert_recent_record(&mut self.results, record);
+                    } else {
+                        self.results.retain(|item| item.id != record.id);
+                        self.selected_ids.retain(|value| *value != record.id);
+                    }
+                } else if let Some(index) =
+                    self.results.iter().position(|item| item.id == record.id)
                 {
-                    *existing = record.clone();
+                    if self.matches_filters(record) {
+                        self.results[index] = record.clone();
+                    } else {
+                        self.results.remove(index);
+                        self.selected_ids.retain(|value| *value != record.id);
+                    }
                 }
             }
             UiEvent::ClipboardDeleted { id } => {
                 self.results.retain(|record| record.id != *id);
                 self.selected_ids.retain(|value| value != id);
-            }
-            UiEvent::ClipboardUpdated(record) => {
-                if self.search_text.is_empty() {
-                    upsert_recent_record(&mut self.results, record);
-                } else if let Some(existing) =
-                    self.results.iter_mut().find(|item| item.id == record.id)
-                {
-                    *existing = record.clone();
-                }
             }
             _ => {}
         }
@@ -961,6 +1007,18 @@ pub enum StringKey {
     PasteFailureAutoPasteFailed,
     /// 自动粘贴失败原因：未知原因
     PasteFailureUnknown,
+    /// 筛选器“全部”选项
+    FilterAll,
+    /// 内容类型筛选标签
+    FilterKindLabel,
+    /// 固定状态筛选标签
+    FilterPinnedLabel,
+    /// 仅固定条目筛选选项
+    FilterPinnedOnly,
+    /// 仅非固定条目筛选选项
+    FilterUnpinnedOnly,
+    /// 一键重置搜索与筛选按钮
+    ResetFilters,
     /// 设置页标题：已忽略来源应用
     IgnoredSourceApps,
     /// 设置页空状态：暂无已忽略的来源应用
@@ -1772,6 +1830,18 @@ impl Localizer {
             }
             (Locale::ZhCn, StringKey::PasteFailureUnknown) => "原因不可用",
             (Locale::EnUs, StringKey::PasteFailureUnknown) => "reason unavailable",
+            (Locale::ZhCn, StringKey::FilterAll) => "全部",
+            (Locale::EnUs, StringKey::FilterAll) => "All",
+            (Locale::ZhCn, StringKey::FilterKindLabel) => "类型筛选",
+            (Locale::EnUs, StringKey::FilterKindLabel) => "Content type",
+            (Locale::ZhCn, StringKey::FilterPinnedLabel) => "固定筛选",
+            (Locale::EnUs, StringKey::FilterPinnedLabel) => "Pinned filter",
+            (Locale::ZhCn, StringKey::FilterPinnedOnly) => "仅固定",
+            (Locale::EnUs, StringKey::FilterPinnedOnly) => "Pinned only",
+            (Locale::ZhCn, StringKey::FilterUnpinnedOnly) => "仅非固定",
+            (Locale::EnUs, StringKey::FilterUnpinnedOnly) => "Unpinned only",
+            (Locale::ZhCn, StringKey::ResetFilters) => "重置筛选",
+            (Locale::EnUs, StringKey::ResetFilters) => "Reset filters",
             (Locale::ZhCn, StringKey::IgnoredSourceApps) => "已忽略来源应用",
             (Locale::EnUs, StringKey::IgnoredSourceApps) => "Ignored Source Apps",
             (Locale::ZhCn, StringKey::IgnoredSourceAppsEmpty) => "暂无已忽略的来源应用",
@@ -2588,6 +2658,12 @@ pub enum PointerInput {
     UndoDelete,
     /// 忽略条目的来源应用
     IgnoreSource { index: usize },
+    /// 设置 Library 内容类型筛选
+    SetLibraryKindFilter(Option<ClipKind>),
+    /// 设置 Library 固定状态筛选
+    SetLibraryPinnedFilter(PinnedFilter),
+    /// 重置 Library 搜索与全部筛选条件
+    ResetLibraryFilters,
     /// 点击关闭按钮
     CloseClicked,
 }
@@ -2877,7 +2953,10 @@ impl QuickPickerState {
             PointerInput::UndoDelete => self.undo_delete(),
             PointerInput::ToggleSelection { .. }
             | PointerInput::DeleteSelected
-            | PointerInput::IgnoreSource { .. } => PickerAction::Noop,
+            | PointerInput::IgnoreSource { .. }
+            | PointerInput::SetLibraryKindFilter(_)
+            | PointerInput::SetLibraryPinnedFilter(_)
+            | PointerInput::ResetLibraryFilters => PickerAction::Noop,
             PointerInput::CloseClicked => self.close(),
         }
     }
@@ -5094,6 +5173,77 @@ mod localization_and_preview_tests {
             LibraryRowMetrics::from_font_metrics(-4.0, 20.0).row_height(),
             80.0
         );
+    }
+
+    /// 验证 LibraryState 对类型与固定筛选的默认状态、事件过滤和重置行为
+    #[test]
+    fn library_state_filters_live_events_and_resets_cleanly() {
+        let mut library = LibraryState::default();
+        assert_eq!(library.kind_filter, None);
+        assert_eq!(library.pinned_filter, PinnedFilter::All);
+        assert!(!library.has_active_filters());
+
+        let text_unpinned = ClipRecord {
+            id: 1,
+            kind: ClipKind::Text,
+            preview: "text".into(),
+            plain_text: Some("text".into()),
+            source_app: None,
+            created_at_ms: 100,
+            last_used_at_ms: None,
+            pinned: false,
+            sensitive: SensitiveState::Normal,
+        };
+        let mut html_pinned = text_unpinned.clone();
+        html_pinned.id = 2;
+        html_pinned.kind = ClipKind::Html;
+        html_pinned.pinned = true;
+        html_pinned.created_at_ms = 200;
+
+        library.set_kind_filter(Some(ClipKind::Html));
+        library.set_pinned_filter(PinnedFilter::PinnedOnly);
+        assert!(library.has_active_filters());
+
+        library.apply_event(&UiEvent::ClipboardAdded(text_unpinned.clone()));
+        assert!(library.results.is_empty());
+
+        library.apply_event(&UiEvent::ClipboardAdded(html_pinned.clone()));
+        assert_eq!(library.results, vec![html_pinned.clone()]);
+        library.toggle_selected(html_pinned.id);
+        assert!(library.is_selected(html_pinned.id));
+
+        // 取消固定后条目不再满足 PinnedOnly，应从列表与选中集合中移除
+        let mut html_unpinned = html_pinned;
+        html_unpinned.pinned = false;
+        library.apply_event(&UiEvent::ClipboardUpdated(html_unpinned));
+        assert!(library.results.is_empty());
+        assert!(library.selected_ids.is_empty());
+
+        library.set_search_text("hello");
+        library.reset_filters();
+        assert_eq!(library.search_text, "");
+        assert_eq!(library.kind_filter, None);
+        assert_eq!(library.pinned_filter, PinnedFilter::All);
+        assert!(!library.has_active_filters());
+    }
+
+    /// 验证新增的 Library 筛选与重置文案在中英文环境下均提供本地化文本
+    #[test]
+    fn library_filter_string_keys_are_localized_in_both_locales() {
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+        for key in [
+            StringKey::FilterAll,
+            StringKey::FilterKindLabel,
+            StringKey::FilterPinnedLabel,
+            StringKey::FilterPinnedOnly,
+            StringKey::FilterUnpinnedOnly,
+            StringKey::ResetFilters,
+        ] {
+            assert!(!zh.text(key).is_empty());
+            assert!(!en.text(key).is_empty());
+            assert_ne!(zh.text(key), en.text(key));
+        }
     }
 
     #[test]
