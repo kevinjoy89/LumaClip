@@ -1,6 +1,7 @@
 use super::{
-    ApplicationService, CapabilityStatus, ClipboardObservation, ClipboardObservationPort,
-    ClipboardPort, ClipboardRepresentations, PlatformCapabilities, PortError,
+    ApplicationService, CapabilityStatus, CapabilityUnavailableReason, ClipboardObservation,
+    ClipboardObservationPort, ClipboardPort, ClipboardRepresentations, PlatformCapabilities,
+    PortError,
 };
 use clipboard_domain::{ClipRecord, PasteMode, SensitiveState, UiEvent};
 
@@ -242,10 +243,10 @@ impl FakeWaylandProbe {
         Self {
             environment,
             data_control: CapabilityStatus::Unavailable {
-                reason: "尚未探测 data-control 协议".into(),
+                reason: CapabilityUnavailableReason::WaylandDataControlNotProbed,
             },
             global_shortcuts_portal: CapabilityStatus::Unavailable {
-                reason: "尚未探测 GlobalShortcuts portal".into(),
+                reason: CapabilityUnavailableReason::WaylandGlobalShortcutsNotProbed,
             },
         }
     }
@@ -275,11 +276,11 @@ impl WaylandCapabilityProbe for FakeWaylandProbe {
     }
 
     fn data_control(&self) -> CapabilityStatus {
-        self.data_control.clone()
+        self.data_control
     }
 
     fn global_shortcuts_portal(&self) -> CapabilityStatus {
-        self.global_shortcuts_portal.clone()
+        self.global_shortcuts_portal
     }
 }
 
@@ -335,12 +336,12 @@ pub(crate) fn wayland_data_control_status(
 ) -> CapabilityStatus {
     if !is_wayland {
         return CapabilityStatus::Unavailable {
-            reason: "当前进程不是 Wayland 会话".into(),
+            reason: CapabilityUnavailableReason::WaylandNotWaylandSession,
         };
     }
     if !wl_paste_available || !wl_copy_available {
         return CapabilityStatus::Unavailable {
-            reason: "未找到可用的 wl-paste/wl-copy data-control 边界，保留手动复制路径".into(),
+            reason: CapabilityUnavailableReason::WaylandWlClipboardUnavailable,
         };
     }
     match probe {
@@ -350,10 +351,10 @@ pub(crate) fn wayland_data_control_status(
         }
         #[cfg(any(target_os = "linux", test))]
         WaylandDataControlProbe::ProtocolUnavailable => CapabilityStatus::Unavailable {
-            reason: "compositor 未发布 data-control 协议".into(),
+            reason: CapabilityUnavailableReason::WaylandDataControlProtocolUnavailable,
         },
         WaylandDataControlProbe::ConnectionFailed => CapabilityStatus::Unavailable {
-            reason: "未找到可用的 wl-paste/wl-copy data-control 边界，保留手动复制路径".into(),
+            reason: CapabilityUnavailableReason::WaylandWlClipboardUnavailable,
         },
     }
 }
@@ -479,10 +480,10 @@ impl WaylandCapabilities {
             manual_copy: CapabilityStatus::Available,
             manual_copy_reason,
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "Wayland compositor 安全策略不保证自动粘贴，请手动粘贴".into(),
+                reason: CapabilityUnavailableReason::WaylandAutoPasteUnsupported,
             },
             foreground_window: CapabilityStatus::Unavailable {
-                reason: "Wayland 不提供可靠的原前台窗口恢复接口".into(),
+                reason: CapabilityUnavailableReason::WaylandForegroundRestoreUnsupported,
             },
         }
     }
@@ -585,7 +586,7 @@ impl WaylandCapabilities {
             )
         };
         let global_shortcuts_portal = CapabilityStatus::Unavailable {
-            reason: "Wayland GlobalShortcuts portal 尚未接入，保留手动打开路径".into(),
+            reason: CapabilityUnavailableReason::WaylandGlobalShortcutsNotIntegrated,
         };
         Self::probe(&FakeWaylandProbe {
             environment,
@@ -599,10 +600,10 @@ impl WaylandCapabilities {
     /// @return 应用服务可消费的平台能力快照
     pub fn platform_capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
-            clipboard: self.data_control.clone(),
-            global_hotkey: self.global_shortcuts_portal.clone(),
-            auto_paste: self.auto_paste.clone(),
-            foreground_window: self.foreground_window.clone(),
+            clipboard: self.data_control,
+            global_hotkey: self.global_shortcuts_portal,
+            auto_paste: self.auto_paste,
+            foreground_window: self.foreground_window,
         }
     }
 
@@ -1671,6 +1672,46 @@ pub mod native {
         PORTAL_EVENT_STREAM_FAILURES.swap(0, Ordering::AcqRel)
     }
 
+    /// Wayland GlobalShortcuts host app 注册不可用时的脱敏诊断码
+    pub const PORTAL_DIAGNOSTIC_HOST_APP_REGISTRATION: &str =
+        "hotkey_unavailable: wayland_host_app_registration_unavailable";
+    /// Wayland GlobalShortcuts portal 不可用时的脱敏诊断码
+    pub const PORTAL_DIAGNOSTIC_PORTAL_UNAVAILABLE: &str =
+        "hotkey_unavailable: wayland_portal_unavailable";
+    /// Wayland GlobalShortcuts 会话创建失败时的脱敏诊断码
+    pub const PORTAL_DIAGNOSTIC_SESSION_FAILED: &str =
+        "hotkey_unavailable: wayland_portal_session_failed";
+    /// Wayland GlobalShortcuts 事件流不可用时的脱敏诊断码
+    pub const PORTAL_DIAGNOSTIC_EVENT_STREAM_UNAVAILABLE: &str =
+        "hotkey_unavailable: wayland_portal_event_stream_unavailable";
+    /// Wayland GlobalShortcuts 事件流结束时的脱敏诊断码
+    pub const PORTAL_DIAGNOSTIC_EVENT_STREAM_ENDED: &str =
+        "hotkey_unavailable: wayland_portal_event_stream_ended";
+
+    /// 返回指定界面语言下的 GlobalShortcuts 快捷键默认描述
+    ///
+    /// @param locale 目标界面语言
+    /// @return 不硬编码单一语言的默认快捷键描述
+    pub fn portal_shortcut_description(locale: crate::settings::Locale) -> &'static str {
+        match locale {
+            crate::settings::Locale::ZhCn => "打开流光剪历史",
+            crate::settings::Locale::EnUs => "Open Luma Clip history",
+        }
+    }
+
+    /// 规范化 portal 快捷键描述，空输入回退到英文默认值
+    ///
+    /// @param description 调用方提供的本地化快捷键描述
+    /// @return 非空的快捷键描述文本
+    pub fn normalize_portal_shortcut_description(description: &str) -> String {
+        let trimmed = description.trim();
+        if trimmed.is_empty() {
+            portal_shortcut_description(crate::settings::Locale::EnUs).to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    }
+
     /// 通过 XDG GlobalShortcuts portal 注册 Wayland 快捷键
     ///
     /// 该端口保留 portal 会话和 Activated 事件流，并将按下事件压入宿主轮询队列
@@ -1678,9 +1719,32 @@ pub mod native {
     /// @author LumaClip Contributors
     /// @since 2026-12-23
     #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
-    #[derive(Default)]
     pub struct WaylandPortalGlobalHotkey {
         registered: bool,
+        shortcut_description: String,
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    impl Default for WaylandPortalGlobalHotkey {
+        fn default() -> Self {
+            Self::with_locale(crate::settings::Locale::EnUs)
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+    impl WaylandPortalGlobalHotkey {
+        /// 使用指定界面语言的默认快捷键描述构造 Wayland portal 适配器
+        pub fn with_locale(locale: crate::settings::Locale) -> Self {
+            Self::with_description(portal_shortcut_description(locale))
+        }
+
+        /// 使用调用方提供的本地化快捷键描述构造 Wayland portal 适配器
+        pub fn with_description(description: impl AsRef<str>) -> Self {
+            Self {
+                registered: false,
+                shortcut_description: normalize_portal_shortcut_description(description.as_ref()),
+            }
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
@@ -1690,12 +1754,13 @@ pub mod native {
                 return Ok(());
             }
             let trigger = normalize_portal_shortcut(shortcut)?;
+            let description = self.shortcut_description.clone();
             let (sender, receiver) = sync_channel(1);
             thread::Builder::new()
                 .name("lumaclip-wayland-portal".into())
                 .spawn(move || {
                     // portal 使用 ashpd 的 async-io 运行时，与 gpui 在 Linux 上的 oo7/ashpd 特性保持一致
-                    async_io::block_on(portal_event_loop(trigger, sender));
+                    async_io::block_on(portal_event_loop(trigger, description, sender));
                 })
                 .map_err(|_| {
                     PortError::new(
@@ -1737,26 +1802,31 @@ pub mod native {
     /// 建立 portal 会话并消费 Activated 信号
     ///
     /// @param trigger XDG 规范快捷键
+    /// @param shortcut_description 本地化快捷键描述
     /// @param ready 注册结果发送端
     #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
-    async fn portal_event_loop(trigger: String, ready: SyncSender<Result<(), String>>) {
+    async fn portal_event_loop(
+        trigger: String,
+        shortcut_description: String,
+        ready: SyncSender<Result<(), String>>,
+    ) {
         if let Ok(app_id) = PORTAL_APP_ID.parse::<ashpd::AppID>() {
-            if let Err(error) = ashpd::register_host_app(app_id).await {
-                eprintln!("hotkey_unavailable: Wayland host app 注册不可用：{error}");
+            if ashpd::register_host_app(app_id).await.is_err() {
+                eprintln!("{PORTAL_DIAGNOSTIC_HOST_APP_REGISTRATION}");
             }
         }
         let portal = match GlobalShortcuts::new().await {
             Ok(portal) => portal,
-            Err(error) => {
-                eprintln!("hotkey_unavailable: GlobalShortcuts portal 不可用：{error}");
+            Err(_) => {
+                eprintln!("{PORTAL_DIAGNOSTIC_PORTAL_UNAVAILABLE}");
                 let _ = ready.send(Err("GlobalShortcuts portal 不可用".into()));
                 return;
             }
         };
         let session = match portal.create_session(CreateSessionOptions::default()).await {
             Ok(session) => session,
-            Err(error) => {
-                eprintln!("hotkey_unavailable: 无法创建 GlobalShortcuts 会话：{error}");
+            Err(_) => {
+                eprintln!("{PORTAL_DIAGNOSTIC_SESSION_FAILED}");
                 let _ = ready.send(Err("无法创建 GlobalShortcuts 会话".into()));
                 return;
             }
@@ -1764,8 +1834,10 @@ pub mod native {
         let request = match portal
             .bind_shortcuts(
                 &session,
-                &[NewShortcut::new(PORTAL_SHORTCUT_ID, "打开流光剪历史")
-                    .preferred_trigger(Some(trigger.as_str()))],
+                &[
+                    NewShortcut::new(PORTAL_SHORTCUT_ID, shortcut_description.as_str())
+                        .preferred_trigger(Some(trigger.as_str())),
+                ],
                 None,
                 BindShortcutsOptions::default(),
             )
@@ -1802,7 +1874,7 @@ pub mod native {
                 Ok(activated) => activated,
                 Err(_) => {
                     PORTAL_EVENT_STREAM_FAILURES.fetch_add(1, Ordering::AcqRel);
-                    eprintln!("hotkey_unavailable: Wayland GlobalShortcuts 事件流不可用，将重试");
+                    eprintln!("{PORTAL_DIAGNOSTIC_EVENT_STREAM_UNAVAILABLE}");
                     async_io::Timer::after(Duration::from_secs(1)).await;
                     continue;
                 }
@@ -1813,7 +1885,7 @@ pub mod native {
                 }
             }
             PORTAL_EVENT_STREAM_FAILURES.fetch_add(1, Ordering::AcqRel);
-            eprintln!("Wayland GlobalShortcuts 事件流已结束，将重试");
+            eprintln!("{PORTAL_DIAGNOSTIC_EVENT_STREAM_ENDED}");
             async_io::Timer::after(Duration::from_millis(250)).await;
         }
     }
@@ -1871,7 +1943,7 @@ mod tests {
     fn kde_without_data_control_exposes_manual_copy_reason() {
         let probe = FakeWaylandProbe::kde()
             .with_data_control(CapabilityStatus::Unavailable {
-                reason: "compositor 未发布 data-control 协议".into(),
+                reason: CapabilityUnavailableReason::WaylandDataControlProtocolUnavailable,
             })
             .with_global_shortcuts_portal(CapabilityStatus::Available);
 
@@ -1882,7 +1954,7 @@ mod tests {
         assert_eq!(
             capabilities.data_control,
             CapabilityStatus::Unavailable {
-                reason: "compositor 未发布 data-control 协议".into(),
+                reason: CapabilityUnavailableReason::WaylandDataControlProtocolUnavailable,
             }
         );
         assert_eq!(capabilities.manual_copy, CapabilityStatus::Available);
@@ -1890,7 +1962,7 @@ mod tests {
         assert_eq!(
             capabilities.platform_capabilities().clipboard,
             CapabilityStatus::Unavailable {
-                reason: "compositor 未发布 data-control 协议".into(),
+                reason: CapabilityUnavailableReason::WaylandDataControlProtocolUnavailable,
             }
         );
     }
@@ -1901,7 +1973,7 @@ mod tests {
         let probe = FakeWaylandProbe::hyprland()
             .with_data_control(CapabilityStatus::Available)
             .with_global_shortcuts_portal(CapabilityStatus::Unavailable {
-                reason: "GlobalShortcuts portal 不可用".into(),
+                reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
             });
 
         let capabilities = WaylandCapabilities::probe(&probe);
@@ -1912,13 +1984,13 @@ mod tests {
         assert_eq!(
             capabilities.global_shortcuts_portal,
             CapabilityStatus::Unavailable {
-                reason: "GlobalShortcuts portal 不可用".into(),
+                reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
             }
         );
         assert_eq!(
             capabilities.platform_capabilities().global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "GlobalShortcuts portal 不可用".into(),
+                reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
             }
         );
         assert!(!capabilities.is_manual_copy_only());
@@ -2006,7 +2078,7 @@ mod tests {
         assert_eq!(
             missing_tools.data_control,
             CapabilityStatus::Unavailable {
-                reason: "未找到可用的 wl-paste/wl-copy data-control 边界，保留手动复制路径".into(),
+                reason: CapabilityUnavailableReason::WaylandWlClipboardUnavailable,
             }
         );
         assert!(missing_tools.is_manual_copy_only());
@@ -2019,7 +2091,7 @@ mod tests {
         assert_eq!(
             missing_protocol.data_control,
             CapabilityStatus::Unavailable {
-                reason: "compositor 未发布 data-control 协议".into(),
+                reason: CapabilityUnavailableReason::WaylandDataControlProtocolUnavailable,
             }
         );
     }
@@ -2035,10 +2107,43 @@ mod tests {
         assert_eq!(
             capabilities.data_control,
             CapabilityStatus::Unavailable {
-                reason: "当前进程不是 Wayland 会话".into(),
+                reason: CapabilityUnavailableReason::WaylandNotWaylandSession,
             }
         );
         assert_eq!(capabilities.compositor, WaylandCompositor::Unknown);
+    }
+
+    /// portal 诊断码必须脱敏且快捷键描述支持双语资源
+    #[test]
+    fn portal_diagnostics_are_redacted_and_description_is_localizable() {
+        for code in [
+            native::PORTAL_DIAGNOSTIC_HOST_APP_REGISTRATION,
+            native::PORTAL_DIAGNOSTIC_PORTAL_UNAVAILABLE,
+            native::PORTAL_DIAGNOSTIC_SESSION_FAILED,
+            native::PORTAL_DIAGNOSTIC_EVENT_STREAM_UNAVAILABLE,
+            native::PORTAL_DIAGNOSTIC_EVENT_STREAM_ENDED,
+        ] {
+            assert!(code.starts_with("hotkey_unavailable: wayland_"));
+            assert!(!code.contains('/'));
+            assert!(!code.contains('{'));
+            assert!(code.is_ascii());
+        }
+        assert_eq!(
+            native::portal_shortcut_description(crate::settings::Locale::EnUs),
+            "Open Luma Clip history"
+        );
+        assert_eq!(
+            native::portal_shortcut_description(crate::settings::Locale::ZhCn),
+            "打开流光剪历史"
+        );
+        assert_eq!(
+            native::normalize_portal_shortcut_description("   "),
+            "Open Luma Clip history"
+        );
+        assert_eq!(
+            native::normalize_portal_shortcut_description("Open Clipboard"),
+            "Open Clipboard"
+        );
     }
 
     /// 瞬时探测失败后重新探测成功时，恢复后的新内容应能正常采集

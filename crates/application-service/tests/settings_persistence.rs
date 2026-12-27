@@ -13,7 +13,9 @@ use lumaclip_application::fakes::{
     FakeGlobalHotkey, FakeHistory,
 };
 use lumaclip_application::settings::{AppSettings, Locale, SettingsStore, ThemeMode};
-use lumaclip_application::{ApplicationService, ClipboardObservation, PortError};
+use lumaclip_application::{
+    ApplicationService, CapabilityUnavailableReason, ClipboardObservation, PortError,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -196,7 +198,10 @@ fn persisted_invalid_hotkey_can_be_replaced_after_startup_failure() {
         FakeClipboard::default(),
         FakeForeground::default(),
         FakeAutoPaste::default(),
-        FakeCapabilities::degraded("global_hotkey", "上次启动注册失败"),
+        FakeCapabilities::degraded(
+            "global_hotkey",
+            CapabilityUnavailableReason::HotkeyUnavailable,
+        ),
     )
     .with_settings(store.clone())
     .with_hotkey(hotkey);

@@ -2,7 +2,9 @@ use clipboard_domain::{
     ClipKind, ClipRecord, ErrorCode, PasteFailureReason, PasteMode, SearchPage, SensitiveState,
     UiEvent,
 };
-use lumaclip_application::{ClipboardRepresentation, ClipboardRepresentations};
+use lumaclip_application::{
+    CapabilityUnavailableReason, ClipboardRepresentation, ClipboardRepresentations,
+};
 use std::cmp::Ordering;
 
 /// Library 页面共享的搜索、列表和清空确认状态
@@ -970,6 +972,134 @@ pub enum StringKey {
     UnignoreSourceApp,
     /// 设置页提示：开始输入要忽略的来源应用
     IgnoredSourceAppInputPrompt,
+    /// Wayland GlobalShortcuts 历史打开快捷键描述
+    OpenHistoryShortcutDescription,
+    /// 能力不可用原因：全局快捷键尚未注册
+    CapabilityHotkeyNotRegistered,
+    /// 能力不可用原因：全局快捷键冲突
+    CapabilityHotkeyConflict,
+    /// 能力不可用原因：全局快捷键不可用
+    CapabilityHotkeyUnavailable,
+    /// 能力不可用原因：平台未接入剪切板边界
+    CapabilityClipboardBoundaryNotConnected,
+    /// 能力不可用原因：平台未接入全局快捷键边界
+    CapabilityGlobalHotkeyBoundaryNotConnected,
+    /// 能力不可用原因：平台未接入自动粘贴边界
+    CapabilityAutoPasteBoundaryNotConnected,
+    /// 能力不可用原因：平台未接入前台窗口边界
+    CapabilityForegroundWindowBoundaryNotConnected,
+    /// 能力不可用原因：由宿主单独探测
+    CapabilityHostProbedSeparately,
+    /// 能力不可用原因：macOS 剪切板后台探测中
+    CapabilityMacosClipboardProbing,
+    /// 能力不可用原因：macOS 辅助功能后台探测中
+    CapabilityMacosAccessibilityProbing,
+    /// 能力不可用原因：macOS 自动粘贴后台探测中
+    CapabilityMacosAutoPasteProbing,
+    /// 能力不可用原因：macOS 来源应用后台探测中
+    CapabilityMacosSourceAppProbing,
+    /// 能力不可用原因：macOS 前台窗口后台探测中
+    CapabilityMacosForegroundWindowProbing,
+    /// 能力不可用原因：缺少 macOS Accessibility 权限
+    CapabilityMacosAccessibilityRequired,
+    /// 能力不可用原因：无法确认 macOS Accessibility 权限
+    CapabilityMacosAccessibilityUnverifiable,
+    /// 能力不可用原因：macOS Accessibility 状态不可用
+    CapabilityMacosAccessibilityUnavailable,
+    /// 能力不可用原因：NSPasteboard 不可用
+    CapabilityMacosPasteboardUnavailable,
+    /// 能力不可用原因：NSPasteboard 不可用仅保留纯文本写回
+    CapabilityMacosPasteboardFallbackPlainTextOnly,
+    /// 能力不可用原因：NSPasteboard 不可用且外部命令待探测
+    CapabilityMacosPasteboardProbingInBackground,
+    /// 能力不可用原因：缺少 macOS 剪切板边界
+    CapabilityMacosNoClipboardBoundary,
+    /// 能力不可用原因：自动粘贴需要 Accessibility 授权
+    CapabilityMacosAutoPasteRequiresAccessibility,
+    /// 能力不可用原因：缺少 osascript
+    CapabilityMacosAutoPasteOsascriptUnavailable,
+    /// 能力不可用原因：System Events 自动化不可用
+    CapabilityMacosAutoPasteSystemEventsUnavailable,
+    /// 能力不可用原因：macOS 自动化能力待后台探测
+    CapabilityMacosAutoPasteProbingInBackground,
+    /// 能力不可用原因：macOS 自动粘贴能力不可用
+    CapabilityMacosAutoPasteUnavailable,
+    /// 能力不可用原因：macOS 来源应用信息不可用
+    CapabilityMacosSourceAppUnavailable,
+    /// 能力不可用原因：NSWorkspace 未返回前台应用
+    CapabilityMacosForegroundAppUnavailable,
+    /// 能力不可用原因：macOS 剪切板 helper 不可用
+    CapabilityMacosClipboardHelperUnavailable,
+    /// 能力不可用原因：macOS 剪切板 helper 超时
+    CapabilityMacosClipboardHelperTimedOut,
+    /// 能力不可用原因：macOS 剪切板 helper 协议错误
+    CapabilityMacosClipboardHelperProtocolError,
+    /// 能力不可用原因：macOS 剪切板 helper 进程失败
+    CapabilityMacosClipboardHelperProcessFailed,
+    /// 能力不可用原因：macOS 剪切板 helper 隔离当前版本
+    CapabilityMacosClipboardHelperQuarantined,
+    /// 能力不可用原因：macOS 剪切板不可用
+    CapabilityMacosClipboardUnavailable,
+    /// 能力不可用原因：macOS 剪切板读取失败
+    CapabilityMacosClipboardReadFailed,
+    /// 能力不可用原因：macOS 剪切板写入失败
+    CapabilityMacosClipboardWriteFailed,
+    /// 能力不可用原因：macOS 剪切板写回结果未知
+    CapabilityMacosClipboardWriteOutcomeUnknown,
+    /// 能力不可用原因：macOS 剪切板对象超限
+    CapabilityMacosClipboardSizeLimitExceeded,
+    /// 能力不可用原因：macOS 剪切板元数据超限
+    CapabilityMacosClipboardMetadataLimitExceeded,
+    /// 能力不可用原因：macOS 剪切板条目数超限
+    CapabilityMacosClipboardItemLimitExceeded,
+    /// 能力不可用原因：macOS 剪切板类型数超限
+    CapabilityMacosClipboardTypeLimitExceeded,
+    /// 能力不可用原因：macOS 热键端口未接入消息循环
+    CapabilityMacosHotkeyLoopNotConnected,
+    /// 能力不可用原因：缺少 powershell.exe
+    CapabilityWindowsPowerShellUnavailable,
+    /// 能力不可用原因：Windows 热键端口未接入消息循环
+    CapabilityWindowsHotkeyLoopNotConnected,
+    /// 能力不可用原因：缺少 X11 DISPLAY
+    CapabilityX11DisplayUnavailable,
+    /// 能力不可用原因：仅找到 xsel 缺少 xclip
+    CapabilityX11XselOnlyMissingXclip,
+    /// 能力不可用原因：缺少 xclip 或 xsel
+    CapabilityX11ClipboardCommandUnavailable,
+    /// 能力不可用原因：缺少 xdotool
+    CapabilityX11XdotoolUnavailable,
+    /// 能力不可用原因：X11 热键端口未接入消息循环
+    CapabilityX11HotkeyLoopNotConnected,
+    /// 能力不可用原因：不是 Wayland 会话
+    CapabilityWaylandNotWaylandSession,
+    /// 能力不可用原因：尚未探测 data-control
+    CapabilityWaylandDataControlNotProbed,
+    /// 能力不可用原因：compositor 未发布 data-control
+    CapabilityWaylandDataControlProtocolUnavailable,
+    /// 能力不可用原因：缺少 wl-paste/wl-copy
+    CapabilityWaylandWlClipboardUnavailable,
+    /// 能力不可用原因：尚未探测 GlobalShortcuts portal
+    CapabilityWaylandGlobalShortcutsNotProbed,
+    /// 能力不可用原因：GlobalShortcuts portal 尚未接入
+    CapabilityWaylandGlobalShortcutsNotIntegrated,
+    /// 能力不可用原因：GlobalShortcuts portal 不可用
+    CapabilityWaylandGlobalShortcutsUnavailable,
+    /// 能力不可用原因：Wayland 不保证自动粘贴
+    CapabilityWaylandAutoPasteUnsupported,
+    /// 能力不可用原因：Wayland 不提供可靠前台窗口恢复
+    CapabilityWaylandForegroundRestoreUnsupported,
+    /// 能力不可用原因：剪切板权限不可用
+    CapabilityClipboardPermissionUnavailable,
+    /// 能力不可用原因：自动粘贴权限不可用
+    CapabilityAutoPastePermissionUnavailable,
+    /// 能力不可用原因：前台恢复不可用
+    CapabilityForegroundRestoreUnavailable,
+    /// 能力不可用原因：来源应用信息不可用
+    CapabilitySourceAppUnavailable,
+    /// 能力不可用原因：窗口属性不可见
+    CapabilityWindowPropertiesUnavailable,
+    /// 能力不可用原因：未知原因
+    CapabilityUnknown,
 }
 
 /// 本地化文本访问器
@@ -1593,6 +1723,370 @@ impl Localizer {
             (Locale::EnUs, StringKey::IgnoredSourceAppInputPrompt) => {
                 "Enter a source app name or path and press Enter to add"
             }
+            (Locale::ZhCn, StringKey::OpenHistoryShortcutDescription) => "打开流光剪历史",
+            (Locale::EnUs, StringKey::OpenHistoryShortcutDescription) => "Open Luma Clip history",
+            (Locale::ZhCn, StringKey::CapabilityHotkeyNotRegistered) => "全局快捷键尚未注册",
+            (Locale::EnUs, StringKey::CapabilityHotkeyNotRegistered) => {
+                "The global shortcut is not registered yet"
+            }
+            (Locale::ZhCn, StringKey::CapabilityHotkeyConflict) => "快捷键已被其他应用占用",
+            (Locale::EnUs, StringKey::CapabilityHotkeyConflict) => {
+                "The global shortcut is already in use"
+            }
+            (Locale::ZhCn, StringKey::CapabilityHotkeyUnavailable) => "全局快捷键暂时不可用",
+            (Locale::EnUs, StringKey::CapabilityHotkeyUnavailable) => {
+                "Global shortcuts are temporarily unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityClipboardBoundaryNotConnected) => {
+                "当前平台未接入剪切板边界"
+            }
+            (Locale::EnUs, StringKey::CapabilityClipboardBoundaryNotConnected) => {
+                "The clipboard interface is not connected on this platform"
+            }
+            (Locale::ZhCn, StringKey::CapabilityGlobalHotkeyBoundaryNotConnected) => {
+                "当前平台未接入全局快捷键边界"
+            }
+            (Locale::EnUs, StringKey::CapabilityGlobalHotkeyBoundaryNotConnected) => {
+                "The global shortcut interface is not connected on this platform"
+            }
+            (Locale::ZhCn, StringKey::CapabilityAutoPasteBoundaryNotConnected) => {
+                "当前平台未接入自动粘贴边界"
+            }
+            (Locale::EnUs, StringKey::CapabilityAutoPasteBoundaryNotConnected) => {
+                "The automatic paste interface is not connected on this platform"
+            }
+            (Locale::ZhCn, StringKey::CapabilityForegroundWindowBoundaryNotConnected) => {
+                "当前平台未接入前台窗口边界"
+            }
+            (Locale::EnUs, StringKey::CapabilityForegroundWindowBoundaryNotConnected) => {
+                "The foreground window interface is not connected on this platform"
+            }
+            (Locale::ZhCn, StringKey::CapabilityHostProbedSeparately) => "该能力由宿主应用单独探测",
+            (Locale::EnUs, StringKey::CapabilityHostProbedSeparately) => {
+                "This capability is probed separately by the host app"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardProbing) => {
+                "macOS 剪切板能力正在后台探测"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardProbing) => {
+                "macOS clipboard capability is being probed in the background"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAccessibilityProbing) => {
+                "macOS Accessibility 授权状态正在后台探测"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAccessibilityProbing) => {
+                "macOS Accessibility permission is being probed in the background"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAutoPasteProbing) => {
+                "macOS 自动粘贴能力正在后台探测"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAutoPasteProbing) => {
+                "macOS automatic paste capability is being probed in the background"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosSourceAppProbing) => {
+                "macOS 来源应用能力正在后台探测"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosSourceAppProbing) => {
+                "macOS source app capability is being probed in the background"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosForegroundWindowProbing) => {
+                "macOS 原前台窗口能力正在后台探测"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosForegroundWindowProbing) => {
+                "macOS foreground window capability is being probed in the background"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAccessibilityRequired) => {
+                "未获得 macOS Accessibility 辅助功能权限"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAccessibilityRequired) => {
+                "Accessibility permission is required"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAccessibilityUnverifiable) => {
+                "当前构建无法独立确认 macOS Accessibility 授权"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAccessibilityUnverifiable) => {
+                "This build cannot verify Accessibility permission"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAccessibilityUnavailable) => {
+                "macOS Accessibility 授权状态当前不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAccessibilityUnavailable) => {
+                "macOS Accessibility permission status is currently unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosPasteboardUnavailable) => {
+                "当前会话无法访问 NSPasteboard"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosPasteboardUnavailable) => {
+                "NSPasteboard is unavailable in the current session"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosPasteboardFallbackPlainTextOnly) => {
+                "AppKit NSPasteboard 不可用，无法安全读取剪切板敏感声明；pbpaste/pbcopy 仅保留纯文本写回"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosPasteboardFallbackPlainTextOnly) => {
+                "AppKit NSPasteboard is unavailable; clipboard sensitivity markers cannot be read safely and pbpaste/pbcopy only support plain-text writeback"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosPasteboardProbingInBackground) => {
+                "AppKit NSPasteboard 不可用；外部命令能力由后台能力探测线程确认"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosPasteboardProbingInBackground) => {
+                "AppKit NSPasteboard is unavailable; command fallback capabilities are being probed in the background"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosNoClipboardBoundary) => {
+                "未找到可用的 NSPasteboard、pbpaste 或 pbcopy 剪切板边界"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosNoClipboardBoundary) => {
+                "No usable macOS clipboard interface is available"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAutoPasteRequiresAccessibility) => {
+                "自动粘贴需要可独立确认的 macOS Accessibility 授权"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAutoPasteRequiresAccessibility) => {
+                "Automatic paste requires Accessibility permission"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAutoPasteOsascriptUnavailable) => {
+                "未找到 osascript 自动粘贴边界"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAutoPasteOsascriptUnavailable) => {
+                "The osascript automatic paste helper is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAutoPasteSystemEventsUnavailable) => {
+                "System Events 自动化查询不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAutoPasteSystemEventsUnavailable) => {
+                "System Events automation is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAutoPasteProbingInBackground) => {
+                "macOS 自动化能力由后台能力探测线程确认"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAutoPasteProbingInBackground) => {
+                "macOS automation capability is being probed in the background"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosAutoPasteUnavailable) => {
+                "macOS 自动粘贴能力当前不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosAutoPasteUnavailable) => {
+                "macOS automatic paste capability is currently unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosSourceAppUnavailable) => {
+                "macOS 来源应用信息当前不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosSourceAppUnavailable) => {
+                "macOS source app information is currently unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosForegroundAppUnavailable) => {
+                "NSWorkspace 未返回当前前台应用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosForegroundAppUnavailable) => {
+                "macOS did not return the current foreground application"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardHelperUnavailable) => {
+                "macOS 剪切板 helper 不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardHelperUnavailable) => {
+                "The macOS clipboard helper is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardHelperTimedOut) => {
+                "macOS 剪切板 helper 请求超时"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardHelperTimedOut) => {
+                "The macOS clipboard helper request timed out"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardHelperProtocolError) => {
+                "macOS 剪切板 helper 响应无效"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardHelperProtocolError) => {
+                "The macOS clipboard helper returned an invalid response"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardHelperProcessFailed) => {
+                "macOS 剪切板 helper 进程不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardHelperProcessFailed) => {
+                "The macOS clipboard helper process is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardHelperQuarantined) => {
+                "当前变化版本读取失败，等待下一次剪切板变化"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardHelperQuarantined) => {
+                "Reading the current clipboard revision failed; waiting for the next change"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardUnavailable) => {
+                "macOS 剪切板当前不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardUnavailable) => {
+                "The macOS clipboard is currently unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardReadFailed) => {
+                "无法读取 macOS 剪切板"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardReadFailed) => {
+                "Unable to read the macOS clipboard"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardWriteFailed) => {
+                "无法写入 macOS 剪切板"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardWriteFailed) => {
+                "Unable to write to the macOS clipboard"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardWriteOutcomeUnknown) => {
+                "无法确认 macOS 剪切板写回结果"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardWriteOutcomeUnknown) => {
+                "Unable to confirm the macOS clipboard writeback result"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardSizeLimitExceeded) => {
+                "剪切板对象超过单项大小限制"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardSizeLimitExceeded) => {
+                "The clipboard item exceeds the per-item size limit"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardMetadataLimitExceeded) => {
+                "剪切板元数据超过大小限制"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardMetadataLimitExceeded) => {
+                "Clipboard metadata exceeds the size limit"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardItemLimitExceeded) => {
+                "剪切板条目数量超过限制"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardItemLimitExceeded) => {
+                "The clipboard item count exceeds the limit"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosClipboardTypeLimitExceeded) => {
+                "剪切板类型数量超过限制"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosClipboardTypeLimitExceeded) => {
+                "The clipboard type count exceeds the limit"
+            }
+            (Locale::ZhCn, StringKey::CapabilityMacosHotkeyLoopNotConnected) => {
+                "macOS 原生热键端口等待宿主消息循环接入"
+            }
+            (Locale::EnUs, StringKey::CapabilityMacosHotkeyLoopNotConnected) => {
+                "The macOS global shortcut service is not connected"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWindowsPowerShellUnavailable) => {
+                "未找到 powershell.exe 系统边界"
+            }
+            (Locale::EnUs, StringKey::CapabilityWindowsPowerShellUnavailable) => {
+                "PowerShell is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWindowsHotkeyLoopNotConnected) => {
+                "Windows 原生热键端口等待宿主消息循环接入"
+            }
+            (Locale::EnUs, StringKey::CapabilityWindowsHotkeyLoopNotConnected) => {
+                "The Windows global shortcut service is not connected"
+            }
+            (Locale::ZhCn, StringKey::CapabilityX11DisplayUnavailable) => {
+                "当前进程没有可用的 X11 DISPLAY"
+            }
+            (Locale::EnUs, StringKey::CapabilityX11DisplayUnavailable) => {
+                "X11 DISPLAY is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityX11XselOnlyMissingXclip) => {
+                "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip"
+            }
+            (Locale::EnUs, StringKey::CapabilityX11XselOnlyMissingXclip) => {
+                "Only xsel is available; xclip is required to check X11 sensitivity markers"
+            }
+            (Locale::ZhCn, StringKey::CapabilityX11ClipboardCommandUnavailable) => {
+                "未找到 xclip 或 xsel 剪切板命令"
+            }
+            (Locale::EnUs, StringKey::CapabilityX11ClipboardCommandUnavailable) => {
+                "xclip or xsel is required for clipboard access"
+            }
+            (Locale::ZhCn, StringKey::CapabilityX11XdotoolUnavailable) => {
+                "未找到 xdotool，窗口恢复和自动粘贴不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityX11XdotoolUnavailable) => {
+                "xdotool is required for window restore and automatic paste"
+            }
+            (Locale::ZhCn, StringKey::CapabilityX11HotkeyLoopNotConnected) => {
+                "X11 原生热键端口等待宿主消息循环接入"
+            }
+            (Locale::EnUs, StringKey::CapabilityX11HotkeyLoopNotConnected) => {
+                "The X11 global shortcut service is not connected"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandNotWaylandSession) => {
+                "当前进程不是 Wayland 会话"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandNotWaylandSession) => {
+                "This process is not running in a Wayland session"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandDataControlNotProbed) => {
+                "尚未探测 data-control 协议"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandDataControlNotProbed) => {
+                "The Wayland data-control protocol has not been probed yet"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandDataControlProtocolUnavailable) => {
+                "compositor 未发布 data-control 协议"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandDataControlProtocolUnavailable) => {
+                "The Wayland data-control protocol is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandWlClipboardUnavailable) => {
+                "未找到可用的 wl-paste/wl-copy data-control 边界，保留手动复制路径"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandWlClipboardUnavailable) => {
+                "The wl-paste/wl-copy clipboard interface is unavailable. Copy manually"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandGlobalShortcutsNotProbed) => {
+                "尚未探测 GlobalShortcuts portal"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandGlobalShortcutsNotProbed) => {
+                "The Wayland GlobalShortcuts portal has not been probed yet"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandGlobalShortcutsNotIntegrated) => {
+                "Wayland GlobalShortcuts portal 尚未接入，保留手动打开路径"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandGlobalShortcutsNotIntegrated) => {
+                "The Wayland GlobalShortcuts portal is not connected yet. Open history manually"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandGlobalShortcutsUnavailable) => {
+                "GlobalShortcuts portal 不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandGlobalShortcutsUnavailable) => {
+                "The Wayland GlobalShortcuts portal is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandAutoPasteUnsupported) => {
+                "Wayland compositor 安全策略不保证自动粘贴，请手动粘贴"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandAutoPasteUnsupported) => {
+                "The Wayland compositor does not guarantee automatic paste. Paste manually"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWaylandForegroundRestoreUnsupported) => {
+                "Wayland 不提供可靠的原前台窗口恢复接口"
+            }
+            (Locale::EnUs, StringKey::CapabilityWaylandForegroundRestoreUnsupported) => {
+                "Wayland does not provide reliable foreground window restoration"
+            }
+            (Locale::ZhCn, StringKey::CapabilityClipboardPermissionUnavailable) => {
+                "剪切板权限不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityClipboardPermissionUnavailable) => {
+                "Clipboard permission is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityAutoPastePermissionUnavailable) => {
+                "自动粘贴权限不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityAutoPastePermissionUnavailable) => {
+                "Automatic paste permission is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityForegroundRestoreUnavailable) => {
+                "前台窗口恢复不可用"
+            }
+            (Locale::EnUs, StringKey::CapabilityForegroundRestoreUnavailable) => {
+                "Foreground window restoration is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilitySourceAppUnavailable) => "来源应用信息不可用",
+            (Locale::EnUs, StringKey::CapabilitySourceAppUnavailable) => {
+                "Source application information is unavailable"
+            }
+            (Locale::ZhCn, StringKey::CapabilityWindowPropertiesUnavailable) => "窗口属性不可见",
+            (Locale::EnUs, StringKey::CapabilityWindowPropertiesUnavailable) => {
+                "The window properties are not visible"
+            }
+            (Locale::ZhCn, StringKey::CapabilityUnknown) => "原因不可用",
+            (Locale::EnUs, StringKey::CapabilityUnknown) => "reason unavailable",
         }
     }
 
@@ -1627,6 +2121,14 @@ impl Localizer {
     /// 返回指定自动粘贴失败原因的本地化文案
     pub fn paste_failure_message(self, reason: PasteFailureReason) -> &'static str {
         self.text(paste_failure_reason_key(reason))
+    }
+
+    /// 返回指定能力不可用原因的本地化文案
+    pub fn capability_unavailable_message(
+        self,
+        reason: CapabilityUnavailableReason,
+    ) -> &'static str {
+        self.text(capability_unavailable_reason_key(reason))
     }
 
     /// 使用数量填充本地化模板
@@ -3088,233 +3590,205 @@ pub(crate) fn stable_error_code(code: &str) -> Option<&str> {
         .then_some(trimmed)
 }
 
-/// 将平台返回的能力不可用原因转换为当前界面语言文案
-///
-/// 已知的平台中文原因与稳定错误代码会映射为当前语言的可读文案；
-/// 未知或不可信原因只返回有界且本地化的通用说明，不会回显原文或反解析已格式化模板
-///
-/// @param locale 当前界面语言
-/// @param reason 平台返回的原始原因
-/// @return 面向用户的本地化原因
-pub fn localized_unavailable_reason(locale: Locale, reason: &str) -> String {
-    let trimmed = reason.trim();
-    match locale {
-        Locale::ZhCn => {
-            if let Some(code) = ErrorCode::from_known_code(trimmed) {
-                return Localizer::new(Locale::ZhCn).error_message(code).to_owned();
-            }
-            if !trimmed.is_ascii() && known_unavailable_reason_en(trimmed).is_some() {
-                return trimmed.to_owned();
-            }
-            unavailable_reason_fallback(locale).to_owned()
-        }
-        Locale::EnUs => {
-            if let Some(message) = known_unavailable_reason_en(trimmed) {
-                return message.to_owned();
-            }
-            if let Some(code) = ErrorCode::from_known_code(trimmed) {
-                return Localizer::new(Locale::EnUs).error_message(code).to_owned();
-            }
-            unavailable_reason_fallback(locale).to_owned()
-        }
-    }
-}
-
-/// 返回未知或不可信原因的有界本地化通用说明
-///
-/// @param locale 当前界面语言
-/// @return 不包含原始输入的通用原因文案
-fn unavailable_reason_fallback(locale: Locale) -> &'static str {
-    match locale {
-        Locale::ZhCn => "原因不可用",
-        Locale::EnUs => "reason unavailable",
-    }
-}
-
-/// 将已知的平台中文不可用原因映射为稳定英文文案
-///
-/// @param reason 平台返回的原始原因
-/// @return 已知原因返回英文文案，否则返回 `None`
-fn known_unavailable_reason_en(reason: &str) -> Option<&'static str> {
+/// 将强类型能力不可用原因映射为可翻译资源键
+fn capability_unavailable_reason_key(reason: CapabilityUnavailableReason) -> StringKey {
     match reason {
-        "未获得 macOS Accessibility 辅助功能权限" => {
-            Some("Accessibility permission is required")
+        CapabilityUnavailableReason::HotkeyNotRegistered => {
+            StringKey::CapabilityHotkeyNotRegistered
         }
-        "当前构建无法独立确认 macOS Accessibility 授权" => {
-            Some("This build cannot verify Accessibility permission")
+        CapabilityUnavailableReason::HotkeyConflict => StringKey::CapabilityHotkeyConflict,
+        CapabilityUnavailableReason::HotkeyUnavailable => StringKey::CapabilityHotkeyUnavailable,
+        CapabilityUnavailableReason::ClipboardBoundaryNotConnected => {
+            StringKey::CapabilityClipboardBoundaryNotConnected
         }
-        "当前会话无法访问 NSPasteboard" => {
-            Some("NSPasteboard is unavailable in the current session")
+        CapabilityUnavailableReason::GlobalHotkeyBoundaryNotConnected => {
+            StringKey::CapabilityGlobalHotkeyBoundaryNotConnected
         }
-        "自动粘贴需要可独立确认的 macOS Accessibility 授权" => {
-            Some("Automatic paste requires Accessibility permission")
+        CapabilityUnavailableReason::AutoPasteBoundaryNotConnected => {
+            StringKey::CapabilityAutoPasteBoundaryNotConnected
         }
-        "需要在系统设置中允许辅助功能" => {
-            Some("Allow Accessibility access in System Settings")
+        CapabilityUnavailableReason::ForegroundWindowBoundaryNotConnected => {
+            StringKey::CapabilityForegroundWindowBoundaryNotConnected
         }
-        "自动粘贴权限不可用" => Some("Automatic paste permission is unavailable"),
-        "权限不足" => Some("Permission is insufficient"),
-        "未找到 osascript 自动粘贴边界" => {
-            Some("The osascript automatic paste helper is unavailable")
+        CapabilityUnavailableReason::HostProbedSeparately => {
+            StringKey::CapabilityHostProbedSeparately
         }
-        "AppKit NSPasteboard 不可用，无法安全读取剪切板敏感声明；pbpaste/pbcopy 仅保留纯文本写回" => {
-            Some(
-                "AppKit NSPasteboard is unavailable; clipboard sensitivity markers cannot be read safely and pbpaste/pbcopy only support plain-text writeback",
-            )
+        CapabilityUnavailableReason::MacosClipboardProbing => {
+            StringKey::CapabilityMacosClipboardProbing
         }
-        "System Events 自动化查询不可用" => Some("System Events automation is unavailable"),
-        "NSWorkspace 未返回当前前台应用" => {
-            Some("macOS did not return the current foreground application")
+        CapabilityUnavailableReason::MacosAccessibilityProbing => {
+            StringKey::CapabilityMacosAccessibilityProbing
         }
-        "未找到可用的 NSPasteboard、pbpaste 或 pbcopy 剪切板边界" => {
-            Some("No usable macOS clipboard interface is available")
+        CapabilityUnavailableReason::MacosAutoPasteProbing => {
+            StringKey::CapabilityMacosAutoPasteProbing
         }
-        "NSPasteboard generalPasteboard 在当前桌面会话不可用" => {
-            Some("NSPasteboard is unavailable in the current desktop session")
+        CapabilityUnavailableReason::MacosSourceAppProbing => {
+            StringKey::CapabilityMacosSourceAppProbing
         }
-        "未找到 powershell.exe 系统边界" => Some("PowerShell is unavailable"),
-        "Windows 原生热键端口等待宿主消息循环接入" => {
-            Some("The Windows global shortcut service is not connected")
+        CapabilityUnavailableReason::MacosForegroundWindowProbing => {
+            StringKey::CapabilityMacosForegroundWindowProbing
         }
-        "macOS 原生热键端口等待宿主消息循环接入" => {
-            Some("The macOS global shortcut service is not connected")
+        CapabilityUnavailableReason::MacosAccessibilityRequired => {
+            StringKey::CapabilityMacosAccessibilityRequired
         }
-        "PowerShell 未返回当前 Windows 前台窗口" => {
-            Some("PowerShell did not return the current foreground window")
+        CapabilityUnavailableReason::MacosAccessibilityUnverifiable => {
+            StringKey::CapabilityMacosAccessibilityUnverifiable
         }
-        "没有可恢复的 Windows 前台窗口" => {
-            Some("There is no previous Windows foreground window to restore")
+        CapabilityUnavailableReason::MacosAccessibilityUnavailable => {
+            StringKey::CapabilityMacosAccessibilityUnavailable
         }
-        "没有可恢复的 macOS 前台应用" => {
-            Some("There is no previous macOS foreground application to restore")
+        CapabilityUnavailableReason::MacosPasteboardUnavailable => {
+            StringKey::CapabilityMacosPasteboardUnavailable
         }
-        "原前台应用已退出，无法恢复窗口" => {
-            Some("The previous foreground application exited before it could be restored")
+        CapabilityUnavailableReason::MacosPasteboardFallbackPlainTextOnly => {
+            StringKey::CapabilityMacosPasteboardFallbackPlainTextOnly
         }
-        "无法取消隐藏原前台应用" => {
-            Some("Unable to unhide the previous foreground application")
+        CapabilityUnavailableReason::MacosPasteboardProbingInBackground => {
+            StringKey::CapabilityMacosPasteboardProbingInBackground
         }
-        "无法激活原前台应用" => {
-            Some("Unable to activate the previous foreground application")
+        CapabilityUnavailableReason::MacosNoClipboardBoundary => {
+            StringKey::CapabilityMacosNoClipboardBoundary
         }
-        "原前台应用未在限定时间内激活" => {
-            Some("The previous foreground application did not become active in time")
+        CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility => {
+            StringKey::CapabilityMacosAutoPasteRequiresAccessibility
         }
-        "无法确认原前台窗口状态" => {
-            Some("Unable to confirm the previous foreground window state")
+        CapabilityUnavailableReason::MacosAutoPasteOsascriptUnavailable => {
+            StringKey::CapabilityMacosAutoPasteOsascriptUnavailable
         }
-        "原前台窗口已关闭或无法恢复" => {
-            Some("The previous foreground window closed or could not be restored")
+        CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable => {
+            StringKey::CapabilityMacosAutoPasteSystemEventsUnavailable
         }
-        "原前台应用在窗口恢复后不再处于激活状态" => {
-            Some("The previous foreground application is no longer active after window restoration")
+        CapabilityUnavailableReason::MacosAutoPasteProbingInBackground => {
+            StringKey::CapabilityMacosAutoPasteProbingInBackground
         }
-        "原前台应用尚未在后续事件循环回合激活" => Some(
-            "The previous foreground application is not active yet in the next event loop turn",
-        ),
-        "原前台应用尚未激活" => {
-            Some("The previous foreground application is not active yet")
+        CapabilityUnavailableReason::MacosAutoPasteUnavailable => {
+            StringKey::CapabilityMacosAutoPasteUnavailable
         }
-        "没有可恢复的前台目标" => {
-            Some("There is no previous foreground target to restore")
+        CapabilityUnavailableReason::MacosSourceAppUnavailable => {
+            StringKey::CapabilityMacosSourceAppUnavailable
         }
-        "macOS 前台窗口捕获必须在主线程执行" => {
-            Some("macOS foreground window capture must run on the main thread")
+        CapabilityUnavailableReason::MacosForegroundAppUnavailable => {
+            StringKey::CapabilityMacosForegroundAppUnavailable
         }
-        "macOS 前台窗口恢复必须在主线程执行" => {
-            Some("macOS foreground window restoration must run on the main thread")
+        CapabilityUnavailableReason::MacosClipboardHelperUnavailable => {
+            StringKey::CapabilityMacosClipboardHelperUnavailable
         }
-        "无法驱动 macOS 主运行循环" => Some("Unable to drive the macOS main run loop"),
-        "无法驱动主运行循环" => Some("Unable to drive the main run loop"),
-        "无法恢复原前台窗口" => Some("Unable to restore the previous foreground window"),
-        "自动粘贴失败，请手动粘贴" => Some("Automatic paste failed. Paste manually"),
-        "当前进程没有可用的 X11 DISPLAY" => Some("X11 DISPLAY is unavailable"),
-        "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip" => {
-            Some("Only xsel is available; xclip is required to check X11 sensitivity markers")
+        CapabilityUnavailableReason::MacosClipboardHelperTimedOut => {
+            StringKey::CapabilityMacosClipboardHelperTimedOut
         }
-        "未找到 xclip 或 xsel 剪切板命令" => {
-            Some("xclip or xsel is required for clipboard access")
+        CapabilityUnavailableReason::MacosClipboardHelperProtocolError => {
+            StringKey::CapabilityMacosClipboardHelperProtocolError
         }
-        "未找到 xdotool，窗口恢复和自动粘贴不可用" => {
-            Some("xdotool is required for window restore and automatic paste")
+        CapabilityUnavailableReason::MacosClipboardHelperProcessFailed => {
+            StringKey::CapabilityMacosClipboardHelperProcessFailed
         }
-        "X11 原生热键端口等待宿主消息循环接入" => {
-            Some("The X11 global shortcut service is not connected")
+        CapabilityUnavailableReason::MacosClipboardHelperQuarantined => {
+            StringKey::CapabilityMacosClipboardHelperQuarantined
         }
-        "xdotool 未返回当前前台窗口" => {
-            Some("xdotool did not return the current foreground window")
+        CapabilityUnavailableReason::MacosClipboardUnavailable => {
+            StringKey::CapabilityMacosClipboardUnavailable
         }
-        "没有可恢复的 X11 前台窗口" => {
-            Some("There is no previous X11 foreground window to restore")
+        CapabilityUnavailableReason::MacosClipboardReadFailed => {
+            StringKey::CapabilityMacosClipboardReadFailed
         }
-        "X11 窗口属性不可用" => Some("X11 window properties are unavailable"),
-        "Wayland compositor 安全策略不保证自动粘贴，请手动粘贴" => {
-            Some("The Wayland compositor does not guarantee automatic paste. Paste manually")
+        CapabilityUnavailableReason::MacosClipboardWriteFailed => {
+            StringKey::CapabilityMacosClipboardWriteFailed
         }
-        "Wayland 不提供可靠的原前台窗口恢复接口" => {
-            Some("Wayland does not provide reliable foreground window restoration")
+        CapabilityUnavailableReason::MacosClipboardWriteOutcomeUnknown => {
+            StringKey::CapabilityMacosClipboardWriteOutcomeUnknown
         }
-        "尚未探测 data-control 协议" | "compositor 未发布 data-control 协议" => {
-            Some("The Wayland data-control protocol is unavailable")
+        CapabilityUnavailableReason::MacosClipboardSizeLimitExceeded => {
+            StringKey::CapabilityMacosClipboardSizeLimitExceeded
         }
-        "尚未探测 GlobalShortcuts portal"
-        | "Wayland GlobalShortcuts portal 尚未接入，保留手动打开路径"
-        | "GlobalShortcuts portal 不可用" => {
-            Some("The Wayland GlobalShortcuts portal is unavailable")
+        CapabilityUnavailableReason::MacosClipboardMetadataLimitExceeded => {
+            StringKey::CapabilityMacosClipboardMetadataLimitExceeded
         }
-        "当前进程不是 Wayland 会话" => {
-            Some("This process is not running in a Wayland session")
+        CapabilityUnavailableReason::MacosClipboardItemLimitExceeded => {
+            StringKey::CapabilityMacosClipboardItemLimitExceeded
         }
-        "当前会话不是可识别的 Wayland 会话" => {
-            Some("This session is not a recognized Wayland session")
+        CapabilityUnavailableReason::MacosClipboardTypeLimitExceeded => {
+            StringKey::CapabilityMacosClipboardTypeLimitExceeded
         }
-        "当前 Wayland 会话未提供 X11 全局快捷键后端" => {
-            Some("X11 global shortcuts are unavailable in this Wayland session")
+        CapabilityUnavailableReason::MacosHotkeyLoopNotConnected => {
+            StringKey::CapabilityMacosHotkeyLoopNotConnected
         }
-        "当前 Wayland 会话未提供可靠的前台窗口恢复能力" => {
-            Some("Reliable foreground window restoration is unavailable in this Wayland session")
+        CapabilityUnavailableReason::WindowsPowerShellUnavailable => {
+            StringKey::CapabilityWindowsPowerShellUnavailable
         }
-        "当前 Wayland 会话未提供可靠的自动粘贴能力" => {
-            Some("Reliable automatic paste is unavailable in this Wayland session")
+        CapabilityUnavailableReason::WindowsHotkeyLoopNotConnected => {
+            StringKey::CapabilityWindowsHotkeyLoopNotConnected
         }
-        "未找到可用的 wl-paste/wl-copy data-control 边界，保留手动复制路径" => {
-            Some("The wl-paste/wl-copy clipboard interface is unavailable. Copy manually")
+        CapabilityUnavailableReason::X11DisplayUnavailable => {
+            StringKey::CapabilityX11DisplayUnavailable
         }
-        "原前台窗口已关闭" => Some("The previous foreground window has closed"),
-        "窗口属性不可见" => Some("The window properties are not visible"),
-        "来源应用信息不可用" => Some("Source application information is unavailable"),
-        "快捷键已被其他应用占用" => Some("The global shortcut is already in use"),
-        "全局快捷键尚未注册" => Some("The global shortcut is not registered yet"),
-        "当前平台未接入剪切板边界" => {
-            Some("The clipboard interface is not connected on this platform")
+        CapabilityUnavailableReason::X11XselOnlyMissingXclip => {
+            StringKey::CapabilityX11XselOnlyMissingXclip
         }
-        "当前平台未接入自动粘贴边界" => {
-            Some("The automatic paste interface is not connected on this platform")
+        CapabilityUnavailableReason::X11ClipboardCommandUnavailable => {
+            StringKey::CapabilityX11ClipboardCommandUnavailable
         }
-        "当前平台未接入前台窗口边界" => {
-            Some("The foreground window interface is not connected on this platform")
+        CapabilityUnavailableReason::X11XdotoolUnavailable => {
+            StringKey::CapabilityX11XdotoolUnavailable
         }
-        "当前平台未接入全局快捷键边界" => {
-            Some("The global shortcut interface is not connected on this platform")
+        CapabilityUnavailableReason::X11HotkeyLoopNotConnected => {
+            StringKey::CapabilityX11HotkeyLoopNotConnected
         }
-        "当前平台未接入剪切板后端" => {
-            Some("The clipboard backend is not connected on this platform")
+        CapabilityUnavailableReason::WaylandNotWaylandSession => {
+            StringKey::CapabilityWaylandNotWaylandSession
         }
-        "当前平台未接入自动粘贴后端" => {
-            Some("The automatic paste backend is not connected on this platform")
+        CapabilityUnavailableReason::WaylandDataControlNotProbed => {
+            StringKey::CapabilityWaylandDataControlNotProbed
         }
-        "当前平台未接入前台窗口后端" => {
-            Some("The foreground window backend is not connected on this platform")
+        CapabilityUnavailableReason::WaylandDataControlProtocolUnavailable => {
+            StringKey::CapabilityWaylandDataControlProtocolUnavailable
         }
-        "当前平台未提供全局快捷键后端" => {
-            Some("Global shortcut support is unavailable on this platform")
+        CapabilityUnavailableReason::WaylandWlClipboardUnavailable => {
+            StringKey::CapabilityWaylandWlClipboardUnavailable
         }
-        "当前平台未提供 global-hotkey 后端" => {
-            Some("The global-hotkey backend is unavailable on this platform")
+        CapabilityUnavailableReason::WaylandGlobalShortcutsNotProbed => {
+            StringKey::CapabilityWaylandGlobalShortcutsNotProbed
         }
-        "auto_paste_failed" => Some("Automatic paste failed. Paste manually"),
-        _ => None,
+        CapabilityUnavailableReason::WaylandGlobalShortcutsNotIntegrated => {
+            StringKey::CapabilityWaylandGlobalShortcutsNotIntegrated
+        }
+        CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable => {
+            StringKey::CapabilityWaylandGlobalShortcutsUnavailable
+        }
+        CapabilityUnavailableReason::WaylandAutoPasteUnsupported => {
+            StringKey::CapabilityWaylandAutoPasteUnsupported
+        }
+        CapabilityUnavailableReason::WaylandForegroundRestoreUnsupported => {
+            StringKey::CapabilityWaylandForegroundRestoreUnsupported
+        }
+        CapabilityUnavailableReason::ClipboardPermissionUnavailable => {
+            StringKey::CapabilityClipboardPermissionUnavailable
+        }
+        CapabilityUnavailableReason::AutoPastePermissionUnavailable => {
+            StringKey::CapabilityAutoPastePermissionUnavailable
+        }
+        CapabilityUnavailableReason::ForegroundRestoreUnavailable => {
+            StringKey::CapabilityForegroundRestoreUnavailable
+        }
+        CapabilityUnavailableReason::SourceAppUnavailable => {
+            StringKey::CapabilitySourceAppUnavailable
+        }
+        CapabilityUnavailableReason::WindowPropertiesUnavailable => {
+            StringKey::CapabilityWindowPropertiesUnavailable
+        }
+        CapabilityUnavailableReason::Unknown => StringKey::CapabilityUnknown,
     }
+}
+
+/// 将强类型能力不可用原因转换为当前界面语言文案
+///
+/// @param locale 当前界面语言
+/// @param reason 平台返回的强类型不可用原因
+/// @return 面向用户的静态本地化文案
+pub fn localized_unavailable_reason(
+    locale: Locale,
+    reason: CapabilityUnavailableReason,
+) -> &'static str {
+    Localizer::new(locale).capability_unavailable_message(reason)
 }
 
 /// 判断文本是否包含中日韩字符或全角标点
@@ -4041,11 +4515,53 @@ mod localization_and_preview_tests {
 
         let zh_notice = zh.format_code(StringKey::HotkeyUnavailableNotice, "hotkey_unavailable");
         assert!(zh_notice.contains("全局快捷键"));
-        // 界面层不再反解析已格式化的提示模板
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, &zh_notice),
-            "reason unavailable"
-        );
+        assert!(!contains_cjk(
+            en.text(StringKey::OpenHistoryShortcutDescription)
+        ));
+        assert!(contains_cjk(
+            zh.text(StringKey::OpenHistoryShortcutDescription)
+        ));
+    }
+
+    /// 穷举验证每个 CapabilityUnavailableReason 变体在中英文下均通过资源正确渲染且无回退
+    #[test]
+    fn all_capability_unavailable_reasons_localize_without_fallback() {
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+        let zh_fallback = zh.capability_unavailable_message(CapabilityUnavailableReason::Unknown);
+        let en_fallback = en.capability_unavailable_message(CapabilityUnavailableReason::Unknown);
+        let mut seen_codes = std::collections::HashSet::new();
+
+        for &reason in CapabilityUnavailableReason::ALL {
+            assert!(
+                seen_codes.insert(reason.as_str()),
+                "duplicate as_str for {reason:?}: {}",
+                reason.as_str()
+            );
+            assert_eq!(reason.to_string(), reason.as_str());
+            assert!(stable_error_code(reason.as_str()).is_some());
+
+            let zh_text = zh.capability_unavailable_message(reason);
+            let en_text = en.capability_unavailable_message(reason);
+            assert!(
+                !zh_text.trim().is_empty(),
+                "empty zh-CN text for {reason:?}"
+            );
+            assert!(
+                !en_text.trim().is_empty(),
+                "empty en-US text for {reason:?}"
+            );
+            assert!(
+                !contains_cjk(en_text),
+                "en-US text for {reason:?} contains CJK: {en_text}"
+            );
+            assert_eq!(localized_unavailable_reason(Locale::ZhCn, reason), zh_text);
+            assert_eq!(localized_unavailable_reason(Locale::EnUs, reason), en_text);
+            if reason != CapabilityUnavailableReason::Unknown {
+                assert_ne!(zh_text, zh_fallback, "zh-CN text fell back for {reason:?}");
+                assert_ne!(en_text, en_fallback, "en-US text fell back for {reason:?}");
+            }
+        }
     }
 
     /// 穷举验证每个 ErrorCode 与 PasteFailureReason 变体在中英文下均映射为有效非回退文案

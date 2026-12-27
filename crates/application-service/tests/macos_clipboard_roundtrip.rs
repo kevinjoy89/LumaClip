@@ -41,7 +41,8 @@ mod tests {
         HELPER_RESTART_BACKOFF_MS,
     };
     use lumaclip_application::{
-        CapabilityStatus, ClipboardRepresentation, ClipboardRepresentations, PortError,
+        CapabilityStatus, CapabilityUnavailableReason, ClipboardRepresentation,
+        ClipboardRepresentations, PortError,
     };
     use objc2::rc::Retained;
     use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
@@ -1642,7 +1643,7 @@ for item in pasteboard.pasteboardItems ?? [] {
         assert_eq!(
             capabilities.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "macOS 自动化能力由后台能力探测线程确认".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteProbingInBackground,
             }
         );
     }

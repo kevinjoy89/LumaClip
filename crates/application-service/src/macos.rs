@@ -1,7 +1,7 @@
 use super::{
-    ApplicationService, CapabilityStatus, ClipboardObservation, ClipboardObservationPoll,
-    ClipboardObservationPollError, ClipboardObservationPort, ClipboardPort,
-    ClipboardRepresentations, PortError,
+    ApplicationService, CapabilityStatus, CapabilityUnavailableReason, ClipboardObservation,
+    ClipboardObservationPoll, ClipboardObservationPollError, ClipboardObservationPort,
+    ClipboardPort, ClipboardRepresentations, PortError,
 };
 use clipboard_domain::{ClipRecord, PasteMode, SensitiveState, SourceApp, UiEvent};
 
@@ -279,19 +279,19 @@ impl MacClipboardCapabilities {
     pub fn pending_probe() -> Self {
         Self {
             clipboard: CapabilityStatus::Unavailable {
-                reason: "macOS 剪切板能力正在后台探测".into(),
+                reason: CapabilityUnavailableReason::MacosClipboardProbing,
             },
             accessibility: CapabilityStatus::Unavailable {
-                reason: "macOS Accessibility 授权状态正在后台探测".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityProbing,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "macOS 自动粘贴能力正在后台探测".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteProbing,
             },
             source_app: CapabilityStatus::Unavailable {
-                reason: "macOS 来源应用能力正在后台探测".into(),
+                reason: CapabilityUnavailableReason::MacosSourceAppProbing,
             },
             foreground_window: CapabilityStatus::Unavailable {
-                reason: "macOS 原前台窗口能力正在后台探测".into(),
+                reason: CapabilityUnavailableReason::MacosForegroundWindowProbing,
             },
         }
     }
@@ -318,10 +318,10 @@ impl MacClipboardCapabilities {
         global_hotkey: CapabilityStatus,
     ) -> super::PlatformCapabilities {
         super::PlatformCapabilities {
-            clipboard: self.clipboard.clone(),
+            clipboard: self.clipboard,
             global_hotkey,
-            auto_paste: self.auto_paste.clone(),
-            foreground_window: self.foreground_window.clone(),
+            auto_paste: self.auto_paste,
+            foreground_window: self.foreground_window,
         }
     }
 }
@@ -690,9 +690,9 @@ pub mod native {
         pasteboard_history_allowed, write,
     };
     use crate::{
-        AutoPastePort, CapabilityStatus, ClipboardRepresentation, ClipboardRepresentations,
-        ForegroundRestoreDriver, ForegroundRestoreProgress, ForegroundWindowPort, GlobalHotkeyPort,
-        PortError,
+        AutoPastePort, CapabilityStatus, CapabilityUnavailableReason, ClipboardRepresentation,
+        ClipboardRepresentations, ForegroundRestoreDriver, ForegroundRestoreProgress,
+        ForegroundWindowPort, GlobalHotkeyPort, PortError,
     };
     use clipboard_domain::{SensitiveState, SourceApp};
     use lumaclip_macos_accessibility::{AxCaptureOutcome, AxError, AxWindowToken};
@@ -3389,12 +3389,11 @@ pub mod native {
             CapabilityStatus::Available
         } else if commands_available {
             CapabilityStatus::Unavailable {
-                reason: "AppKit NSPasteboard 不可用，无法安全读取剪切板敏感声明；pbpaste/pbcopy 仅保留纯文本写回"
-                    .into(),
+                reason: CapabilityUnavailableReason::MacosPasteboardFallbackPlainTextOnly,
             }
         } else {
             CapabilityStatus::Unavailable {
-                reason: "未找到可用的 NSPasteboard、pbpaste 或 pbcopy 剪切板边界".into(),
+                reason: CapabilityUnavailableReason::MacosNoClipboardBoundary,
             }
         }
     }
@@ -3454,23 +3453,23 @@ pub mod native {
         let accessibility = match accessibility_trusted {
             Some(true) => CapabilityStatus::Available,
             Some(false) => CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             },
             None => CapabilityStatus::Unavailable {
-                reason: "当前构建无法独立确认 macOS Accessibility 授权".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityUnverifiable,
             },
         };
         let auto_paste = if !osascript_available {
             CapabilityStatus::Unavailable {
-                reason: "未找到 osascript 自动粘贴边界".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteOsascriptUnavailable,
             }
         } else if accessibility_trusted != Some(true) {
             CapabilityStatus::Unavailable {
-                reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
             }
         } else if !system_events_available {
             CapabilityStatus::Unavailable {
-                reason: "System Events 自动化查询不可用".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
             }
         } else {
             CapabilityStatus::Available
@@ -3479,14 +3478,14 @@ pub mod native {
             CapabilityStatus::Available
         } else {
             CapabilityStatus::Unavailable {
-                reason: "NSWorkspace 未返回当前前台应用".into(),
+                reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
             }
         };
         let foreground_window = if source_app_available {
             CapabilityStatus::Available
         } else {
             CapabilityStatus::Unavailable {
-                reason: "NSWorkspace 未返回当前前台应用".into(),
+                reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
             }
         };
         super::MacClipboardCapabilities {
@@ -3554,9 +3553,7 @@ pub mod native {
         );
         capabilities.source_app = source_app;
         if let CapabilityStatus::Unavailable { reason } = &capabilities.source_app {
-            capabilities.foreground_window = CapabilityStatus::Unavailable {
-                reason: reason.clone(),
-            };
+            capabilities.foreground_window = CapabilityStatus::Unavailable { reason: *reason };
         }
         capabilities
     }
@@ -3571,7 +3568,7 @@ pub mod native {
             CapabilityStatus::Available
         } else {
             CapabilityStatus::Unavailable {
-                reason: "AppKit NSPasteboard 不可用；外部命令能力由后台能力探测线程确认".into(),
+                reason: CapabilityUnavailableReason::MacosPasteboardProbingInBackground,
             }
         };
         let mut capabilities = mac_capabilities_from_probes(
@@ -3582,7 +3579,7 @@ pub mod native {
             probe_native_source_app_available(),
         );
         capabilities.auto_paste = CapabilityStatus::Unavailable {
-            reason: "macOS 自动化能力由后台能力探测线程确认".into(),
+            reason: CapabilityUnavailableReason::MacosAutoPasteProbingInBackground,
         };
         capabilities
     }
@@ -4749,14 +4746,13 @@ pub mod native {
             assert_eq!(
                 clipboard_capability_from_probes(false, true),
                 CapabilityStatus::Unavailable {
-                    reason: "AppKit NSPasteboard 不可用，无法安全读取剪切板敏感声明；pbpaste/pbcopy 仅保留纯文本写回"
-                        .into(),
+                    reason: CapabilityUnavailableReason::MacosPasteboardFallbackPlainTextOnly,
                 }
             );
             assert_eq!(
                 clipboard_capability_from_probes(false, false),
                 CapabilityStatus::Unavailable {
-                    reason: "未找到可用的 NSPasteboard、pbpaste 或 pbcopy 剪切板边界".into(),
+                    reason: CapabilityUnavailableReason::MacosNoClipboardBoundary,
                 }
             );
         }
@@ -4855,13 +4851,13 @@ pub mod native {
             assert_eq!(
                 automation_without_accessibility.accessibility,
                 CapabilityStatus::Unavailable {
-                    reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                    reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                 }
             );
             assert_eq!(
                 automation_without_accessibility.auto_paste,
                 CapabilityStatus::Unavailable {
-                    reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
                 }
             );
             assert_eq!(
@@ -4902,7 +4898,7 @@ pub mod native {
             assert_eq!(
                 missing_automation.auto_paste,
                 CapabilityStatus::Unavailable {
-                    reason: "System Events 自动化查询不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
                 }
             );
             assert_eq!(
@@ -4923,7 +4919,7 @@ pub mod native {
             assert_eq!(
                 missing_osascript.auto_paste,
                 CapabilityStatus::Unavailable {
-                    reason: "未找到 osascript 自动粘贴边界".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteOsascriptUnavailable,
                 }
             );
             assert_eq!(
@@ -4935,7 +4931,7 @@ pub mod native {
 
             let only_source_app_unavailable = mac_capabilities_from_probes(
                 CapabilityStatus::Unavailable {
-                    reason: "当前会话无法访问 NSPasteboard".into(),
+                    reason: CapabilityUnavailableReason::MacosPasteboardUnavailable,
                 },
                 Some(true),
                 true,
@@ -4945,7 +4941,7 @@ pub mod native {
             assert_eq!(
                 only_source_app_unavailable.clipboard,
                 CapabilityStatus::Unavailable {
-                    reason: "当前会话无法访问 NSPasteboard".into(),
+                    reason: CapabilityUnavailableReason::MacosPasteboardUnavailable,
                 }
             );
             assert_eq!(
@@ -4959,13 +4955,13 @@ pub mod native {
             assert_eq!(
                 only_source_app_unavailable.foreground_window,
                 CapabilityStatus::Unavailable {
-                    reason: "NSWorkspace 未返回当前前台应用".into(),
+                    reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
                 }
             );
             assert_eq!(
                 only_source_app_unavailable.source_app,
                 CapabilityStatus::Unavailable {
-                    reason: "NSWorkspace 未返回当前前台应用".into(),
+                    reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
                 }
             );
         }
@@ -4975,10 +4971,10 @@ pub mod native {
         fn helper_unavailable_capabilities_preserve_unavailable_reasons() {
             let capabilities = mac_host_capabilities_from_parts(
                 CapabilityStatus::Unavailable {
-                    reason: "macOS 剪切板当前不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosClipboardUnavailable,
                 },
                 CapabilityStatus::Unavailable {
-                    reason: "macOS 来源应用信息当前不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
                 },
                 Some(true),
                 true,
@@ -4988,19 +4984,19 @@ pub mod native {
             assert_eq!(
                 capabilities.clipboard,
                 CapabilityStatus::Unavailable {
-                    reason: "macOS 剪切板当前不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosClipboardUnavailable,
                 }
             );
             assert_eq!(
                 capabilities.source_app,
                 CapabilityStatus::Unavailable {
-                    reason: "macOS 来源应用信息当前不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
                 }
             );
             assert_eq!(
                 capabilities.foreground_window,
                 CapabilityStatus::Unavailable {
-                    reason: "macOS 来源应用信息当前不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
                 }
             );
             assert_eq!(capabilities.accessibility, CapabilityStatus::Available);
@@ -5015,7 +5011,7 @@ pub mod native {
         fn helper_capabilities_combine_with_host_permissions_independently() {
             let capabilities = mac_host_capabilities_from_parts(
                 CapabilityStatus::Unavailable {
-                    reason: "macOS 剪切板 helper 请求超时".into(),
+                    reason: CapabilityUnavailableReason::MacosClipboardHelperTimedOut,
                 },
                 CapabilityStatus::Available,
                 Some(false),
@@ -5026,7 +5022,7 @@ pub mod native {
             assert_eq!(
                 capabilities.clipboard,
                 CapabilityStatus::Unavailable {
-                    reason: "macOS 剪切板 helper 请求超时".into(),
+                    reason: CapabilityUnavailableReason::MacosClipboardHelperTimedOut,
                 }
             );
             assert_eq!(capabilities.source_app, CapabilityStatus::Available);
@@ -5034,13 +5030,13 @@ pub mod native {
             assert_eq!(
                 capabilities.accessibility,
                 CapabilityStatus::Unavailable {
-                    reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                    reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                 }
             );
             assert_eq!(
                 capabilities.auto_paste,
                 CapabilityStatus::Unavailable {
-                    reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
                 }
             );
         }
@@ -5071,13 +5067,13 @@ pub mod native {
             assert_eq!(
                 denied.accessibility,
                 CapabilityStatus::Unavailable {
-                    reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                    reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                 }
             );
             assert_eq!(
                 denied.auto_paste,
                 CapabilityStatus::Unavailable {
-                    reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
                 }
             );
             assert_eq!(denied.source_app, CapabilityStatus::Available);
@@ -5088,13 +5084,13 @@ pub mod native {
             assert_eq!(
                 unknown.accessibility,
                 CapabilityStatus::Unavailable {
-                    reason: "当前构建无法独立确认 macOS Accessibility 授权".into(),
+                    reason: CapabilityUnavailableReason::MacosAccessibilityUnverifiable,
                 }
             );
             assert_eq!(
                 unknown.auto_paste,
                 CapabilityStatus::Unavailable {
-                    reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
                 }
             );
             assert_eq!(unknown.source_app, CapabilityStatus::Available);

@@ -5528,7 +5528,8 @@ mod tests {
         capabilities.set_status(
             "foreground_window",
             CapabilityStatus::Unavailable {
-                reason: "未授予前台恢复权限".into(),
+                reason:
+                    lumaclip_application::CapabilityUnavailableReason::ForegroundRestoreUnavailable,
             },
         );
         let TestHost {
@@ -6002,26 +6003,28 @@ mod tests {
             .with_capabilities(capabilities.clone());
 
         let auto_paste_unavailable = CapabilityStatus::Unavailable {
-            reason: "自动粘贴不可用".into(),
+            reason:
+                lumaclip_application::CapabilityUnavailableReason::AutoPastePermissionUnavailable,
         };
-        capabilities.set_status("auto_paste", auto_paste_unavailable.clone());
+        capabilities.set_status("auto_paste", auto_paste_unavailable);
         host.request_open_quick_picker()
             .expect("打开快速选择器应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
         assert_eq!(host.view().capabilities.auto_paste, auto_paste_unavailable);
 
         let clipboard_unavailable = CapabilityStatus::Unavailable {
-            reason: "剪切板不可用".into(),
+            reason:
+                lumaclip_application::CapabilityUnavailableReason::ClipboardPermissionUnavailable,
         };
-        capabilities.set_status("clipboard", clipboard_unavailable.clone());
+        capabilities.set_status("clipboard", clipboard_unavailable);
         host.request_open_library().expect("打开 Library 应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
         assert_eq!(host.view().capabilities.clipboard, clipboard_unavailable);
 
         let foreground_unavailable = CapabilityStatus::Unavailable {
-            reason: "前台恢复不可用".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::ForegroundRestoreUnavailable,
         };
-        capabilities.set_status("foreground_window", foreground_unavailable.clone());
+        capabilities.set_status("foreground_window", foreground_unavailable);
         host.dispatch_tray(TrayCommand::OpenSettings)
             .expect("打开设置应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
@@ -6031,9 +6034,9 @@ mod tests {
         );
 
         let hotkey_unavailable = CapabilityStatus::Unavailable {
-            reason: "全局快捷键不可用".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::HotkeyUnavailable,
         };
-        capabilities.set_status("global_hotkey", hotkey_unavailable.clone());
+        capabilities.set_status("global_hotkey", hotkey_unavailable);
         host.dispatch_tray(TrayCommand::ConfigureHotkey {
             shortcut: "Ctrl+Alt+K".into(),
         })
