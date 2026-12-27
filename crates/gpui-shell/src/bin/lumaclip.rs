@@ -8,11 +8,13 @@
 use lumaclip_application::macos::native::{
     MacPasteboardMainThread, MacPasteboardWorkerClient, MAIN_THREAD_CLIPBOARD_CLOSED_ERROR_CODE,
 };
+#[cfg(target_os = "macos")]
+use lumaclip_application::PortError;
 #[cfg(not(target_os = "macos"))]
 use lumaclip_application::StaticCapabilities;
 use lumaclip_application::{
     history::PersistentHistory, settings::SettingsStore, ApplicationService, CapabilitiesPort,
-    ClipboardObservationPort, GlobalHotkeyPort, PortError, UnavailableGlobalHotkey,
+    ClipboardObservationPort, GlobalHotkeyPort, UnavailableGlobalHotkey,
 };
 #[cfg(target_os = "macos")]
 use lumaclip_gpui_shell::resident_support::{macos_observation_source, probe_macos_pasteboard};
