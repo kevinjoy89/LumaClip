@@ -119,6 +119,7 @@ fn shell_initializes_from_persisted_settings() {
         locale: SettingsLocale::EnUs,
         reduced_motion: true,
         hotkey: Some(PERSISTED_HOTKEY.into()),
+        auto_check_updates: false,
     };
     store.save(&persisted).expect("保存持久化设置失败");
 
@@ -398,6 +399,7 @@ fn lumaclip_binary_keeps_valid_persisted_settings_unchanged() {
         locale: SettingsLocale::EnUs,
         reduced_motion: true,
         hotkey: Some(PERSISTED_HOTKEY.into()),
+        auto_check_updates: false,
     };
     SettingsStore::open(&settings_path)
         .save(&persisted)

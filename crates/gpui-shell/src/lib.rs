@@ -26,15 +26,16 @@ mod tray;
 #[cfg(feature = "native-tray")]
 pub use tray::{NativeTray, NativeTrayError};
 
-pub use ui::localized_unavailable_reason;
 pub use ui::{
-    ColorScheme, FocusTarget, KeyInput, LibraryActionTarget, LibraryRowMetrics, LibraryState,
-    Locale, Localizer, MotionPolicy, PickerAction, PointerInput, QuickPickerState, SemanticNode,
-    StringKey, ThemeMode, UiState, VisualTokens,
+    localized_unavailable_reason, update_error_code_key, ColorScheme, FocusTarget, KeyInput,
+    LibraryActionTarget, LibraryRowMetrics, LibraryState, Locale, Localizer, MotionPolicy,
+    PickerAction, PointerInput, QuickPickerState, SemanticNode, StringKey, ThemeMode, UiState,
+    VisualTokens,
 };
 
 use clipboard_domain::{PasteMode, SearchQuery, UiCommand, UiEvent};
 use lumaclip_application::settings::{Locale as SettingsLocale, ThemeMode as SettingsThemeMode};
+use lumaclip_application::update::{UpdatePort, UpdateService, UpdateState};
 use lumaclip_application::CapabilitiesPort;
 use lumaclip_application::{
     ApplicationService, CapabilityStatus, CaptureSequence, ClipboardObservation,
@@ -177,10 +178,14 @@ pub enum SettingsAction {
     LocaleEnUs,
     /// 开始录入新的全局快捷键
     Hotkey,
+    /// 切换启动时自动检查在线更新
+    AutoCheckUpdates,
+    /// 手动检查在线更新
+    CheckForUpdates,
 }
 
 /// 设置页动作的展示与键盘遍历顺序
-pub const SETTINGS_ACTIONS: [SettingsAction; 9] = [
+pub const SETTINGS_ACTIONS: [SettingsAction; 11] = [
     SettingsAction::AutoPaste,
     SettingsAction::PauseCapture,
     SettingsAction::ReducedMotion,
@@ -190,6 +195,8 @@ pub const SETTINGS_ACTIONS: [SettingsAction; 9] = [
     SettingsAction::LocaleZhCn,
     SettingsAction::LocaleEnUs,
     SettingsAction::Hotkey,
+    SettingsAction::AutoCheckUpdates,
+    SettingsAction::CheckForUpdates,
 ];
 
 impl SettingsAction {
@@ -207,6 +214,8 @@ impl SettingsAction {
             Self::LocaleZhCn => "settings-locale-zh",
             Self::LocaleEnUs => "settings-locale-en",
             Self::Hotkey => "settings-hotkey",
+            Self::AutoCheckUpdates => "settings-auto-check-updates",
+            Self::CheckForUpdates => "settings-check-for-updates",
         }
     }
 
@@ -229,6 +238,10 @@ impl SettingsAction {
             Self::LocaleZhCn => TrayCommand::SetLocale(Locale::ZhCn),
             Self::LocaleEnUs => TrayCommand::SetLocale(Locale::EnUs),
             Self::Hotkey => TrayCommand::BeginHotkeyInput,
+            Self::AutoCheckUpdates => TrayCommand::SetAutoCheckUpdates {
+                enabled: !view.auto_check_updates,
+            },
+            Self::CheckForUpdates => TrayCommand::CheckForUpdates,
         }
     }
 }
@@ -281,6 +294,10 @@ pub enum TrayCommand {
     BeginHotkeyInput,
     /// 用户明确提交新的全局快捷键
     ConfigureHotkey { shortcut: String },
+    /// 进入忽略来源应用录入状态
+    BeginIgnoredSourceAppInput,
+    /// 设置来源应用的持久忽略状态
+    SetSourceAppIgnored { process_name: String, ignored: bool },
     /// 清理普通历史并保留固定条目
     ClearHistory,
     /// 请求清空全部历史并显示确认状态
@@ -289,6 +306,12 @@ pub enum TrayCommand {
     ConfirmClearAll,
     /// 取消清空全部历史
     CancelClearAll,
+    /// 手动检查在线更新
+    CheckForUpdates,
+    /// 在发现新版本后由用户确认下载并应用更新
+    DownloadAndUpdate,
+    /// 设置启动时是否自动检查在线更新
+    SetAutoCheckUpdates { enabled: bool },
     /// 退出常驻进程
     Quit,
 }
@@ -315,6 +338,14 @@ pub struct ShellView {
     pub capture_paused: bool,
     /// 是否在写回后尝试自动粘贴
     pub auto_paste_enabled: bool,
+    /// 是否在启动时自动检查在线更新（默认关闭）
+    pub auto_check_updates: bool,
+    /// 当前应用版本号
+    pub current_version: String,
+    /// 当前在线更新状态
+    pub update_state: UpdateState,
+    /// 当前环境是否支持原地替换更新
+    pub update_in_place_supported: bool,
     /// 当前平台能力状态
     pub capabilities: PlatformCapabilities,
     /// 视觉、焦点、语义和列表交互状态
@@ -534,6 +565,9 @@ impl ResidentEvent {
                 | UiEvent::ClipboardRestored(record) => record_payload_bytes(record),
                 UiEvent::PasteFailed { .. } | UiEvent::Error { .. } => 0,
                 UiEvent::SourceAppIgnoreChanged { process_name, .. } => process_name.len(),
+                UiEvent::IgnoredSourceAppsChanged { apps } => {
+                    apps.iter().map(String::len).sum::<usize>()
+                }
                 UiEvent::ClipboardDeleted { .. }
                 | UiEvent::DeleteUndoAvailable { .. }
                 | UiEvent::DeleteUndoUnavailable
@@ -1887,6 +1921,7 @@ pub struct GpuiResidentShell {
     hotkey_registered: bool,
     thumbnail_cache: Option<ThumbnailCache>,
     thumbnail_keys: HashMap<i64, String>,
+    update_service: UpdateService,
 }
 
 impl GpuiResidentShell {
@@ -1904,6 +1939,7 @@ impl GpuiResidentShell {
         ui.set_locale(ui_locale(settings.locale));
         ui.set_reduced_motion(settings.reduced_motion);
         ui.registered_hotkey = registered_hotkey.unwrap_or_default();
+        ui.set_ignored_source_apps(service.ignored_source_apps());
         if let Some(degradation) = service.settings_degradation() {
             ui.apply_event(&UiEvent::Error {
                 code: clipboard_domain::ErrorCode::from_code(&degradation.code),
@@ -1911,6 +1947,10 @@ impl GpuiResidentShell {
         }
         let capture_paused = service.capture_paused();
         let auto_paste_enabled = service.auto_paste_enabled();
+        let auto_check_updates = settings.auto_check_updates;
+        let current_version = env!("CARGO_PKG_VERSION").to_owned();
+        let update_service = UpdateService::disabled(current_version.clone());
+        let update_in_place_supported = update_service.supports_in_place_update();
         let capture_gate = CaptureGate::with_sequence(service.capture_sequence());
         capture_gate.set_paused(capture_paused);
         Self {
@@ -1923,6 +1963,10 @@ impl GpuiResidentShell {
                 library_visible: false,
                 capture_paused,
                 auto_paste_enabled,
+                auto_check_updates,
+                current_version,
+                update_state: UpdateState::Idle,
+                update_in_place_supported,
                 capabilities,
                 ui,
                 library: LibraryState::default(),
@@ -1931,7 +1975,54 @@ impl GpuiResidentShell {
             hotkey_registered,
             thumbnail_cache: None,
             thumbnail_keys: HashMap::new(),
+            update_service,
         }
+    }
+
+    /// 注入在线更新端口（测试或原生入口替换默认禁用端口）
+    pub fn with_update_port<U>(mut self, port: U) -> Self
+    where
+        U: UpdatePort + 'static,
+    {
+        self.update_service =
+            UpdateService::current_platform(self.view.current_version.clone(), port);
+        self.view.update_in_place_supported = self.update_service.supports_in_place_update();
+        self.view.update_state = self.update_service.state().clone();
+        self
+    }
+
+    /// 返回当前在线更新状态
+    pub fn update_state(&self) -> &UpdateState {
+        &self.view.update_state
+    }
+
+    /// 仅当 `auto_check_updates` 已开启时执行启动期更新检查
+    pub fn maybe_check_updates_on_startup(&mut self) {
+        if self
+            .update_service
+            .run_startup_check_if_enabled(self.view.auto_check_updates)
+            .is_some()
+        {
+            self.sync_update_state();
+        }
+    }
+
+    /// 设置是否在启动时自动检查更新并持久化
+    pub fn set_auto_check_updates(&mut self, enabled: bool) -> Vec<UiEvent> {
+        let events = self.service.set_auto_check_updates(enabled);
+        self.view.auto_check_updates = enabled;
+        self.apply_events(&events);
+        events
+    }
+
+    /// 同步在线更新状态与本地化状态提示
+    fn sync_update_state(&mut self) {
+        self.view.update_state = self.update_service.state().clone();
+        self.view.update_in_place_supported = self.update_service.supports_in_place_update();
+        self.view.ui.status_message = Some(
+            Localizer::new(self.view.ui.locale)
+                .update_status_text(&self.view.update_state, self.view.update_in_place_supported),
+        );
     }
 
     /// 注入异步缩略图缓存并返回更新后的常驻壳
@@ -2308,6 +2399,10 @@ impl GpuiResidentShell {
                     self.view.ui.cancel_hotkey_input();
                     return Vec::new();
                 }
+                if self.view.ui.ignored_source_app_input_active {
+                    self.view.ui.cancel_ignored_source_app_input();
+                    return Vec::new();
+                }
                 if self.view.settings_visible {
                     let events = self.cancel_clear_all_confirmation();
                     self.service.cancel_pending_foreground_restore();
@@ -2358,6 +2453,10 @@ impl GpuiResidentShell {
             ShellInput::TextInput(text) => {
                 if self.view.ui.hotkey_input_active {
                     self.view.ui.hotkey_draft = text;
+                    return Vec::new();
+                }
+                if self.view.ui.ignored_source_app_input_active {
+                    self.view.ui.ignored_source_app_draft = text;
                     return Vec::new();
                 }
                 self.view.ui.set_search_text(text.clone());
@@ -2421,6 +2520,19 @@ impl GpuiResidentShell {
                 }
                 KeyInput::Enter => self.handle_tray(TrayCommand::ConfigureHotkey {
                     shortcut: self.view.ui.hotkey_draft.clone(),
+                }),
+                _ => Vec::new(),
+            };
+        }
+        if self.view.ui.ignored_source_app_input_active {
+            return match key {
+                KeyInput::Escape => {
+                    self.view.ui.cancel_ignored_source_app_input();
+                    Vec::new()
+                }
+                KeyInput::Enter => self.handle_tray(TrayCommand::SetSourceAppIgnored {
+                    process_name: self.view.ui.ignored_source_app_draft.clone(),
+                    ignored: true,
                 }),
                 _ => Vec::new(),
             };
@@ -3050,6 +3162,28 @@ impl GpuiResidentShell {
                 self.view.ui.finish_hotkey_input(requested);
                 events
             }
+            TrayCommand::BeginIgnoredSourceAppInput => {
+                self.view.settings_visible = true;
+                self.view.ui.begin_ignored_source_app_input();
+                Vec::new()
+            }
+            TrayCommand::SetSourceAppIgnored {
+                process_name,
+                ignored,
+            } => {
+                let events = self.service.handle(UiCommand::SetSourceAppIgnored {
+                    process_name,
+                    ignored,
+                });
+                self.apply_events(&events);
+                let has_error = events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::Error { .. }));
+                if ignored && !has_error {
+                    self.view.ui.finish_ignored_source_app_input();
+                }
+                events
+            }
             TrayCommand::ClearHistory => {
                 let events = self.service.handle(UiCommand::ClearHistory);
                 self.apply_events(&events);
@@ -3076,6 +3210,18 @@ impl GpuiResidentShell {
                 self.apply_events(&events);
                 events
             }
+            TrayCommand::CheckForUpdates => {
+                let events = self.handle_tray(TrayCommand::OpenSettings);
+                self.update_service.check_for_updates();
+                self.sync_update_state();
+                events
+            }
+            TrayCommand::DownloadAndUpdate => {
+                self.update_service.download_and_apply();
+                self.sync_update_state();
+                Vec::new()
+            }
+            TrayCommand::SetAutoCheckUpdates { enabled } => self.set_auto_check_updates(enabled),
             TrayCommand::Quit => {
                 let mut events = self.cancel_clear_all_confirmation();
                 self.service.cancel_pending_foreground_restore();
@@ -3408,7 +3554,11 @@ mod tests {
         assert!(!shell.view().quick_picker_visible);
 
         shell.handle_tray(TrayCommand::OpenSettings);
-        for _ in 0..SETTINGS_ACTIONS.len() - 1 {
+        let hotkey_index = SETTINGS_ACTIONS
+            .iter()
+            .position(|action| *action == SettingsAction::Hotkey)
+            .expect("SETTINGS_ACTIONS 应包含 Hotkey");
+        for _ in 0..hotkey_index {
             shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
         }
         shell.handle_input(ShellInput::Key(KeyInput::Enter));
@@ -3488,7 +3638,11 @@ mod tests {
         .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
         shell.handle_tray(TrayCommand::OpenSettings);
-        for _ in 0..SETTINGS_ACTIONS.len() - 1 {
+        let hotkey_index = SETTINGS_ACTIONS
+            .iter()
+            .position(|action| *action == SettingsAction::Hotkey)
+            .expect("SETTINGS_ACTIONS 应包含 Hotkey");
+        for _ in 0..hotkey_index {
             shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
         }
         shell.handle_input(ShellInput::Key(KeyInput::Enter));
@@ -4083,10 +4237,15 @@ mod tests {
 
         assert_eq!(
             events,
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "editor".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "editor".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["editor".into()],
+                },
+            ]
         );
     }
 
@@ -7266,5 +7425,131 @@ mod capability_refresh_tests {
             .expect("常驻运行时通道应可接收搜索事件");
         assert_eq!(runtime.dispatch_pending(), 1);
         assert_eq!(capabilities.snapshot_count(), 2);
+    }
+
+    #[test]
+    fn shell_syncs_ignored_source_apps_on_startup_and_manages_settings_rules() {
+        let service = ApplicationService::new(
+            FakeHistory::with_ignored_source_apps(["Zoom", "1Password"]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            lumaclip_application::fakes::FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "zoom"]
+        );
+
+        let keepass = clipboard_domain::SourceApp {
+            process_name: "KeePassXC".into(),
+            display_name: Some("KeePassXC".into()),
+        };
+        let added_normal = shell.service.capture(ClipboardObservation::new(
+            "existing normal",
+            Some(keepass.clone()),
+            1,
+        ));
+        let normal_id = match added_normal.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        let added_pinned = shell.service.capture(ClipboardObservation::new(
+            "existing pinned",
+            Some(keepass.clone()),
+            2,
+        ));
+        let pinned_id = match added_pinned.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        shell
+            .service
+            .handle(UiCommand::TogglePinned { id: pinned_id });
+
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::BeginIgnoredSourceAppInput);
+        assert!(shell.view().ui.ignored_source_app_input_active);
+
+        // 空值提交返回本地化强类型错误并保留输入状态
+        shell.handle_input(ShellInput::TextInput("   ".into()));
+        let invalid = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert_eq!(
+            invalid,
+            vec![UiEvent::Error {
+                code: clipboard_domain::ErrorCode::SourceAppInvalid,
+            }]
+        );
+        assert!(shell.view().ui.ignored_source_app_input_active);
+        assert_eq!(
+            shell.view().ui.status_message.as_deref(),
+            Some("来源应用标识无效")
+        );
+
+        // 切换到英文后空值错误也使用英文资源
+        shell.handle_tray(TrayCommand::SetLocale(Locale::EnUs));
+        let invalid_en = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert_eq!(
+            invalid_en,
+            vec![UiEvent::Error {
+                code: clipboard_domain::ErrorCode::SourceAppInvalid,
+            }]
+        );
+        assert_eq!(
+            shell.view().ui.status_message.as_deref(),
+            Some("The source application identifier is invalid")
+        );
+
+        // 手动添加并规范化
+        shell.handle_input(ShellInput::TextInput("  KeePassXC  ".into()));
+        shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert!(!shell.view().ui.ignored_source_app_input_active);
+        assert!(shell.view().ui.ignored_source_app_draft.is_empty());
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "keepassxc", "zoom"]
+        );
+
+        // 重复添加幂等
+        shell.handle_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "KEEPASSXC".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "keepassxc", "zoom"]
+        );
+
+        // 仅阻止未来采集，不删除或隐藏已有与固定条目
+        assert!(shell
+            .service
+            .capture(ClipboardObservation::new(
+                "blocked future secret",
+                Some(keepass),
+                3,
+            ))
+            .is_empty());
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        let ids: Vec<i64> = shell
+            .view()
+            .library
+            .results
+            .iter()
+            .map(|record| record.id)
+            .collect();
+        assert!(ids.contains(&normal_id));
+        assert!(ids.contains(&pinned_id));
+
+        // 取消忽略
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "1password".into(),
+            ignored: false,
+        });
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["keepassxc", "zoom"]
+        );
     }
 }

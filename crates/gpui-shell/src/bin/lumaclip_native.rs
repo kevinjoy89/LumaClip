@@ -12,6 +12,7 @@ use lumaclip_application::macos::{MacClipboardApi, MacTextCapture, MacTextClipbo
 #[cfg(target_os = "macos")]
 use lumaclip_application::macos_helper::StdioMacPasteboardHelperClipboard;
 use lumaclip_application::settings::SettingsStore;
+use lumaclip_application::update::DisabledUpdatePort;
 use lumaclip_application::{
     AsyncThumbnailStore, CapabilitiesPort, CapabilityStatus, CapabilityUnavailableReason,
     ClipboardObservation, ClipboardObservationPort, ClipboardPort, ClipboardRepresentations,
@@ -242,7 +243,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_settings_store(settings_store, loaded_settings.settings)
     .with_hotkey(hotkey, registered_hotkey)
     .with_capabilities(capabilities)
-    .with_shared_events(shared_startup_events);
+    .with_shared_events(shared_startup_events)
+    // Ticket 10 将在此替换为真实的 GitHubReleasesUpdatePort
+    .with_update_port(DisabledUpdatePort);
     #[cfg(target_os = "macos")]
     if let Some(helper) = clipboard_capability.clone() {
         host = host.with_shutdown_hook(move || helper.request_shutdown());

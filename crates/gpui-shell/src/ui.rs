@@ -2,6 +2,7 @@ use clipboard_domain::{
     ClipKind, ClipRecord, ErrorCode, PasteFailureReason, PasteMode, SearchPage, SensitiveState,
     UiEvent,
 };
+use lumaclip_application::update::{UpdateErrorCode, UpdateState};
 use lumaclip_application::{
     CapabilityUnavailableReason, ClipboardRepresentation, ClipboardRepresentations,
 };
@@ -960,6 +961,86 @@ pub enum StringKey {
     PasteFailureAutoPasteFailed,
     /// 自动粘贴失败原因：未知原因
     PasteFailureUnknown,
+    /// 设置页标题：已忽略来源应用
+    IgnoredSourceApps,
+    /// 设置页空状态：暂无已忽略的来源应用
+    IgnoredSourceAppsEmpty,
+    /// 设置页输入框提示：输入来源应用名称或路径
+    IgnoredSourceAppPlaceholder,
+    /// 设置页操作：添加已忽略来源应用
+    AddIgnoredSourceApp,
+    /// 设置页操作：取消忽略来源应用
+    UnignoreSourceApp,
+    /// 设置页提示：开始输入要忽略的来源应用
+    IgnoredSourceAppInputPrompt,
+    /// 在线更新分组标题
+    Updates,
+    /// 当前版本模板
+    CurrentVersion,
+    /// 检查更新按钮与托盘项
+    CheckForUpdates,
+    /// 下载并更新按钮
+    DownloadAndUpdate,
+    /// 启动时自动检查更新字段
+    AutoCheckUpdates,
+    /// 开启启动时自动检查更新
+    EnableAutoCheckUpdates,
+    /// 关闭启动时自动检查更新
+    DisableAutoCheckUpdates,
+    /// 更新状态：尚未检查
+    UpdateIdle,
+    /// 更新状态：正在检查
+    UpdateChecking,
+    /// 更新状态：已是最新
+    UpdateUpToDate,
+    /// 更新状态：发现新版本模板
+    UpdateAvailable,
+    /// 更新状态：带总字节数的下载进度模板
+    UpdateDownloadingProgress,
+    /// 更新状态：未知总字节数的下载进度模板
+    UpdateDownloadingBytes,
+    /// 更新状态：正在校验
+    UpdateVerifying,
+    /// 更新状态：正在应用并重启
+    UpdateApplying,
+    /// 更新状态：失败模板
+    UpdateFailedStatus,
+    /// 更新提示：发布页面链接模板
+    UpdateReleaseLinkHint,
+    /// 更新提示：当前运行方式不支持原地替换
+    UpdateUnsupportedInPlaceHint,
+    /// 更新错误：更新器未启用
+    UpdateErrorDisabled,
+    /// 更新错误：网络失败
+    UpdateErrorNetworkFailed,
+    /// 更新错误：响应格式无效
+    UpdateErrorInvalidResponse,
+    /// 更新错误：未使用 HTTPS
+    UpdateErrorInsecureUrl,
+    /// 更新错误：域名不在白名单
+    UpdateErrorHostDisallowed,
+    /// 更新错误：版本号无效
+    UpdateErrorInvalidVersion,
+    /// 更新错误：版本未严格递增
+    UpdateErrorVersionNotNewer,
+    /// 更新错误：缺少平台归档
+    UpdateErrorAssetMissing,
+    /// 更新错误：缺少校验文件
+    UpdateErrorChecksumMissing,
+    /// 更新错误：校验和不匹配
+    UpdateErrorChecksumMismatch,
+    /// 更新错误：下载失败
+    UpdateErrorDownloadFailed,
+    /// 更新错误：不支持原地替换
+    UpdateErrorUnsupportedInstall,
+    /// 更新错误：权限不足
+    UpdateErrorPermissionDenied,
+    /// 更新错误：解压或替换失败
+    UpdateErrorApplyFailed,
+    /// 更新错误：正忙
+    UpdateErrorBusy,
+    /// 更新错误：未知错误
+    UpdateErrorUnknown,
     /// Wayland GlobalShortcuts 历史打开快捷键描述
     OpenHistoryShortcutDescription,
     /// 能力不可用原因：全局快捷键尚未注册
@@ -1691,6 +1772,156 @@ impl Localizer {
             }
             (Locale::ZhCn, StringKey::PasteFailureUnknown) => "原因不可用",
             (Locale::EnUs, StringKey::PasteFailureUnknown) => "reason unavailable",
+            (Locale::ZhCn, StringKey::IgnoredSourceApps) => "已忽略来源应用",
+            (Locale::EnUs, StringKey::IgnoredSourceApps) => "Ignored Source Apps",
+            (Locale::ZhCn, StringKey::IgnoredSourceAppsEmpty) => "暂无已忽略的来源应用",
+            (Locale::EnUs, StringKey::IgnoredSourceAppsEmpty) => "No ignored source apps",
+            (Locale::ZhCn, StringKey::IgnoredSourceAppPlaceholder) => {
+                "输入应用名称或路径，如 1Password"
+            }
+            (Locale::EnUs, StringKey::IgnoredSourceAppPlaceholder) => {
+                "Enter an app name or path, e.g. 1Password"
+            }
+            (Locale::ZhCn, StringKey::AddIgnoredSourceApp) => "添加",
+            (Locale::EnUs, StringKey::AddIgnoredSourceApp) => "Add",
+            (Locale::ZhCn, StringKey::UnignoreSourceApp) => "取消忽略",
+            (Locale::EnUs, StringKey::UnignoreSourceApp) => "Unignore",
+            (Locale::ZhCn, StringKey::IgnoredSourceAppInputPrompt) => {
+                "请输入要忽略的来源应用名称或路径，按 Enter 添加"
+            }
+            (Locale::EnUs, StringKey::IgnoredSourceAppInputPrompt) => {
+                "Enter a source app name or path and press Enter to add"
+            }
+            (Locale::ZhCn, StringKey::Updates) => "在线更新",
+            (Locale::EnUs, StringKey::Updates) => "Updates",
+            (Locale::ZhCn, StringKey::CurrentVersion) => "当前版本：{version}",
+            (Locale::EnUs, StringKey::CurrentVersion) => "Current version: {version}",
+            (Locale::ZhCn, StringKey::CheckForUpdates) => "检查更新",
+            (Locale::EnUs, StringKey::CheckForUpdates) => "Check for updates",
+            (Locale::ZhCn, StringKey::DownloadAndUpdate) => "下载并更新",
+            (Locale::EnUs, StringKey::DownloadAndUpdate) => "Download and update",
+            (Locale::ZhCn, StringKey::AutoCheckUpdates) => "启动时自动检查更新",
+            (Locale::EnUs, StringKey::AutoCheckUpdates) => "Check for updates on startup",
+            (Locale::ZhCn, StringKey::EnableAutoCheckUpdates) => "开启启动时自动检查更新",
+            (Locale::EnUs, StringKey::EnableAutoCheckUpdates) => {
+                "Enable check for updates on startup"
+            }
+            (Locale::ZhCn, StringKey::DisableAutoCheckUpdates) => "关闭启动时自动检查更新",
+            (Locale::EnUs, StringKey::DisableAutoCheckUpdates) => {
+                "Disable check for updates on startup"
+            }
+            (Locale::ZhCn, StringKey::UpdateIdle) => "尚未检查更新",
+            (Locale::EnUs, StringKey::UpdateIdle) => "Updates not checked yet",
+            (Locale::ZhCn, StringKey::UpdateChecking) => "正在检查更新...",
+            (Locale::EnUs, StringKey::UpdateChecking) => "Checking for updates...",
+            (Locale::ZhCn, StringKey::UpdateUpToDate) => "已是最新版本",
+            (Locale::EnUs, StringKey::UpdateUpToDate) => "You are up to date",
+            (Locale::ZhCn, StringKey::UpdateAvailable) => "发现新版本：{version}",
+            (Locale::EnUs, StringKey::UpdateAvailable) => "Update available: {version}",
+            (Locale::ZhCn, StringKey::UpdateDownloadingProgress) => {
+                "正在下载 {version}（{downloaded} / {total}）"
+            }
+            (Locale::EnUs, StringKey::UpdateDownloadingProgress) => {
+                "Downloading {version} ({downloaded} / {total})"
+            }
+            (Locale::ZhCn, StringKey::UpdateDownloadingBytes) => "正在下载 {version}（{downloaded}）",
+            (Locale::EnUs, StringKey::UpdateDownloadingBytes) => {
+                "Downloading {version} ({downloaded})"
+            }
+            (Locale::ZhCn, StringKey::UpdateVerifying) => "正在校验 {version}...",
+            (Locale::EnUs, StringKey::UpdateVerifying) => "Verifying {version}...",
+            (Locale::ZhCn, StringKey::UpdateApplying) => "正在应用更新 {version} 并准备重启...",
+            (Locale::EnUs, StringKey::UpdateApplying) => {
+                "Applying update {version} and preparing to restart..."
+            }
+            (Locale::ZhCn, StringKey::UpdateFailedStatus) => "更新失败：{reason}",
+            (Locale::EnUs, StringKey::UpdateFailedStatus) => "Update failed: {reason}",
+            (Locale::ZhCn, StringKey::UpdateReleaseLinkHint) => "发布页面：{url}",
+            (Locale::EnUs, StringKey::UpdateReleaseLinkHint) => "Release page: {url}",
+            (Locale::ZhCn, StringKey::UpdateUnsupportedInPlaceHint) => {
+                "当前运行方式不支持原地替换，请前往发布页面下载：{url}"
+            }
+            (Locale::EnUs, StringKey::UpdateUnsupportedInPlaceHint) => {
+                "In-place update is unsupported in this run mode. Download from the release page: {url}"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorDisabled) => "当前构建未启用在线更新",
+            (Locale::EnUs, StringKey::UpdateErrorDisabled) => {
+                "Online updates are disabled in this build"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorNetworkFailed) => "无法连接更新服务，请稍后重试",
+            (Locale::EnUs, StringKey::UpdateErrorNetworkFailed) => {
+                "Could not reach the update service. Try again later"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorInvalidResponse) => "更新响应格式无效",
+            (Locale::EnUs, StringKey::UpdateErrorInvalidResponse) => {
+                "The update response format is invalid"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorInsecureUrl) => "已拒绝非 HTTPS 的更新地址",
+            (Locale::EnUs, StringKey::UpdateErrorInsecureUrl) => {
+                "Rejected a non-HTTPS update URL"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorHostDisallowed) => {
+                "已拒绝非 GitHub 官方域名的更新地址"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorHostDisallowed) => {
+                "Rejected an update URL outside the official GitHub host allowlist"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorInvalidVersion) => "发布版本号格式无效",
+            (Locale::EnUs, StringKey::UpdateErrorInvalidVersion) => {
+                "The release version number is invalid"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorVersionNotNewer) => {
+                "已拒绝非递增或降级版本"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorVersionNotNewer) => {
+                "Rejected a non-increasing or downgrade version"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorAssetMissing) => {
+                "未找到适用于当前平台的更新包"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorAssetMissing) => {
+                "No update archive was found for this platform"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorChecksumMissing) => {
+                "未找到匹配的 SHA-256 校验文件"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorChecksumMissing) => {
+                "No matching SHA-256 checksum file was found"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorChecksumMismatch) => {
+                "SHA-256 校验失败，已清理临时文件并保留当前版本"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorChecksumMismatch) => {
+                "SHA-256 verification failed. Temporary files were cleaned up and the current version was kept"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorDownloadFailed) => {
+                "更新包下载失败或内容不完整"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorDownloadFailed) => {
+                "The update download failed or was incomplete"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorUnsupportedInstall) => {
+                "当前运行方式不支持原地替换更新"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorUnsupportedInstall) => {
+                "In-place update is not supported in this run mode"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorPermissionDenied) => {
+                "安装目录无写入权限，已保留当前版本"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorPermissionDenied) => {
+                "Permission denied writing to the install directory. The current version was kept"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorApplyFailed) => {
+                "解压或替换失败，已回滚并保留当前版本"
+            }
+            (Locale::EnUs, StringKey::UpdateErrorApplyFailed) => {
+                "Extracting or applying the update failed. Rolled back and kept the current version"
+            }
+            (Locale::ZhCn, StringKey::UpdateErrorBusy) => "更新操作正在进行中",
+            (Locale::EnUs, StringKey::UpdateErrorBusy) => "An update operation is already running",
+            (Locale::ZhCn, StringKey::UpdateErrorUnknown) => "未知更新错误",
+            (Locale::EnUs, StringKey::UpdateErrorUnknown) => "Unknown update error",
             (Locale::ZhCn, StringKey::OpenHistoryShortcutDescription) => "打开流光剪历史",
             (Locale::EnUs, StringKey::OpenHistoryShortcutDescription) => "Open Luma Clip history",
             (Locale::ZhCn, StringKey::CapabilityHotkeyNotRegistered) => "全局快捷键尚未注册",
@@ -2089,6 +2320,74 @@ impl Localizer {
     /// 返回指定自动粘贴失败原因的本地化文案
     pub fn paste_failure_message(self, reason: PasteFailureReason) -> &'static str {
         self.text(paste_failure_reason_key(reason))
+    }
+
+    /// 返回指定更新错误码的本地化文案
+    pub fn update_error_message(self, code: UpdateErrorCode) -> &'static str {
+        self.text(update_error_code_key(code))
+    }
+
+    /// 格式化当前在线更新状态为完整的本地化用户文案
+    pub fn update_status_text(self, state: &UpdateState, in_place_supported: bool) -> String {
+        match state {
+            UpdateState::Idle => self.text(StringKey::UpdateIdle).to_owned(),
+            UpdateState::Checking => self.text(StringKey::UpdateChecking).to_owned(),
+            UpdateState::UpToDate => self.text(StringKey::UpdateUpToDate).to_owned(),
+            UpdateState::Available(release) => {
+                let headline =
+                    self.template(StringKey::UpdateAvailable, &[("version", &release.version)]);
+                if in_place_supported {
+                    headline
+                } else {
+                    let hint = self.template(
+                        StringKey::UpdateUnsupportedInPlaceHint,
+                        &[("url", &release.release_url)],
+                    );
+                    format!("{headline}; {hint}")
+                }
+            }
+            UpdateState::Downloading {
+                version,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                let downloaded = format_byte_size(*downloaded_bytes);
+                match total_bytes {
+                    Some(total) => {
+                        let total_text = format_byte_size(*total);
+                        self.template(
+                            StringKey::UpdateDownloadingProgress,
+                            &[
+                                ("version", version),
+                                ("downloaded", &downloaded),
+                                ("total", &total_text),
+                            ],
+                        )
+                    }
+                    None => self.template(
+                        StringKey::UpdateDownloadingBytes,
+                        &[("version", version), ("downloaded", &downloaded)],
+                    ),
+                }
+            }
+            UpdateState::Verifying { version } => {
+                self.template(StringKey::UpdateVerifying, &[("version", version)])
+            }
+            UpdateState::Applying { version } => {
+                self.template(StringKey::UpdateApplying, &[("version", version)])
+            }
+            UpdateState::Failed { code, release_url } => {
+                let reason = self.update_error_message(*code);
+                let message = self.template(StringKey::UpdateFailedStatus, &[("reason", reason)]);
+                match release_url {
+                    Some(url) => {
+                        let hint = self.template(StringKey::UpdateReleaseLinkHint, &[("url", url)]);
+                        format!("{message}; {hint}")
+                    }
+                    None => message,
+                }
+            }
+        }
     }
 
     /// 返回指定能力不可用原因的本地化文案
@@ -2954,6 +3253,12 @@ pub struct UiState {
     pub hotkey_input_active: bool,
     /// 设置页正在录入的全局快捷键草案
     pub hotkey_draft: String,
+    /// 当前已忽略来源应用的确定性升序规范化列表
+    pub ignored_source_apps: Vec<String>,
+    /// 设置页是否正在录入新的忽略来源应用
+    pub ignored_source_app_input_active: bool,
+    /// 设置页正在录入的忽略来源应用草案
+    pub ignored_source_app_draft: String,
 }
 
 impl Default for UiState {
@@ -2970,6 +3275,9 @@ impl Default for UiState {
             registered_hotkey: String::new(),
             hotkey_input_active: false,
             hotkey_draft: String::new(),
+            ignored_source_apps: Vec::new(),
+            ignored_source_app_input_active: false,
+            ignored_source_app_draft: String::new(),
         }
     }
 }
@@ -3018,6 +3326,7 @@ impl UiState {
     ///
     /// @param current 当前已注册的快捷键描述
     pub fn begin_hotkey_input(&mut self, current: impl Into<String>) {
+        self.ignored_source_app_input_active = false;
         self.registered_hotkey = current.into();
         self.hotkey_draft.clear();
         self.hotkey_input_active = true;
@@ -3039,6 +3348,41 @@ impl UiState {
         self.hotkey_input_active = false;
         self.hotkey_draft.clear();
         self.status_message = Some(self.localizer().text(StringKey::HotkeyUpdated).to_owned());
+    }
+
+    /// 同步完整的规范化已忽略来源应用列表（确定性升序去重）
+    ///
+    /// @param apps 已忽略来源应用标识列表
+    pub fn set_ignored_source_apps(&mut self, mut apps: Vec<String>) {
+        apps.retain(|name| !name.is_empty());
+        apps.sort();
+        apps.dedup();
+        self.ignored_source_apps = apps;
+    }
+
+    /// 进入忽略来源应用录入状态
+    pub fn begin_ignored_source_app_input(&mut self) {
+        self.hotkey_input_active = false;
+        self.hotkey_draft.clear();
+        self.ignored_source_app_input_active = true;
+        self.status_message = Some(
+            self.localizer()
+                .text(StringKey::IgnoredSourceAppInputPrompt)
+                .to_owned(),
+        );
+    }
+
+    /// 取消忽略来源应用录入状态
+    pub fn cancel_ignored_source_app_input(&mut self) {
+        self.ignored_source_app_input_active = false;
+        self.ignored_source_app_draft.clear();
+        self.status_message = None;
+    }
+
+    /// 完成忽略来源应用录入并清空草案
+    pub fn finish_ignored_source_app_input(&mut self) {
+        self.ignored_source_app_input_active = false;
+        self.ignored_source_app_draft.clear();
     }
 
     /// 获取当前本地化文本访问器
@@ -3379,6 +3723,24 @@ impl UiState {
                         .template(StringKey::PasteFailedStatus, &[("reason", reason)]),
                 );
             }
+            UiEvent::SourceAppIgnoreChanged {
+                process_name,
+                ignored,
+            } => {
+                if *ignored {
+                    if !process_name.is_empty() && !self.ignored_source_apps.contains(process_name)
+                    {
+                        self.ignored_source_apps.push(process_name.clone());
+                        self.ignored_source_apps.sort();
+                        self.ignored_source_apps.dedup();
+                    }
+                } else {
+                    self.ignored_source_apps.retain(|name| name != process_name);
+                }
+            }
+            UiEvent::IgnoredSourceAppsChanged { apps } => {
+                self.set_ignored_source_apps(apps.clone());
+            }
             UiEvent::Error { code } => {
                 self.status_message = Some(self.localizer().error_message(*code).to_owned())
             }
@@ -3471,6 +3833,41 @@ pub const fn paste_failure_reason_key(reason: PasteFailureReason) -> StringKey {
         PasteFailureReason::AutoPasteUnavailable => StringKey::PasteFailureAutoPasteUnavailable,
         PasteFailureReason::AutoPasteFailed => StringKey::PasteFailureAutoPasteFailed,
         PasteFailureReason::Unknown => StringKey::PasteFailureUnknown,
+    }
+}
+
+/// 将在线更新错误码映射为可翻译字符串键
+pub const fn update_error_code_key(code: UpdateErrorCode) -> StringKey {
+    match code {
+        UpdateErrorCode::Disabled => StringKey::UpdateErrorDisabled,
+        UpdateErrorCode::NetworkFailed => StringKey::UpdateErrorNetworkFailed,
+        UpdateErrorCode::InvalidResponse => StringKey::UpdateErrorInvalidResponse,
+        UpdateErrorCode::InsecureUrl => StringKey::UpdateErrorInsecureUrl,
+        UpdateErrorCode::HostDisallowed => StringKey::UpdateErrorHostDisallowed,
+        UpdateErrorCode::InvalidVersion => StringKey::UpdateErrorInvalidVersion,
+        UpdateErrorCode::VersionNotNewer => StringKey::UpdateErrorVersionNotNewer,
+        UpdateErrorCode::AssetMissing => StringKey::UpdateErrorAssetMissing,
+        UpdateErrorCode::ChecksumMissing => StringKey::UpdateErrorChecksumMissing,
+        UpdateErrorCode::ChecksumMismatch => StringKey::UpdateErrorChecksumMismatch,
+        UpdateErrorCode::DownloadFailed => StringKey::UpdateErrorDownloadFailed,
+        UpdateErrorCode::UnsupportedInstall => StringKey::UpdateErrorUnsupportedInstall,
+        UpdateErrorCode::PermissionDenied => StringKey::UpdateErrorPermissionDenied,
+        UpdateErrorCode::ApplyFailed => StringKey::UpdateErrorApplyFailed,
+        UpdateErrorCode::Busy => StringKey::UpdateErrorBusy,
+        UpdateErrorCode::Unknown => StringKey::UpdateErrorUnknown,
+    }
+}
+
+/// 将字节数格式化为简明可读大小文本
+fn format_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{:.1} MB", bytes as f64 / MB)
     }
 }
 
@@ -4697,5 +5094,192 @@ mod localization_and_preview_tests {
             LibraryRowMetrics::from_font_metrics(-4.0, 20.0).row_height(),
             80.0
         );
+    }
+
+    #[test]
+    fn ignored_source_apps_strings_are_localized_in_both_locales() {
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+        for key in [
+            StringKey::IgnoredSourceApps,
+            StringKey::IgnoredSourceAppsEmpty,
+            StringKey::IgnoredSourceAppPlaceholder,
+            StringKey::AddIgnoredSourceApp,
+            StringKey::UnignoreSourceApp,
+            StringKey::IgnoredSourceAppInputPrompt,
+        ] {
+            let zh_text = zh.text(key);
+            let en_text = en.text(key);
+            assert!(!zh_text.is_empty(), "{key:?} zh-CN should not be empty");
+            assert!(!en_text.is_empty(), "{key:?} en-US should not be empty");
+            assert_ne!(zh_text, en_text, "{key:?} should differ between locales");
+        }
+    }
+
+    #[test]
+    fn ui_state_tracks_ignored_source_apps_events_and_input_lifecycle() {
+        let mut ui = UiState::default();
+        ui.apply_event(&UiEvent::IgnoredSourceAppsChanged {
+            apps: vec![
+                "zoom".into(),
+                "1password".into(),
+                "1password".into(),
+                "".into(),
+            ],
+        });
+        assert_eq!(ui.ignored_source_apps, vec!["1password", "zoom"]);
+
+        ui.apply_event(&UiEvent::SourceAppIgnoreChanged {
+            process_name: "bitwarden".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            ui.ignored_source_apps,
+            vec!["1password", "bitwarden", "zoom"]
+        );
+
+        ui.apply_event(&UiEvent::SourceAppIgnoreChanged {
+            process_name: "zoom".into(),
+            ignored: false,
+        });
+        assert_eq!(ui.ignored_source_apps, vec!["1password", "bitwarden"]);
+
+        ui.begin_hotkey_input("Ctrl+Shift+V");
+        assert!(ui.hotkey_input_active);
+        ui.begin_ignored_source_app_input();
+        assert!(!ui.hotkey_input_active);
+        assert!(ui.ignored_source_app_input_active);
+        ui.ignored_source_app_draft = "KeePassXC".into();
+        ui.cancel_ignored_source_app_input();
+        assert!(!ui.ignored_source_app_input_active);
+        assert!(ui.ignored_source_app_draft.is_empty());
+
+        ui.begin_ignored_source_app_input();
+        ui.ignored_source_app_draft = "1Password".into();
+        ui.finish_ignored_source_app_input();
+        assert!(!ui.ignored_source_app_input_active);
+        assert!(ui.ignored_source_app_draft.is_empty());
+    }
+
+    /// 每一个 UpdateErrorCode 在简体中文和英文下都应有非空、互异且符合语言边界的文案
+    #[test]
+    fn every_update_error_code_is_exhaustively_localized() {
+        use std::collections::HashSet;
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+        let mut seen_zh = HashSet::new();
+        let mut seen_en = HashSet::new();
+
+        for &code in UpdateErrorCode::ALL {
+            let zh_msg = zh.update_error_message(code);
+            let en_msg = en.update_error_message(code);
+            assert!(!zh_msg.trim().is_empty(), "empty zh message for {code:?}");
+            assert!(!en_msg.trim().is_empty(), "empty en message for {code:?}");
+            assert!(
+                contains_cjk(zh_msg),
+                "zh message for {code:?} should contain CJK: {zh_msg}"
+            );
+            assert!(
+                !contains_cjk(en_msg),
+                "en message for {code:?} should not contain CJK: {en_msg}"
+            );
+            assert!(seen_zh.insert(zh_msg), "duplicate zh message for {code:?}");
+            assert!(seen_en.insert(en_msg), "duplicate en message for {code:?}");
+        }
+    }
+
+    /// 所有在线更新状态都应完整输出双语文案、进度、不支持原地替换链接与失败原因
+    #[test]
+    fn update_status_text_covers_all_states_in_both_locales() {
+        use lumaclip_application::update::{UpdateAssetInfo, UpdateReleaseInfo};
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+        let release = UpdateReleaseInfo {
+            version: "0.2.0".into(),
+            release_url: "https://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0".into(),
+            asset: UpdateAssetInfo {
+                name: "lumaclip-0.2.0-darwin-arm64-app.tar.gz".into(),
+                download_url: "https://github.com/kevinjoy89/LumaClip/releases/download/v0.2.0/lumaclip-0.2.0-darwin-arm64-app.tar.gz".into(),
+                size_bytes: Some(2048),
+            },
+            checksum_asset: UpdateAssetInfo {
+                name: "lumaclip-0.2.0-darwin-arm64-app.tar.gz.sha256".into(),
+                download_url: "https://objects.githubusercontent.com/lumaclip/checksum".into(),
+                size_bytes: Some(96),
+            },
+        };
+
+        assert!(zh
+            .update_status_text(&UpdateState::Idle, true)
+            .contains("尚未"));
+        assert!(!contains_cjk(
+            &en.update_status_text(&UpdateState::Idle, true)
+        ));
+        assert!(zh
+            .update_status_text(&UpdateState::Checking, true)
+            .contains("检查"));
+        assert!(en
+            .update_status_text(&UpdateState::UpToDate, true)
+            .contains("up to date"));
+
+        let available_supported =
+            en.update_status_text(&UpdateState::Available(release.clone()), true);
+        assert!(available_supported.contains("0.2.0"));
+        assert!(!available_supported.contains("In-place update is unsupported"));
+
+        let available_unsupported =
+            en.update_status_text(&UpdateState::Available(release.clone()), false);
+        assert!(available_unsupported.contains("In-place update is unsupported"));
+        assert!(available_unsupported.contains(&release.release_url));
+
+        let downloading_known = zh.update_status_text(
+            &UpdateState::Downloading {
+                version: "0.2.0".into(),
+                downloaded_bytes: 1024,
+                total_bytes: Some(2048),
+            },
+            true,
+        );
+        assert!(downloading_known.contains("1.0 KB"));
+        assert!(downloading_known.contains("2.0 KB"));
+
+        let downloading_unknown = en.update_status_text(
+            &UpdateState::Downloading {
+                version: "0.2.0".into(),
+                downloaded_bytes: 512,
+                total_bytes: None,
+            },
+            true,
+        );
+        assert!(downloading_unknown.contains("512 B"));
+        assert!(!contains_cjk(&downloading_unknown));
+
+        assert!(zh
+            .update_status_text(
+                &UpdateState::Verifying {
+                    version: "0.2.0".into(),
+                },
+                true
+            )
+            .contains("校验"));
+        assert!(en
+            .update_status_text(
+                &UpdateState::Applying {
+                    version: "0.2.0".into(),
+                },
+                true
+            )
+            .contains("Applying"));
+
+        let failed = en.update_status_text(
+            &UpdateState::Failed {
+                code: UpdateErrorCode::ChecksumMismatch,
+                release_url: Some(release.release_url.clone()),
+            },
+            true,
+        );
+        assert!(failed.contains("SHA-256 verification failed"));
+        assert!(failed.contains(&release.release_url));
+        assert!(!contains_cjk(&failed));
     }
 }

@@ -14,6 +14,7 @@ use gpui::{
     WindowAppearance,
 };
 use gpui_platform::application;
+use lumaclip_application::update::UpdateState;
 #[cfg(test)]
 use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
@@ -550,6 +551,30 @@ fn shell_input_for_key_for_view_with_composition(
                 _ => shortcut_from_keystroke(event).map(ShellInput::TextInput),
             };
         }
+        if view.ui.ignored_source_app_input_active {
+            return match key {
+                "escape" => Some(ShellInput::Escape),
+                "enter" | "return" => Some(ShellInput::Key(crate::KeyInput::Enter)),
+                "backspace" => {
+                    let mut text = view.ui.ignored_source_app_draft.clone();
+                    text.pop();
+                    Some(ShellInput::TextInput(text))
+                }
+                "space" if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                    let mut text = view.ui.ignored_source_app_draft.clone();
+                    text.push(' ');
+                    Some(ShellInput::TextInput(text))
+                }
+                _ if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                    let character = event.keystroke.key_char.as_deref()?;
+                    Some(ShellInput::TextInput(format!(
+                        "{}{}",
+                        view.ui.ignored_source_app_draft, character
+                    )))
+                }
+                _ => None,
+            };
+        }
         return match key {
             "escape" => Some(ShellInput::Escape),
             "tab" => Some(ShellInput::Key(if modifiers.shift {
@@ -777,6 +802,14 @@ fn settings_action_label(action: SettingsAction, settings: &SettingsRoot) -> &'s
         SettingsAction::LocaleZhCn => localizer.text(StringKey::SimplifiedChinese),
         SettingsAction::LocaleEnUs => localizer.text(StringKey::English),
         SettingsAction::Hotkey => localizer.text(StringKey::ConfigureHotkey),
+        SettingsAction::AutoCheckUpdates => {
+            if settings.auto_check_updates {
+                localizer.text(StringKey::DisableAutoCheckUpdates)
+            } else {
+                localizer.text(StringKey::EnableAutoCheckUpdates)
+            }
+        }
+        SettingsAction::CheckForUpdates => localizer.text(StringKey::CheckForUpdates),
     }
 }
 
@@ -1552,6 +1585,13 @@ pub struct SettingsRoot {
     registered_hotkey: String,
     hotkey_input_active: bool,
     hotkey_draft: String,
+    ignored_source_apps: Vec<String>,
+    ignored_source_app_input_active: bool,
+    ignored_source_app_draft: String,
+    current_version: String,
+    auto_check_updates: bool,
+    update_state: UpdateState,
+    update_in_place_supported: bool,
     tokens: VisualTokens,
     capabilities: PlatformCapabilities,
     status_message: Option<String>,
@@ -1572,10 +1612,22 @@ impl SettingsRoot {
             registered_hotkey: view.ui.registered_hotkey.clone(),
             hotkey_input_active: view.ui.hotkey_input_active,
             hotkey_draft: view.ui.hotkey_draft.clone(),
+            ignored_source_apps: view.ui.ignored_source_apps.clone(),
+            ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
+            ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
+            current_version: view.current_version.clone(),
+            auto_check_updates: view.auto_check_updates,
+            update_state: view.update_state.clone(),
+            update_in_place_supported: view.update_in_place_supported,
             tokens: view.ui.tokens,
             capabilities: view.capabilities.clone(),
             status_message: view.ui.status_message.clone(),
         }
+    }
+
+    /// 返回当前同步到设置页的规范化已忽略来源应用列表
+    pub fn ignored_source_apps(&self) -> &[String] {
+        &self.ignored_source_apps
     }
 
     /// 返回设置页面是否可见。
@@ -1624,8 +1676,19 @@ impl SettingsRoot {
         } else {
             localizer.text(StringKey::Disabled)
         };
+        let auto_check_updates = if self.auto_check_updates {
+            localizer.text(StringKey::Enabled)
+        } else {
+            localizer.text(StringKey::Disabled)
+        };
+        let version_label = localizer.template(
+            StringKey::CurrentVersion,
+            &[("version", &self.current_version)],
+        );
+        let update_status =
+            localizer.update_status_text(&self.update_state, self.update_in_place_supported);
         let status = format!(
-            "{}: {}; {}: {}; {}: {}; {}: {}; {}: {}",
+            "{}: {}; {}: {}; {}: {}; {}: {}; {}: {}; {}: {}",
             localizer.text(StringKey::AutoPaste),
             auto_paste,
             localizer.text(StringKey::Capture),
@@ -1636,6 +1699,8 @@ impl SettingsRoot {
             language,
             localizer.text(StringKey::Theme),
             theme,
+            localizer.text(StringKey::AutoCheckUpdates),
+            auto_check_updates,
         );
         let tokens = self.tokens;
         div()
@@ -1649,8 +1714,32 @@ impl SettingsRoot {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::Settings))
                     .child(status)
+                    .child(format!(
+                        "{}: {version_label}; {update_status}",
+                        localizer.text(StringKey::Updates)
+                    ))
+                    .child(self.ignored_source_apps_element(localizer))
             })
             .into_any_element()
+    }
+
+    fn ignored_source_apps_element(&self, localizer: crate::Localizer) -> AnyElement {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(localizer.text(StringKey::IgnoredSourceApps));
+        if self.ignored_source_apps.is_empty() {
+            section = section.child(localizer.text(StringKey::IgnoredSourceAppsEmpty));
+        } else {
+            for app in &self.ignored_source_apps {
+                section = section.child(format!(
+                    "{app} [{}]",
+                    localizer.text(StringKey::UnignoreSourceApp)
+                ));
+            }
+        }
+        section.into_any_element()
     }
 }
 
@@ -1760,6 +1849,13 @@ impl ResidentRoot {
                 registered_hotkey: view.ui.registered_hotkey.clone(),
                 hotkey_input_active: view.ui.hotkey_input_active,
                 hotkey_draft: view.ui.hotkey_draft.clone(),
+                ignored_source_apps: view.ui.ignored_source_apps.clone(),
+                ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
+                ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
+                current_version: view.current_version.clone(),
+                auto_check_updates: view.auto_check_updates,
+                update_state: view.update_state.clone(),
+                update_in_place_supported: view.update_in_place_supported,
                 tokens: view.ui.tokens,
                 capabilities: view.capabilities.clone(),
                 status_message: view.ui.status_message.clone(),
@@ -3733,8 +3829,24 @@ impl NativeResidentView {
         let tokens = settings.tokens;
         let capability_label = capability_summary(&settings.capabilities, settings.locale);
         let status_label = settings.status_message.clone().unwrap_or_default();
+        let version_label = localizer.template(
+            StringKey::CurrentVersion,
+            &[("version", &settings.current_version)],
+        );
+        let auto_check_label = format!(
+            "{}: {}",
+            localizer.text(StringKey::AutoCheckUpdates),
+            if settings.auto_check_updates {
+                localizer.text(StringKey::Enabled)
+            } else {
+                localizer.text(StringKey::Disabled)
+            }
+        );
+        let update_status_label = localizer
+            .update_status_text(&settings.update_state, settings.update_in_place_supported);
+        let show_download_button = matches!(settings.update_state, UpdateState::Available(_));
         let view = self.runtime.view();
-        let buttons = SETTINGS_ACTIONS
+        let mut buttons = SETTINGS_ACTIONS
             .iter()
             .enumerate()
             .map(|(index, action)| {
@@ -3754,6 +3866,23 @@ impl NativeResidentView {
                 .into_any_element()
             })
             .collect::<Vec<_>>();
+        if show_download_button {
+            buttons.push(
+                self.settings_button(
+                    "settings-download-and-update",
+                    localizer.text(StringKey::DownloadAndUpdate).to_owned(),
+                    TrayCommand::DownloadAndUpdate,
+                    SettingsButtonPresentation {
+                        tokens,
+                        focused: false,
+                        focus_handle: None,
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
+        let ignored_section = self.settings_ignored_source_apps_element(settings, localizer, cx);
         div()
             .size_full()
             .when(settings.visible, |root| {
@@ -3778,9 +3907,118 @@ impl NativeResidentView {
                         localizer.text(StringKey::Hotkey),
                         hotkey_value
                     ))
+                    .child(localizer.text(StringKey::Updates))
+                    .child(version_label)
+                    .child(auto_check_label)
+                    .child(update_status_label)
                     .children(buttons)
+                    .child(ignored_section)
             })
             .into_any_element()
+    }
+
+    /// 构造设置页中的“已忽略来源应用”管理区块
+    fn settings_ignored_source_apps_element(
+        &self,
+        settings: &SettingsRoot,
+        localizer: crate::Localizer,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = settings.tokens;
+        let input_text = if settings.ignored_source_app_draft.is_empty() {
+            localizer
+                .text(StringKey::IgnoredSourceAppPlaceholder)
+                .to_owned()
+        } else {
+            settings.ignored_source_app_draft.clone()
+        };
+        let input_control = div()
+            .id("settings-ignored-source-app-input")
+            .role(Role::TextInput)
+            .tab_index(0)
+            .aria_label(
+                localizer
+                    .text(StringKey::IgnoredSourceAppPlaceholder)
+                    .to_owned(),
+            )
+            .p_2()
+            .cursor_text()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .when(settings.ignored_source_app_input_active, |el| {
+                el.border_1()
+                    .border_color(rgb(color_value(tokens.focus_ring)))
+            })
+            .child(input_text)
+            .on_click(cx.listener(|this, event, _window, cx| {
+                if click_activates_control(event) {
+                    this.dispatch_tray(TrayCommand::BeginIgnoredSourceAppInput, cx);
+                }
+            }));
+        let add_draft = settings.ignored_source_app_draft.clone();
+        let add_button = self.settings_button(
+            "settings-add-ignored-source-app",
+            localizer.text(StringKey::AddIgnoredSourceApp).to_owned(),
+            TrayCommand::SetSourceAppIgnored {
+                process_name: add_draft,
+                ignored: true,
+            },
+            SettingsButtonPresentation {
+                tokens,
+                focused: false,
+                focus_handle: None,
+            },
+            cx,
+        );
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(localizer.text(StringKey::IgnoredSourceApps))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(input_control)
+                    .child(add_button),
+            );
+        if settings.ignored_source_apps.is_empty() {
+            section = section.child(localizer.text(StringKey::IgnoredSourceAppsEmpty));
+        } else {
+            for (index, app) in settings.ignored_source_apps.iter().enumerate() {
+                let unignore_label = localizer.text(StringKey::UnignoreSourceApp).to_owned();
+                let process_name = app.clone();
+                let unignore_button = div()
+                    .id(("settings-unignore-source-app", index))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .aria_label(format!("{unignore_label}: {app}"))
+                    .p_1()
+                    .cursor_pointer()
+                    .bg(rgb(color_value(tokens.panel_background)))
+                    .child(unignore_label)
+                    .on_click(cx.listener(move |this, event, _window, cx| {
+                        if click_activates_control(event) {
+                            this.dispatch_tray(
+                                TrayCommand::SetSourceAppIgnored {
+                                    process_name: process_name.clone(),
+                                    ignored: false,
+                                },
+                                cx,
+                            );
+                        }
+                    }));
+                section = section.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(app.clone())
+                        .child(unignore_button),
+                );
+            }
+        }
+        section.into_any_element()
     }
 
     /// 判断 Library 维护动作是否持有逻辑或真实 GPUI 焦点
@@ -5085,7 +5323,10 @@ impl NativeResidentView {
         for command in NativeTray::poll_commands() {
             if matches!(
                 command,
-                TrayCommand::OpenHistory | TrayCommand::OpenLibrary | TrayCommand::OpenSettings
+                TrayCommand::OpenHistory
+                    | TrayCommand::OpenLibrary
+                    | TrayCommand::OpenSettings
+                    | TrayCommand::CheckForUpdates
             ) {
                 explicit_wake = true;
             }
@@ -7663,6 +7904,7 @@ mod tests {
                 locale: SettingsLocale::EnUs,
                 reduced_motion: true,
                 hotkey: Some("Ctrl+Alt+K".into()),
+                auto_check_updates: false,
             })
             .expect("保存持久化设置失败");
         let service = ApplicationService::new(
@@ -7808,6 +8050,55 @@ mod tests {
         assert_eq!(
             runtime.view().ui.tokens,
             VisualTokens::for_scheme(ColorScheme::Light)
+        );
+    }
+
+    #[test]
+    fn settings_root_and_key_routing_support_ignored_source_app_input() {
+        let service = ApplicationService::new(
+            FakeHistory::with_ignored_source_apps(["Zoom", "1Password"]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenSettings);
+        let root = SettingsRoot::from_shell(&shell);
+        assert_eq!(root.ignored_source_apps(), &["1password", "zoom"]);
+
+        shell.handle_tray(TrayCommand::BeginIgnoredSourceAppInput);
+        shell.handle_input(ShellInput::TextInput("Visual".to_owned()));
+        let view = shell.view().clone();
+
+        let key_event = |key: &str, key_char: Option<&str>| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: key.to_owned(),
+                key_char: key_char.map(str::to_owned),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("space", None)),
+            Some(ShellInput::TextInput("Visual ".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("s", Some("S"))),
+            Some(ShellInput::TextInput("VisualS".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("backspace", None)),
+            Some(ShellInput::TextInput("Visua".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("enter", None)),
+            Some(ShellInput::Key(crate::KeyInput::Enter))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("escape", None)),
+            Some(ShellInput::Escape)
         );
     }
 }
