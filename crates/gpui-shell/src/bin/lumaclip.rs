@@ -255,7 +255,7 @@ fn native_hotkey() -> Box<dyn GlobalHotkeyPort> {
 fn native_observation_source(_bootstrap: CaptureBootstrap) -> Box<dyn ClipboardObservationPort> {
     #[cfg(target_os = "macos")]
     {
-        return macos_observation_source(_bootstrap);
+        macos_observation_source(_bootstrap)
     }
     #[cfg(not(target_os = "macos"))]
     {
