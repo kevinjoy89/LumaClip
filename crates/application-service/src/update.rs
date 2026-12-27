@@ -160,7 +160,9 @@ impl UpdateError {
     /// 创建附带 GitHub Release 页面链接的更新错误
     pub fn with_release_url(code: UpdateErrorCode, release_url: impl Into<String>) -> Self {
         let candidate = release_url.into();
-        let validated = validate_update_url(&candidate).ok().map(|()| candidate);
+        let validated = validate_release_page_url(&candidate)
+            .ok()
+            .map(|()| candidate);
         Self {
             code,
             release_url: validated,
@@ -207,7 +209,10 @@ pub fn parse_semantic_version(input: &str) -> Result<SemanticVersion, UpdateErro
 
 fn parse_semver_part(part: Option<&str>) -> Result<u64, UpdateErrorCode> {
     let value = part.ok_or(UpdateErrorCode::InvalidVersion)?;
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+    if value.is_empty()
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+        || (value.len() > 1 && value.starts_with('0'))
+    {
         return Err(UpdateErrorCode::InvalidVersion);
     }
     value
@@ -261,6 +266,54 @@ pub fn validate_update_url(url: &str) -> Result<(), UpdateErrorCode> {
     } else {
         Err(UpdateErrorCode::HostDisallowed)
     }
+}
+
+/// 解析已经通过 HTTPS/主机白名单检查的 URL 的归一化主机名与路径
+fn split_validated_url_host_and_path(url: &str) -> Result<(String, &str), UpdateErrorCode> {
+    validate_update_url(url)?;
+    let (_, rest) = url.split_once("://").ok_or(UpdateErrorCode::InsecureUrl)?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host = authority
+        .split_once(':')
+        .map_or(authority, |(host, _)| host)
+        .to_ascii_lowercase();
+    let path = &rest[authority_end..];
+    Ok((host, path))
+}
+
+/// 校验 GitHub Release 页面 URL（须位于 `https://github.com/kevinjoy89/LumaClip` 路径边界下）
+pub fn validate_release_page_url(url: &str) -> Result<(), UpdateErrorCode> {
+    let (host, path) = split_validated_url_host_and_path(url)?;
+    if host != "github.com" {
+        return Err(UpdateErrorCode::HostDisallowed);
+    }
+    let repo_prefix = format!("/{UPDATE_REPO}");
+    let Some(suffix) = path.strip_prefix(&repo_prefix) else {
+        return Err(UpdateErrorCode::HostDisallowed);
+    };
+    if suffix.is_empty() || suffix.starts_with(['/', '?', '#']) {
+        Ok(())
+    } else {
+        Err(UpdateErrorCode::HostDisallowed)
+    }
+}
+
+/// 校验 Release 资产或校验文件 URL
+///
+/// 须匹配 `https://github.com/kevinjoy89/LumaClip/releases/` 或官方发布资产 CDN 域名
+pub fn validate_release_asset_url(url: &str) -> Result<(), UpdateErrorCode> {
+    let (host, path) = split_validated_url_host_and_path(url)?;
+    if matches!(
+        host.as_str(),
+        "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    ) {
+        return Ok(());
+    }
+    if host == "github.com" && path.starts_with(&format!("/{UPDATE_REPO}/releases/")) {
+        return Ok(());
+    }
+    Err(UpdateErrorCode::HostDisallowed)
 }
 
 /// 计算指定平台与架构对应的非 DMG 在线更新归档文件名
@@ -460,7 +513,7 @@ pub enum UpdateState {
 
 /// 更新网络下载与平台原地替换边界
 ///
-/// 实现层（如 Ticket 10 的 GitHub Releases 适配器）负责：
+/// 实现层（如 GitHub Releases 适配器）负责：
 /// 1. 匿名只读 HTTPS 请求，不附加遥测或设备标识
 /// 2. 对每次重定向目标调用 [`validate_update_url`]
 /// 3. 下载完成后返回临时文件与 `.sha256` 文本
@@ -500,7 +553,7 @@ pub trait UpdatePort: Send {
     ) -> Result<(), UpdateError>;
 }
 
-/// 默认禁用的空更新端口（Ticket 10 将在原生入口中替换为真实 GitHub Releases 适配器）
+/// 默认禁用的空更新端口（原生入口中替换为真实 GitHub Releases 适配器）
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DisabledUpdatePort;
 
@@ -635,14 +688,7 @@ impl UpdateService {
         self.transition(UpdateState::Checking, &mut on_state);
 
         if let Err(code) = validate_update_url(UPDATE_LATEST_RELEASE_ENDPOINT) {
-            self.transition(
-                UpdateState::Failed {
-                    code,
-                    release_url: None,
-                },
-                &mut on_state,
-            );
-            return &self.state;
+            return self.fail(code, None, &mut on_state);
         }
 
         let request = UpdateCheckRequest {
@@ -654,55 +700,27 @@ impl UpdateService {
         let response = match self.port.fetch_latest_release(&request) {
             Ok(response) => response,
             Err(error) => {
-                self.transition(
-                    UpdateState::Failed {
-                        code: error.code,
-                        release_url: error.release_url,
-                    },
-                    &mut on_state,
-                );
-                return &self.state;
+                return self.fail(error.code, error.release_url, &mut on_state);
             }
         };
 
-        let release_url = match validate_update_url(&response.html_url) {
+        let release_url = match validate_release_page_url(&response.html_url) {
             Ok(()) => response.html_url.clone(),
             Err(code) => {
-                self.transition(
-                    UpdateState::Failed {
-                        code,
-                        release_url: None,
-                    },
-                    &mut on_state,
-                );
-                return &self.state;
+                return self.fail(code, None, &mut on_state);
             }
         };
 
         let current = match parse_semantic_version(&self.current_version) {
             Ok(version) => version,
             Err(code) => {
-                self.transition(
-                    UpdateState::Failed {
-                        code,
-                        release_url: Some(release_url),
-                    },
-                    &mut on_state,
-                );
-                return &self.state;
+                return self.fail(code, Some(release_url), &mut on_state);
             }
         };
         let candidate = match parse_semantic_version(&response.tag_name) {
             Ok(version) => version,
             Err(code) => {
-                self.transition(
-                    UpdateState::Failed {
-                        code,
-                        release_url: Some(release_url),
-                    },
-                    &mut on_state,
-                );
-                return &self.state;
+                return self.fail(code, Some(release_url), &mut on_state);
             }
         };
         if candidate == current {
@@ -710,28 +728,22 @@ impl UpdateService {
             return &self.state;
         }
         if candidate < current {
-            self.transition(
-                UpdateState::Failed {
-                    code: UpdateErrorCode::VersionNotNewer,
-                    release_url: Some(release_url),
-                },
+            return self.fail(
+                UpdateErrorCode::VersionNotNewer,
+                Some(release_url),
                 &mut on_state,
             );
-            return &self.state;
         }
 
         let normalized_version = candidate.to_string();
         let Some(expected_asset) =
             expected_update_asset_name(&normalized_version, &self.os, &self.arch)
         else {
-            self.transition(
-                UpdateState::Failed {
-                    code: UpdateErrorCode::AssetMissing,
-                    release_url: Some(release_url),
-                },
+            return self.fail(
+                UpdateErrorCode::AssetMissing,
+                Some(release_url),
                 &mut on_state,
             );
-            return &self.state;
         };
 
         let Some(asset) = response
@@ -740,14 +752,11 @@ impl UpdateService {
             .find(|item| item.name == expected_asset)
             .cloned()
         else {
-            self.transition(
-                UpdateState::Failed {
-                    code: UpdateErrorCode::AssetMissing,
-                    release_url: Some(release_url),
-                },
+            return self.fail(
+                UpdateErrorCode::AssetMissing,
+                Some(release_url),
                 &mut on_state,
             );
-            return &self.state;
         };
 
         let expected_checksum = expected_checksum_asset_name(&asset.name);
@@ -757,27 +766,17 @@ impl UpdateService {
             .find(|item| item.name == expected_checksum)
             .cloned()
         else {
-            self.transition(
-                UpdateState::Failed {
-                    code: UpdateErrorCode::ChecksumMissing,
-                    release_url: Some(release_url),
-                },
+            return self.fail(
+                UpdateErrorCode::ChecksumMissing,
+                Some(release_url),
                 &mut on_state,
             );
-            return &self.state;
         };
 
-        if let Err(code) = validate_update_url(&asset.download_url)
-            .and_then(|()| validate_update_url(&checksum_asset.download_url))
+        if let Err(code) = validate_release_asset_url(&asset.download_url)
+            .and_then(|()| validate_release_asset_url(&checksum_asset.download_url))
         {
-            self.transition(
-                UpdateState::Failed {
-                    code,
-                    release_url: Some(release_url),
-                },
-                &mut on_state,
-            );
-            return &self.state;
+            return self.fail(code, Some(release_url), &mut on_state);
         }
 
         self.transition(
@@ -809,52 +808,33 @@ impl UpdateService {
         match is_newer_version(&self.current_version, &release.version) {
             Ok(true) => {}
             Ok(false) => {
-                self.transition(
-                    UpdateState::Failed {
-                        code: UpdateErrorCode::VersionNotNewer,
-                        release_url: Some(release.release_url),
-                    },
+                return self.fail(
+                    UpdateErrorCode::VersionNotNewer,
+                    Some(release.release_url),
                     &mut on_state,
                 );
-                return &self.state;
             }
             Err(code) => {
-                self.transition(
-                    UpdateState::Failed {
-                        code,
-                        release_url: Some(release.release_url),
-                    },
-                    &mut on_state,
-                );
-                return &self.state;
+                return self.fail(code, Some(release.release_url), &mut on_state);
             }
         }
 
-        if let Err(code) = validate_update_url(&release.release_url)
-            .and_then(|()| validate_update_url(&release.asset.download_url))
-            .and_then(|()| validate_update_url(&release.checksum_asset.download_url))
+        if let Err(code) = validate_release_page_url(&release.release_url)
+            .and_then(|()| validate_release_asset_url(&release.asset.download_url))
+            .and_then(|()| validate_release_asset_url(&release.checksum_asset.download_url))
         {
-            self.transition(
-                UpdateState::Failed {
-                    code,
-                    release_url: validate_update_url(&release.release_url)
-                        .ok()
-                        .map(|()| release.release_url),
-                },
-                &mut on_state,
-            );
-            return &self.state;
+            let valid_release_url = validate_release_page_url(&release.release_url)
+                .ok()
+                .map(|()| release.release_url);
+            return self.fail(code, valid_release_url, &mut on_state);
         }
 
         if !self.port.supports_in_place_update() {
-            self.transition(
-                UpdateState::Failed {
-                    code: UpdateErrorCode::UnsupportedInstall,
-                    release_url: Some(release.release_url),
-                },
+            return self.fail(
+                UpdateErrorCode::UnsupportedInstall,
+                Some(release.release_url),
                 &mut on_state,
             );
-            return &self.state;
         }
 
         let version = release.version.clone();
@@ -883,14 +863,11 @@ impl UpdateService {
         let downloaded = match downloaded {
             Ok(downloaded) => downloaded,
             Err(error) => {
-                self.transition(
-                    UpdateState::Failed {
-                        code: error.code,
-                        release_url: error.release_url.or(Some(release.release_url)),
-                    },
+                return self.fail(
+                    error.code,
+                    error.release_url.or(Some(release.release_url)),
                     &mut on_state,
                 );
-                return &self.state;
             }
         };
 
@@ -906,14 +883,7 @@ impl UpdateService {
                 Ok(hex) => hex,
                 Err(code) => {
                     self.port.cleanup_download(&downloaded);
-                    self.transition(
-                        UpdateState::Failed {
-                            code,
-                            release_url: Some(release.release_url),
-                        },
-                        &mut on_state,
-                    );
-                    return &self.state;
+                    return self.fail(code, Some(release.release_url), &mut on_state);
                 }
             };
 
@@ -921,27 +891,17 @@ impl UpdateService {
             Ok(hex) => hex,
             Err(error) => {
                 self.port.cleanup_download(&downloaded);
-                self.transition(
-                    UpdateState::Failed {
-                        code: error.code,
-                        release_url: error.release_url.or(Some(release.release_url)),
-                    },
+                return self.fail(
+                    error.code,
+                    error.release_url.or(Some(release.release_url)),
                     &mut on_state,
                 );
-                return &self.state;
             }
         };
 
         if let Err(code) = verify_sha256_match(&expected_sha256, &actual_sha256) {
             self.port.cleanup_download(&downloaded);
-            self.transition(
-                UpdateState::Failed {
-                    code,
-                    release_url: Some(release.release_url),
-                },
-                &mut on_state,
-            );
-            return &self.state;
+            return self.fail(code, Some(release.release_url), &mut on_state);
         }
 
         self.transition(
@@ -953,11 +913,9 @@ impl UpdateService {
 
         if let Err(error) = self.port.apply_and_relaunch(&release, &downloaded) {
             self.port.cleanup_download(&downloaded);
-            self.transition(
-                UpdateState::Failed {
-                    code: error.code,
-                    release_url: error.release_url.or(Some(release.release_url)),
-                },
+            return self.fail(
+                error.code,
+                error.release_url.or(Some(release.release_url)),
                 &mut on_state,
             );
         }
@@ -972,6 +930,16 @@ impl UpdateService {
                 | UpdateState::Verifying { .. }
                 | UpdateState::Applying { .. }
         )
+    }
+
+    fn fail(
+        &mut self,
+        code: UpdateErrorCode,
+        release_url: Option<String>,
+        on_state: &mut impl FnMut(&UpdateState),
+    ) -> &UpdateState {
+        self.transition(UpdateState::Failed { code, release_url }, on_state);
+        &self.state
     }
 
     fn transition(&mut self, next: UpdateState, on_state: &mut impl FnMut(&UpdateState)) {
@@ -1126,6 +1094,48 @@ mod tests {
                 "expected allowed: {allowed}"
             );
         }
+        assert_eq!(
+            validate_release_page_url("https://github.com/kevinjoy89/LumaClip"),
+            Ok(())
+        );
+        assert_eq!(
+            validate_release_page_url("https://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0"),
+            Ok(())
+        );
+        for bad_page in [
+            "https://github.com/kevinjoy89/LumaClipEvil/releases/tag/v0.2.0",
+            "https://github.com/other/repo/releases/tag/v0.2.0",
+            "https://api.github.com/repos/kevinjoy89/LumaClip/releases/latest",
+            "https://objects.githubusercontent.com/asset/123",
+        ] {
+            assert_eq!(
+                validate_release_page_url(bad_page),
+                Err(UpdateErrorCode::HostDisallowed),
+                "expected disallowed release page: {bad_page}"
+            );
+        }
+        for ok_asset in [
+            "https://github.com/kevinjoy89/LumaClip/releases/download/v0.2.0/app.tar.gz",
+            "https://objects.githubusercontent.com/asset/123",
+            "https://release-assets.githubusercontent.com/asset/456",
+        ] {
+            assert_eq!(
+                validate_release_asset_url(ok_asset),
+                Ok(()),
+                "expected allowed asset: {ok_asset}"
+            );
+        }
+        for bad_asset in [
+            "https://github.com/kevinjoy89/LumaClip/archive/main.zip",
+            "https://github.com/other/repo/releases/download/v0.2.0/app.tar.gz",
+            "https://api.github.com/repos/kevinjoy89/LumaClip/releases/latest",
+        ] {
+            assert_eq!(
+                validate_release_asset_url(bad_asset),
+                Err(UpdateErrorCode::HostDisallowed),
+                "expected disallowed asset: {bad_asset}"
+            );
+        }
         for insecure in [
             "",
             "http://api.github.com/repos/kevinjoy89/LumaClip/releases/latest",
@@ -1174,7 +1184,19 @@ mod tests {
                 patch: 3
             })
         );
-        for invalid in ["", "v", "0.2", "0.2.0.1", "0.2.0-beta.1", "0.2.a", "-1.0.0"] {
+        for invalid in [
+            "",
+            "v",
+            "0.2",
+            "0.2.0.1",
+            "0.2.0-beta.1",
+            "0.2.a",
+            "-1.0.0",
+            "01.02.03",
+            "1.00.0",
+            "0.01.0",
+            "0.1.00",
+        ] {
             assert_eq!(
                 parse_semantic_version(invalid),
                 Err(UpdateErrorCode::InvalidVersion),
@@ -1365,6 +1387,34 @@ mod tests {
             resp.assets[0].download_url = "https://evil.example/payload.tar.gz".to_owned();
         }
         let mut service = UpdateService::new("0.1.0", "macos", "aarch64", bad_host);
+        assert!(matches!(
+            service.check_for_updates(),
+            UpdateState::Failed {
+                code: UpdateErrorCode::HostDisallowed,
+                ..
+            }
+        ));
+
+        let (mut bad_page, _) = FakeUpdatePort::with_release("v0.2.0", asset);
+        if let Some(Ok(ref mut resp)) = bad_page.fetch_result {
+            resp.html_url =
+                "https://github.com/kevinjoy89/LumaClipEvil/releases/tag/v0.2.0".to_owned();
+        }
+        let mut service = UpdateService::new("0.1.0", "macos", "aarch64", bad_page);
+        assert!(matches!(
+            service.check_for_updates(),
+            UpdateState::Failed {
+                code: UpdateErrorCode::HostDisallowed,
+                release_url: None,
+            }
+        ));
+
+        let (mut bad_asset_path, _) = FakeUpdatePort::with_release("v0.2.0", asset);
+        if let Some(Ok(ref mut resp)) = bad_asset_path.fetch_result {
+            resp.assets[0].download_url =
+                "https://github.com/other/repo/releases/download/v0.2.0/payload.tar.gz".to_owned();
+        }
+        let mut service = UpdateService::new("0.1.0", "macos", "aarch64", bad_asset_path);
         assert!(matches!(
             service.check_for_updates(),
             UpdateState::Failed {

@@ -1472,7 +1472,10 @@ EOF
   ditto "$fixture_app" "$dmg_stage/LumaClip.app"
   ln -s /Applications "$dmg_stage/Applications"
   cp "$repo_root/LICENSE" "$repo_root/README.md" "$dmg_stage/"
-  hdiutil create -volname "LumaClip" -srcfolder "$dmg_stage" -ov -format UDZO "$fixture_dmg" >/dev/null
+  if ! hdiutil create -volname "LumaClip" -srcfolder "$dmg_stage" -ov -format UDZO "$fixture_dmg" >/dev/null; then
+    echo "创建 macOS DMG 测试夹具失败：$fixture_dmg" >&2
+    return 1
+  fi
   write_checksum "$fixture_dmg"
 
   printf '%s\n%s\n' "$fixture_dmg" "$fixture_app_archive"
@@ -1539,6 +1542,34 @@ run_macos_smoke() {
       return 1
     fi
   done
+
+  # 4b. 拒绝包含残余旧许可文件的 .dmg
+  bad_dir="$stage_dir/macos-legacy-dmg-stage"
+  bad_archive="$stage_dir/lumaclip-0.1.0-darwin-legacy-license.dmg"
+  rm -rf "$bad_dir" "$bad_archive" "$bad_archive.sha256"
+  mkdir -p "$bad_dir"
+  smoke_mount_dir="$stage_dir/macos-legacy-dmg-mount"
+  mkdir -p "$smoke_mount_dir"
+  hdiutil attach -nobrowse -readonly -mountpoint "$smoke_mount_dir" "$dmg_path" >/dev/null
+  ditto "$smoke_mount_dir/LumaClip.app" "$bad_dir/LumaClip.app"
+  cp "$smoke_mount_dir/LICENSE" "$smoke_mount_dir/README.md" "$bad_dir/"
+  hdiutil detach "$smoke_mount_dir" -quiet 2>/dev/null || hdiutil detach "$smoke_mount_dir" -force -quiet
+  smoke_mount_dir=""
+  ln -s /Applications "$bad_dir/Applications"
+  printf 'residual legacy license\n' > "$bad_dir/LICENSE-APACHE"
+  if ! hdiutil create -volname "LumaClip" -srcfolder "$bad_dir" -ov -format UDZO "$bad_archive" >/dev/null; then
+    echo "创建包含旧许可文件的 macOS DMG 负例失败：$bad_archive" >&2
+    return 1
+  fi
+  write_checksum "$bad_archive"
+  if verify_error="$(bash "$script_dir/verify.sh" "$bad_archive" darwin 2>&1)"; then
+    echo "verify.sh 接受了包含旧许可文件 LICENSE-APACHE 的 macOS DMG" >&2
+    return 1
+  fi
+  if ! grep -Fq "旧许可文件 LICENSE-APACHE" <<<"$verify_error"; then
+    echo "verify.sh 不是因旧许可文件 LICENSE-APACHE 拒绝 DMG：$verify_error" >&2
+    return 1
+  fi
 
   # 5. 拒绝缺少 helper 的 LumaClip.app
   bad_dir="$stage_dir/macos-no-helper"

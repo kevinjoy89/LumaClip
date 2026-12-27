@@ -29,7 +29,7 @@ use lumaclip_application::effect_worker::{
 };
 use lumaclip_application::history_core::{CommittedBatch, ThumbnailKeyUpdate};
 use lumaclip_application::settings::{AppSettings, SettingsStore};
-use lumaclip_application::update::{UpdatePort, UpdateService, UpdateState};
+use lumaclip_application::update::{UpdateErrorCode, UpdatePort, UpdateService, UpdateState};
 use lumaclip_application::{
     CapabilitiesPort, CapabilityStatus, ClipboardRepresentations, ForegroundRestoreDriver,
     ForegroundRestoreProgress, ForegroundWindowPort, GlobalHotkeyPort, PlatformCapabilities,
@@ -1121,6 +1121,99 @@ struct PendingForegroundRestore {
     driver: Option<ForegroundRestoreDriver>,
 }
 
+/// 发送给后台在线更新线程的命令
+enum UpdateWorkerCommand {
+    /// 匿名只读检查最新 Release
+    Check,
+    /// 在用户显式确认后下载、校验并应用更新
+    DownloadAndApply,
+    /// 请求工作线程结束循环
+    Shutdown,
+}
+
+/// 后台在线更新线程回传给宿主线程的状态快照
+struct UpdateWorkerSnapshot {
+    /// 当前更新状态
+    state: UpdateState,
+    /// 当前运行环境是否支持原地替换
+    in_place_supported: bool,
+    /// 仅在 `apply_and_relaunch` 成功启动脱离脚本后才为 `true`，避免失败前提前退出
+    ready_to_exit: bool,
+}
+
+/// 运行在独立后台线程上的在线更新工作器
+struct UpdateWorker {
+    cmd_tx: mpsc::Sender<UpdateWorkerCommand>,
+    state_rx: mpsc::Receiver<UpdateWorkerSnapshot>,
+    in_place_supported: bool,
+}
+
+impl UpdateWorker {
+    fn spawn<U>(current_version: String, port: U) -> Option<Self>
+    where
+        U: UpdatePort + 'static,
+    {
+        let service = UpdateService::current_platform(current_version, port);
+        let in_place_supported = service.supports_in_place_update();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (state_tx, state_rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("lumaclip-update-worker".into())
+            .spawn(move || {
+                let mut service = service;
+                while let Ok(command) = cmd_rx.recv() {
+                    match command {
+                        UpdateWorkerCommand::Check => {
+                            service.check_for_updates_with(|state| {
+                                let _ = state_tx.send(UpdateWorkerSnapshot {
+                                    state: state.clone(),
+                                    in_place_supported,
+                                    ready_to_exit: false,
+                                });
+                            });
+                        }
+                        UpdateWorkerCommand::DownloadAndApply => {
+                            service.download_and_apply_with(|state| {
+                                let _ = state_tx.send(UpdateWorkerSnapshot {
+                                    state: state.clone(),
+                                    in_place_supported,
+                                    ready_to_exit: false,
+                                });
+                            });
+                            if matches!(service.state(), UpdateState::Applying { .. }) {
+                                let _ = state_tx.send(UpdateWorkerSnapshot {
+                                    state: service.state().clone(),
+                                    in_place_supported,
+                                    ready_to_exit: true,
+                                });
+                            }
+                        }
+                        UpdateWorkerCommand::Shutdown => break,
+                    }
+                }
+            });
+        spawned.ok().map(|_handle| Self {
+            cmd_tx,
+            state_rx,
+            in_place_supported,
+        })
+    }
+
+    fn request_shutdown(&self) {
+        let _ = self.cmd_tx.send(UpdateWorkerCommand::Shutdown);
+    }
+}
+
+fn is_update_state_busy(state: &UpdateState) -> bool {
+    matches!(
+        state,
+        UpdateState::Checking
+            | UpdateState::Downloading { .. }
+            | UpdateState::Verifying { .. }
+            | UpdateState::Applying { .. }
+    )
+}
+
 /// 拥有后台 worker 与只读投影的异步常驻宿主
 ///
 /// 宿主线程只负责非阻塞消息转发、纯界面状态更新与必须留在主线程的前台窗口调用
@@ -1190,8 +1283,8 @@ pub struct AsyncResidentHost {
     shared_events: Option<Arc<Mutex<Vec<UiEvent>>>>,
     /// 因 actor 捕获队列暂满而等待下一 tick 优先重试的单条剪贴板事件
     pending_clipboard_event: Option<Box<ClipboardWorkerEvent>>,
-    /// 在线更新核心服务
-    update_service: UpdateService,
+    /// 在线更新后台工作器（`None` 表示禁用更新）
+    update_worker: Option<UpdateWorker>,
 }
 
 impl AsyncResidentHost {
@@ -1225,7 +1318,6 @@ impl AsyncResidentHost {
                 .then(|| view.ui.registered_hotkey.trim().to_owned()),
             auto_check_updates: view.auto_check_updates,
         };
-        let update_service = UpdateService::disabled(view.current_version.clone());
         let registered_hotkey = settings.hotkey.clone();
         Self {
             actor: Some(actor),
@@ -1259,20 +1351,24 @@ impl AsyncResidentHost {
             thumbnail_recovery_in_flight: false,
             shared_events: None,
             pending_clipboard_event: None,
-            update_service,
+            update_worker: None,
         }
     }
 
-    /// 注入在线更新端口（Ticket 10 在原生入口中替换为真实 GitHub Releases 适配器）
+    /// 注入在线更新端口并启动后台工作线程（原生入口中替换为真实 GitHub Releases 适配器）
     pub fn with_update_port<U>(mut self, port: U) -> Self
     where
         U: UpdatePort + 'static,
     {
-        self.update_service =
-            UpdateService::current_platform(self.projection.view.current_version.clone(), port);
-        self.projection.view.update_in_place_supported =
-            self.update_service.supports_in_place_update();
-        self.projection.view.update_state = self.update_service.state().clone();
+        if let Some(previous) = self.update_worker.take() {
+            previous.request_shutdown();
+        }
+        let worker = UpdateWorker::spawn(self.projection.view.current_version.clone(), port);
+        self.projection.view.update_in_place_supported = worker
+            .as_ref()
+            .is_some_and(|handle| handle.in_place_supported);
+        self.projection.view.update_state = UpdateState::Idle;
+        self.update_worker = worker;
         self.projection.touch();
         self
     }
@@ -1282,22 +1378,66 @@ impl AsyncResidentHost {
         &self.projection.view.update_state
     }
 
-    /// 仅当 `auto_check_updates` 为 `true` 时在启动阶段触发匿名只读更新检查
+    /// 仅当 `auto_check_updates` 为 `true` 时在启动阶段异步触发匿名只读更新检查
     pub fn maybe_check_updates_on_startup(&mut self) {
-        if self
-            .update_service
-            .run_startup_check_if_enabled(self.settings.auto_check_updates)
-            .is_some()
-        {
-            self.sync_update_state();
+        if self.settings.auto_check_updates {
+            self.trigger_update_check();
         }
     }
 
-    /// 同步更新状态到界面投影并更新本地化状态消息
-    fn sync_update_state(&mut self) {
-        self.projection.view.update_state = self.update_service.state().clone();
-        self.projection.view.update_in_place_supported =
-            self.update_service.supports_in_place_update();
+    /// 非阻塞触发一次更新检查
+    fn trigger_update_check(&mut self) {
+        if is_update_state_busy(&self.projection.view.update_state) {
+            return;
+        }
+        let Some(worker) = self.update_worker.as_ref() else {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Disabled,
+                release_url: None,
+            };
+            self.sync_update_status_text();
+            return;
+        };
+        if worker.cmd_tx.send(UpdateWorkerCommand::Check).is_ok() {
+            self.projection.view.update_state = UpdateState::Checking;
+            self.projection.view.update_in_place_supported = worker.in_place_supported;
+        } else {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Unknown,
+                release_url: None,
+            };
+        }
+        self.sync_update_status_text();
+    }
+
+    /// 非阻塞触发一次用户确认后的下载与更新
+    fn trigger_download_and_update(&mut self) {
+        if !matches!(self.projection.view.update_state, UpdateState::Available(_)) {
+            return;
+        }
+        let Some(worker) = self.update_worker.as_ref() else {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Disabled,
+                release_url: None,
+            };
+            self.sync_update_status_text();
+            return;
+        };
+        if worker
+            .cmd_tx
+            .send(UpdateWorkerCommand::DownloadAndApply)
+            .is_err()
+        {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Unknown,
+                release_url: None,
+            };
+            self.sync_update_status_text();
+        }
+    }
+
+    /// 根据当前更新状态更新本地化状态消息并标记投影变更
+    fn sync_update_status_text(&mut self) {
         self.projection.view.ui.status_message = Some(
             crate::Localizer::new(self.projection.view.ui.locale).update_status_text(
                 &self.projection.view.update_state,
@@ -1305,6 +1445,34 @@ impl AsyncResidentHost {
             ),
         );
         self.projection.touch();
+    }
+
+    /// 非阻塞排空后台更新工作器发回的中间进度与终态快照
+    fn drain_update_worker_snapshots(&mut self, processed: &mut usize) {
+        let mut snapshots = Vec::new();
+        if let Some(worker) = self.update_worker.as_ref() {
+            while let Ok(snapshot) = worker.state_rx.try_recv() {
+                snapshots.push(snapshot);
+            }
+        }
+        let mut should_exit = false;
+        for snapshot in snapshots {
+            self.projection.view.update_state = snapshot.state;
+            self.projection.view.update_in_place_supported = snapshot.in_place_supported;
+            self.sync_update_status_text();
+            *processed += 1;
+            if snapshot.ready_to_exit {
+                should_exit = true;
+            }
+        }
+        if should_exit
+            && matches!(
+                self.projection.view.update_state,
+                UpdateState::Applying { .. }
+            )
+        {
+            self.begin_graceful_exit();
+        }
     }
 
     /// 注入后台组件共享的界面事件队列
@@ -1671,17 +1839,13 @@ impl AsyncResidentHost {
                 Ok(())
             }
             TrayCommand::CheckForUpdates => {
-                self.request_open_settings()?;
-                self.update_service.check_for_updates();
-                self.sync_update_state();
+                let open_result = self.request_open_settings();
+                self.trigger_update_check();
+                open_result?;
                 Ok(())
             }
             TrayCommand::DownloadAndUpdate => {
-                self.update_service.download_and_apply();
-                self.sync_update_state();
-                if matches!(self.update_service.state(), UpdateState::Applying { .. }) {
-                    self.begin_graceful_exit();
-                }
+                self.trigger_download_and_update();
                 Ok(())
             }
             TrayCommand::SetAutoCheckUpdates { enabled } => {
@@ -1834,6 +1998,7 @@ impl AsyncResidentHost {
     pub fn dispatch_pending(&mut self) -> usize {
         let mut processed = 0usize;
         self.drain_shared_events();
+        self.drain_update_worker_snapshots(&mut processed);
         loop {
             let before = processed;
             self.drain_clipboard_worker_events(&mut processed);
@@ -1998,6 +2163,9 @@ impl AsyncResidentHost {
         }
         if let Some(worker) = &self.effect_worker {
             let _ = worker.request_shutdown();
+        }
+        if let Some(worker) = &self.update_worker {
+            worker.request_shutdown();
         }
     }
 

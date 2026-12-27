@@ -11,6 +11,7 @@ use crate::update::{
     validate_update_url, DownloadedUpdate, ReleaseCheckResponse, UpdateAssetInfo,
     UpdateCheckRequest, UpdateError, UpdateErrorCode, UpdatePort, UpdateReleaseInfo,
 };
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -39,6 +40,12 @@ const MAX_JSON_DEPTH: usize = 64;
 
 /// TAR 扩展头（GNU longname/longlink、PAX）最大允许字节数
 const MAX_TAR_METADATA_BYTES: u64 = 64 * 1024;
+
+/// ZIP 中央目录最大允许字节数（4 MiB）
+const MAX_ZIP_CENTRAL_DIR_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Linux / Windows 托管安装标记文件名
+const MANAGED_MARKER_FILE: &str = ".lumaclip-managed";
 
 /// 私有临时下载目录前缀（清理时仅在匹配此前缀时删除父目录）
 const DOWNLOAD_DIR_PREFIX: &str = "lumaclip-update-";
@@ -695,11 +702,9 @@ pub struct HttpHopResponse {
     pub body_len: u64,
 }
 
-/// 单跳 HTTP 请求参数
+/// 单跳与多跳 HTTP 请求共享的传输约束与头选项
 #[derive(Clone, Copy, Debug)]
-pub struct HttpHopRequest<'a> {
-    /// 已经过 [`validate_update_url`] 校验的 HTTPS URL
-    pub url: &'a str,
+pub struct HttpRequestOptions<'a> {
     /// 可选的 `Accept` 头
     pub accept: Option<&'a str>,
     /// 可选的 `X-GitHub-Api-Version` 头
@@ -712,6 +717,15 @@ pub struct HttpHopRequest<'a> {
     pub expected_total: Option<u64>,
     /// 请求失败时应返回的错误码
     pub failure_code: UpdateErrorCode,
+}
+
+/// 单跳 HTTP 请求参数
+#[derive(Clone, Copy, Debug)]
+pub struct HttpHopRequest<'a> {
+    /// 已经过 [`validate_update_url`] 校验的 HTTPS URL
+    pub url: &'a str,
+    /// 共享请求约束与可选请求头
+    pub options: HttpRequestOptions<'a>,
 }
 
 /// 单跳 HTTP 传输边界（便于离线单元测试替换系统 `curl`）
@@ -796,33 +810,24 @@ fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, Upd
     Err(UpdateErrorCode::InsecureUrl)
 }
 
-/// 多跳重定向请求参数（避免参数列表过长并集中承载体积与超时边界）
+/// 多跳重定向请求参数（复用 [`HttpRequestOptions`] 集中承载体积与超时边界）
 #[derive(Clone, Copy, Debug)]
 pub struct RedirectRequest<'a> {
     /// 初始请求地址
     pub initial_url: &'a str,
-    /// 可选的 `Accept` 头
-    pub accept: Option<&'a str>,
-    /// 可选的 `X-GitHub-Api-Version` 头
-    pub api_version: Option<&'a str>,
-    /// 响应体最大允许字节数
-    pub max_bytes: u64,
-    /// 单跳超时（秒）
-    pub max_time_secs: u32,
-    /// 预期的总大小（用于在响应头未解析出 `Content-Length` 时上报进度）
-    pub expected_total: Option<u64>,
-    /// 请求失败时应返回的错误码
-    pub failure_code: UpdateErrorCode,
+    /// 共享请求约束与可选请求头
+    pub options: HttpRequestOptions<'a>,
 }
 
 /// 逐跳手动检查重定向并校验每一跳 URL 是否满足 HTTPS 与 GitHub 白名单
 pub fn fetch_with_redirects(
     transport: &mut dyn UpdateHttpTransport,
-    options: &RedirectRequest<'_>,
+    redirect: &RedirectRequest<'_>,
     output_path: &Path,
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<HttpHopResponse, UpdateError> {
-    let mut current_url = options.initial_url.to_owned();
+    let options = redirect.options;
+    let mut current_url = redirect.initial_url.to_owned();
     for hop in 0..=MAX_REDIRECT_HOPS {
         validate_update_url(&current_url).map_err(|code| {
             let _ = fs::remove_file(output_path);
@@ -832,12 +837,7 @@ pub fn fetch_with_redirects(
 
         let request = HttpHopRequest {
             url: &current_url,
-            accept: options.accept,
-            api_version: options.api_version,
-            max_bytes: options.max_bytes,
-            max_time_secs: options.max_time_secs,
-            expected_total: options.expected_total,
-            failure_code: options.failure_code,
+            options,
         };
         let response = match transport.fetch_hop(&request, output_path, on_progress) {
             Ok(response) => response,
@@ -927,6 +927,7 @@ impl UpdateHttpTransport for CurlHttpTransport {
         let _header_guard = TempFileGuard::new(headers_path.clone());
         let _ = fs::remove_file(&headers_path);
 
+        let options = request.options;
         let mut command = Command::new(&self.program);
         command
             .arg("-q")
@@ -941,15 +942,15 @@ impl UpdateHttpTransport for CurlHttpTransport {
             .arg("--connect-timeout")
             .arg(CURL_CONNECT_TIMEOUT_SECS)
             .arg("--max-time")
-            .arg(request.max_time_secs.to_string())
+            .arg(options.max_time_secs.to_string())
             .arg("--max-filesize")
-            .arg(request.max_bytes.to_string())
+            .arg(options.max_bytes.to_string())
             .arg("--user-agent")
             .arg(&self.user_agent);
-        if let Some(accept) = request.accept {
+        if let Some(accept) = options.accept {
             command.arg("--header").arg(format!("Accept: {accept}"));
         }
-        if let Some(api_version) = request.api_version {
+        if let Some(api_version) = options.api_version {
             command
                 .arg("--header")
                 .arg(format!("X-GitHub-Api-Version: {api_version}"));
@@ -967,11 +968,11 @@ impl UpdateHttpTransport for CurlHttpTransport {
 
         let mut child = command
             .spawn()
-            .map_err(|_| UpdateError::new(request.failure_code))?;
+            .map_err(|_| UpdateError::new(options.failure_code))?;
 
         let mut last_reported = 0u64;
-        let mut parsed_total = request.expected_total;
-        let deadline = Instant::now() + Duration::from_secs(u64::from(request.max_time_secs) + 5);
+        let mut parsed_total = options.expected_total;
+        let deadline = Instant::now() + Duration::from_secs(u64::from(options.max_time_secs) + 5);
 
         let status = loop {
             if let Ok(raw_headers) = fs::read_to_string(&headers_path) {
@@ -981,11 +982,11 @@ impl UpdateHttpTransport for CurlHttpTransport {
             }
             if let Ok(meta) = fs::metadata(output_path) {
                 let len = meta.len();
-                if len > request.max_bytes {
+                if len > options.max_bytes {
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = fs::remove_file(output_path);
-                    return Err(UpdateError::new(request.failure_code));
+                    return Err(UpdateError::new(options.failure_code));
                 }
                 if len > last_reported {
                     last_reported = len;
@@ -994,7 +995,7 @@ impl UpdateHttpTransport for CurlHttpTransport {
             }
             if let Some(status) = child
                 .try_wait()
-                .map_err(|_| UpdateError::new(request.failure_code))?
+                .map_err(|_| UpdateError::new(options.failure_code))?
             {
                 break status;
             }
@@ -1002,27 +1003,27 @@ impl UpdateHttpTransport for CurlHttpTransport {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = fs::remove_file(output_path);
-                return Err(UpdateError::new(request.failure_code));
+                return Err(UpdateError::new(options.failure_code));
             }
             thread::sleep(DOWNLOAD_POLL_INTERVAL);
         };
 
         if !status.success() {
             let _ = fs::remove_file(output_path);
-            return Err(UpdateError::new(request.failure_code));
+            return Err(UpdateError::new(options.failure_code));
         }
 
         let raw_headers = fs::read_to_string(&headers_path)
-            .map_err(|_| UpdateError::new(request.failure_code))?;
+            .map_err(|_| UpdateError::new(options.failure_code))?;
         let (status_code, location, content_length) = parse_response_headers(&raw_headers)
-            .map_err(|_| UpdateError::new(request.failure_code))?;
+            .map_err(|_| UpdateError::new(options.failure_code))?;
         let body_len = fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
-        if body_len > request.max_bytes {
+        if body_len > options.max_bytes {
             let _ = fs::remove_file(output_path);
-            return Err(UpdateError::new(request.failure_code));
+            return Err(UpdateError::new(options.failure_code));
         }
         if (200..=299).contains(&status_code) && body_len > last_reported {
-            on_progress(body_len, content_length.or(request.expected_total));
+            on_progress(body_len, content_length.or(options.expected_total));
         }
 
         Ok(HttpHopResponse {
@@ -1070,9 +1071,126 @@ impl InstallTarget {
     }
 }
 
+fn has_managed_marker_file(install_dir: &Path) -> bool {
+    let marker = install_dir.join(MANAGED_MARKER_FILE);
+    fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+fn normalize_slash_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let trimmed = replaced.trim_end_matches('/');
+    if trimmed.is_empty() && replaced.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_unsafe_shared_install_root(os: &str, install_dir: &Path) -> bool {
+    let raw = install_dir.to_string_lossy();
+    let normalized = normalize_slash_path(&raw);
+    match os {
+        "linux" => {
+            if matches!(
+                normalized.as_str(),
+                "" | "/"
+                    | "/usr"
+                    | "/usr/local"
+                    | "/opt"
+                    | "/bin"
+                    | "/sbin"
+                    | "/lib"
+                    | "/lib64"
+                    | "/etc"
+                    | "/var"
+                    | "/tmp"
+                    | "/home"
+                    | "/root"
+                    | "/root/.local"
+            ) {
+                return true;
+            }
+            if let Some(rest) = normalized.strip_prefix("/home/") {
+                let mut parts = rest.split('/');
+                let first = parts.next().unwrap_or_default();
+                let second = parts.next();
+                let third = parts.next();
+                if !first.is_empty()
+                    && (second.is_none() || (second == Some(".local") && third.is_none()))
+                {
+                    return true;
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                let home_norm = normalize_slash_path(&home.to_string_lossy());
+                if !home_norm.is_empty()
+                    && (normalized == home_norm || normalized == format!("{home_norm}/.local"))
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        "windows" => {
+            let lower = normalized.to_ascii_lowercase();
+            let bytes = lower.as_bytes();
+            // 盘符根目录（例如 `c:` 或 `c:/`）
+            if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return true;
+            }
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                let tail = &lower[2..];
+                if matches!(
+                    tail,
+                    "" | "/"
+                        | "/program files"
+                        | "/program files (x86)"
+                        | "/windows"
+                        | "/users"
+                        | "/programdata"
+                ) {
+                    return true;
+                }
+                if let Some(rest) = tail.strip_prefix("/users/") {
+                    let segments: Vec<_> = rest.split('/').collect();
+                    if matches!(
+                        segments.as_slice(),
+                        [_] | [_, ".local"]
+                            | [_, "appdata"]
+                            | [_, "appdata", "local"]
+                            | [_, "appdata", "roaming"]
+                    ) {
+                        return true;
+                    }
+                }
+            }
+            for var in [
+                "PROGRAMFILES",
+                "PROGRAMFILES(X86)",
+                "SystemRoot",
+                "WINDIR",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "APPDATA",
+            ] {
+                if let Some(val) = std::env::var_os(var) {
+                    let env_norm =
+                        normalize_slash_path(&val.to_string_lossy()).to_ascii_lowercase();
+                    if !env_norm.is_empty() && lower == env_norm {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
 /// 根据目标平台与当前可执行文件路径判定是否支持原地替换
 ///
-/// macOS 上非 `.app` 启动（例如 `target/debug/lumaclip-native`）返回 `None`
+/// macOS 上非 `.app` 启动（例如 `target/debug/lumaclip-native`）返回 `None`；
+/// Linux 与 Windows 必须存在 `.lumaclip-managed` 常规文件且不得指向共享系统根目录
 pub fn detect_install_target(os: &str, current_exe: &Path) -> Option<InstallTarget> {
     let normalized_os = os.trim().to_ascii_lowercase();
     match normalized_os.as_str() {
@@ -1107,7 +1225,10 @@ pub fn detect_install_target(os: &str, current_exe: &Path) -> Option<InstallTarg
                 return None;
             }
             let install_dir = bin_dir.parent()?;
-            if install_dir.as_os_str().is_empty() {
+            if install_dir.as_os_str().is_empty()
+                || is_unsafe_shared_install_root("linux", install_dir)
+                || !has_managed_marker_file(install_dir)
+            {
                 return None;
             }
             Some(InstallTarget::LinuxInstallDir {
@@ -1127,6 +1248,11 @@ pub fn detect_install_target(os: &str, current_exe: &Path) -> Option<InstallTarg
             } else {
                 PathBuf::from(stripped)
             };
+            if is_unsafe_shared_install_root("windows", &install_dir)
+                || !has_managed_marker_file(&install_dir)
+            {
+                return None;
+            }
             Some(InstallTarget::WindowsInstallDir { install_dir })
         }
         _ => None,
@@ -1177,11 +1303,52 @@ fn is_windows_drive_prefix(path: &str) -> bool {
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// 校验符号链接或硬链接目标解析后不会逃逸归档根目录
+fn is_windows_reserved_device_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches([' ', '.']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn has_symlink_ancestor(parts: &[String], seen_symlinks: &HashSet<String>) -> bool {
+    for len in 1..parts.len() {
+        if seen_symlinks.contains(&parts[..len].join("/")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 校验符号链接或硬链接目标解析后不会逃逸归档根目录，也不会经由先前已出现的符号链接链式逃逸
 fn validate_link_target(
     entry_parts: &[String],
     target: &str,
     is_hardlink: bool,
+    seen_symlinks: &HashSet<String>,
 ) -> Result<(), UpdateErrorCode> {
     if target.is_empty()
         || target.contains('\0')
@@ -1193,22 +1360,24 @@ fn validate_link_target(
     {
         return Err(UpdateErrorCode::ApplyFailed);
     }
-    let mut depth = if is_hardlink {
-        0usize
+    let mut resolved: Vec<String> = if is_hardlink {
+        Vec::new()
     } else {
-        entry_parts.len().saturating_sub(1)
+        entry_parts[..entry_parts.len().saturating_sub(1)].to_vec()
     };
     for segment in target.split('/') {
         if segment.is_empty() || segment == "." {
             continue;
         }
         if segment == ".." {
-            if depth == 0 {
+            if resolved.pop().is_none() {
                 return Err(UpdateErrorCode::ApplyFailed);
             }
-            depth -= 1;
         } else {
-            depth += 1;
+            resolved.push(segment.to_owned());
+            if seen_symlinks.contains(&resolved.join("/")) {
+                return Err(UpdateErrorCode::ApplyFailed);
+            }
         }
     }
     Ok(())
@@ -1376,19 +1545,30 @@ pub fn validate_tar_gz_archive(archive_path: &Path) -> Result<Vec<String>, Updat
         let mut stdout = child.stdout.take().ok_or(UpdateErrorCode::ApplyFailed)?;
         let mut header = [0u8; 512];
         let mut entries = Vec::new();
+        let mut seen_symlinks = HashSet::new();
+        let mut seen_non_symlink_dirs = HashSet::new();
         let mut total_extracted = 0u64;
         let mut gnu_long_name: Option<String> = None;
         let mut gnu_long_link: Option<String> = None;
         let mut pax_path: Option<String> = None;
         let mut pax_link: Option<String> = None;
-        let mut saw_zero_block = false;
+        let mut consecutive_zero_blocks = 0u8;
+        let mut saw_eof_blocks = false;
 
         while read_exact_or_eof(&mut stdout, &mut header)
             .map_err(|_| UpdateErrorCode::ApplyFailed)?
         {
             if header.iter().all(|&b| b == 0) {
-                saw_zero_block = true;
-                break;
+                consecutive_zero_blocks = consecutive_zero_blocks.saturating_add(1);
+                if consecutive_zero_blocks >= 2 {
+                    saw_eof_blocks = true;
+                    break;
+                }
+                continue;
+            }
+            if consecutive_zero_blocks > 0 {
+                // POSIX tar EOF 必须是连续两个全零块；单个零块后继续出现头块视为畸形归档
+                return Err(UpdateErrorCode::ApplyFailed);
             }
             if !verify_tar_header_checksum(&header) {
                 return Err(UpdateErrorCode::ApplyFailed);
@@ -1453,6 +1633,10 @@ pub fn validate_tar_gz_archive(archive_path: &Path) -> Result<Vec<String>, Updat
             };
 
             let parts = validate_relative_archive_path(&raw_name, false)?;
+            if has_symlink_ancestor(&parts, &seen_symlinks) {
+                return Err(UpdateErrorCode::ApplyFailed);
+            }
+            let joined = parts.join("/");
             match typeflag {
                 b'0' | 0 => {
                     total_extracted = total_extracted
@@ -1461,17 +1645,33 @@ pub fn validate_tar_gz_archive(archive_path: &Path) -> Result<Vec<String>, Updat
                     if total_extracted > MAX_EXTRACTED_BYTES {
                         return Err(UpdateErrorCode::ApplyFailed);
                     }
+                    for len in 1..parts.len() {
+                        seen_non_symlink_dirs.insert(parts[..len].join("/"));
+                    }
                     skip_padded(&mut stdout, size)?;
                 }
                 b'5' => {
+                    for len in 1..=parts.len() {
+                        seen_non_symlink_dirs.insert(parts[..len].join("/"));
+                    }
                     skip_padded(&mut stdout, size)?;
                 }
                 b'2' => {
-                    validate_link_target(&parts, &raw_link, false)?;
+                    if parts.is_empty() || seen_non_symlink_dirs.contains(&joined) {
+                        return Err(UpdateErrorCode::ApplyFailed);
+                    }
+                    validate_link_target(&parts, &raw_link, false, &seen_symlinks)?;
+                    seen_symlinks.insert(joined.clone());
+                    for len in 1..parts.len() {
+                        seen_non_symlink_dirs.insert(parts[..len].join("/"));
+                    }
                     skip_padded(&mut stdout, size)?;
                 }
                 b'1' => {
-                    validate_link_target(&parts, &raw_link, true)?;
+                    validate_link_target(&parts, &raw_link, true, &seen_symlinks)?;
+                    for len in 1..parts.len() {
+                        seen_non_symlink_dirs.insert(parts[..len].join("/"));
+                    }
                     skip_padded(&mut stdout, size)?;
                 }
                 _ => {
@@ -1480,11 +1680,15 @@ pub fn validate_tar_gz_archive(archive_path: &Path) -> Result<Vec<String>, Updat
             }
 
             if !parts.is_empty() {
-                entries.push(parts.join("/"));
+                entries.push(joined);
             }
         }
 
-        if saw_zero_block {
+        if consecutive_zero_blocks == 1 && !saw_eof_blocks {
+            return Err(UpdateErrorCode::ApplyFailed);
+        }
+
+        if saw_eof_blocks {
             // 消费剩余 EOF 填充块以确保 gzip 完整读到结尾并校验 CRC
             let mut drain = [0u8; 8192];
             while stdout
@@ -1555,6 +1759,10 @@ pub fn validate_zip_archive(archive_path: &Path) -> Result<Vec<String>, UpdateEr
         return Err(UpdateErrorCode::ApplyFailed);
     }
     let eocd = &tail[eocd_offset..];
+    let comment_len = read_u16_le(eocd, 20)? as usize;
+    if eocd_offset + 22 + comment_len != tail.len() {
+        return Err(UpdateErrorCode::ApplyFailed);
+    }
     let disk_num = read_u16_le(eocd, 4)?;
     let cd_disk = read_u16_le(eocd, 6)?;
     let total_entries = read_u16_le(eocd, 10)? as usize;
@@ -1563,10 +1771,11 @@ pub fn validate_zip_archive(archive_path: &Path) -> Result<Vec<String>, UpdateEr
     if disk_num != 0 || cd_disk != 0 || total_entries == 0 {
         return Err(UpdateErrorCode::ApplyFailed);
     }
+    let eocd_file_offset = file_len - (tail.len() - eocd_offset) as u64;
     if cd_offset
         .checked_add(cd_size)
-        .is_none_or(|end| end > file_len)
-        || cd_size > MAX_TAR_METADATA_BYTES * 64
+        .is_none_or(|end| end > eocd_file_offset)
+        || cd_size > MAX_ZIP_CENTRAL_DIR_BYTES
     {
         return Err(UpdateErrorCode::ApplyFailed);
     }
@@ -1580,6 +1789,7 @@ pub fn validate_zip_archive(archive_path: &Path) -> Result<Vec<String>, UpdateEr
     let mut pos = 0usize;
     let mut total_uncompressed = 0u64;
     let mut entries = Vec::with_capacity(total_entries);
+    let mut seen_entries = HashSet::with_capacity(total_entries);
     for _ in 0..total_entries {
         if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
             return Err(UpdateErrorCode::ApplyFailed);
@@ -1595,9 +1805,13 @@ pub fn validate_zip_archive(archive_path: &Path) -> Result<Vec<String>, UpdateEr
         let comment_len = read_u16_le(&cd[pos..], 32)? as usize;
         let external_attr = read_u32_le(&cd[pos..], 38)?;
 
-        // 拒绝 Unix 符号链接条目
-        let made_by_unix = (version_made_by >> 8) == 3;
-        if made_by_unix && ((external_attr >> 16) & 0o170000) == 0o120000 {
+        // 拒绝 Unix (3)、macOS (19) 或任意非零特殊文件模式位（符号链接、FIFO、设备、socket）
+        let creator_os = version_made_by >> 8;
+        let unix_file_type = (external_attr >> 16) & 0o170000;
+        if unix_file_type != 0 && unix_file_type != 0o100000 && unix_file_type != 0o040000 {
+            return Err(UpdateErrorCode::ApplyFailed);
+        }
+        if matches!(creator_os, 3 | 19) && unix_file_type == 0o120000 {
             return Err(UpdateErrorCode::ApplyFailed);
         }
 
@@ -1609,7 +1823,17 @@ pub fn validate_zip_archive(archive_path: &Path) -> Result<Vec<String>, UpdateEr
         }
         let name = std::str::from_utf8(&cd[name_start..name_end])
             .map_err(|_| UpdateErrorCode::ApplyFailed)?;
+        // 拒绝 NTFS 备用数据流（ADS）与盘符冒号
+        if name.contains(':') {
+            return Err(UpdateErrorCode::ApplyFailed);
+        }
         let parts = validate_relative_archive_path(name, true)?;
+        if parts
+            .iter()
+            .any(|segment| is_windows_reserved_device_name(segment))
+        {
+            return Err(UpdateErrorCode::ApplyFailed);
+        }
         total_uncompressed = total_uncompressed
             .checked_add(uncompressed_size)
             .ok_or(UpdateErrorCode::ApplyFailed)?;
@@ -1617,7 +1841,12 @@ pub fn validate_zip_archive(archive_path: &Path) -> Result<Vec<String>, UpdateEr
             return Err(UpdateErrorCode::ApplyFailed);
         }
         if !parts.is_empty() {
-            entries.push(parts.join("/"));
+            let joined = parts.join("/");
+            let dedup_key = joined.to_ascii_lowercase();
+            if !seen_entries.insert(dedup_key) {
+                return Err(UpdateErrorCode::ApplyFailed);
+            }
+            entries.push(joined);
         }
         pos = next_pos;
     }
@@ -1708,7 +1937,19 @@ fn validate_windows_script_path(path: &str) -> Result<(), UpdateErrorCode> {
         || path.chars().any(|ch| {
             matches!(
                 ch,
-                '"' | ';' | '`' | '$' | '|' | '<' | '>' | '&' | '*' | '?'
+                '"' | ';'
+                    | '`'
+                    | '$'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '&'
+                    | '*'
+                    | '?'
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201A}'
+                    | '\u{201B}'
             )
         })
     {
@@ -1764,6 +2005,7 @@ $CleanupDir = {cleanup_dir}
 $ExtractDir = Join-Path $StagingDir 'extracted'
 $BackupDir = Join-Path $StagingDir 'backup'
 $RelaunchExe = Join-Path $TargetDir 'bin\lumaclip-native.exe'
+$PreserveBackup = $false
 
 function Remove-TempArtifacts {{
     if (Test-Path -LiteralPath $ArchivePath) {{
@@ -1772,7 +2014,7 @@ function Remove-TempArtifacts {{
     if (-not [string]::IsNullOrEmpty($CleanupDir) -and (Test-Path -LiteralPath $CleanupDir)) {{
         Remove-Item -LiteralPath $CleanupDir -Recurse -Force -ErrorAction SilentlyContinue
     }}
-    if (Test-Path -LiteralPath $StagingDir) {{
+    if (-not $PreserveBackup -and (Test-Path -LiteralPath $StagingDir)) {{
         Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }}
 }}
@@ -1803,12 +2045,22 @@ try {{
     if (-not (Test-Path -LiteralPath $TargetDir)) {{
         throw 'Target directory missing'
     }}
+    $MarkerSrc = Join-Path $TargetDir '.lumaclip-managed'
+    if (-not (Test-Path -LiteralPath $MarkerSrc -PathType Leaf)) {{
+        throw 'Managed marker missing'
+    }}
+    $MarkerItem = Get-Item -LiteralPath $MarkerSrc -Force
+    if (($MarkerItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {{
+        throw 'Managed marker must not be a symlink'
+    }}
     New-Item -ItemType Directory -Force -Path $ExtractDir | Out-Null
     Expand-Archive -LiteralPath $ArchivePath -DestinationPath $ExtractDir -Force
     $CandidateExe = Join-Path $ExtractDir 'bin\lumaclip-native.exe'
     if (-not (Test-Path -LiteralPath $CandidateExe)) {{
         throw 'Expected executable missing in update archive'
     }}
+    $MarkerDst = Join-Path $ExtractDir '.lumaclip-managed'
+    Copy-Item -LiteralPath $MarkerSrc -Destination $MarkerDst -Force
 
     Move-WithRetry -Source $TargetDir -Destination $BackupDir
     try {{
@@ -1817,11 +2069,20 @@ try {{
             throw 'Expected executable missing after swap'
         }}
     }} catch {{
+        $RollbackSucceeded = $false
         if (Test-Path -LiteralPath $TargetDir) {{
             Remove-Item -LiteralPath $TargetDir -Recurse -Force -ErrorAction SilentlyContinue
         }}
         if ((Test-Path -LiteralPath $BackupDir) -and -not (Test-Path -LiteralPath $TargetDir)) {{
-            Move-Item -LiteralPath $BackupDir -Destination $TargetDir -Force -ErrorAction SilentlyContinue
+            try {{
+                Move-Item -LiteralPath $BackupDir -Destination $TargetDir -Force -ErrorAction Stop
+                $RollbackSucceeded = Test-Path -LiteralPath $TargetDir
+            }} catch {{
+                $RollbackSucceeded = $false
+            }}
+        }}
+        if (-not $RollbackSucceeded) {{
+            $PreserveBackup = $true
         }}
         throw
     }}
@@ -1853,6 +2114,8 @@ cleanup_dir="$7"
 relaunch_mode="$8"
 relaunch_target="$9"
 
+preserve_staging=0
+
 cleanup() {
   if [ -n "$archive_path" ]; then
     rm -f "$archive_path"
@@ -1860,7 +2123,7 @@ cleanup() {
   if [ -n "$cleanup_dir" ]; then
     rm -rf "$cleanup_dir"
   fi
-  if [ -n "$staging_dir" ]; then
+  if [ "$preserve_staging" -eq 0 ] && [ -n "$staging_dir" ]; then
     rm -rf "$staging_dir"
   fi
 }
@@ -1886,14 +2149,18 @@ if ! mv "$target_path" "$backup_path"; then
 fi
 
 if ! mv "$new_path" "$target_path"; then
-  mv "$backup_path" "$target_path" 2>/dev/null || true
+  if ! mv "$backup_path" "$target_path" 2>/dev/null; then
+    preserve_staging=1
+  fi
   cleanup
   exit 1
 fi
 
 if [ -n "$relaunch_target" ] && [ ! -e "$relaunch_target" ]; then
   rm -rf "$target_path" 2>/dev/null || true
-  mv "$backup_path" "$target_path" 2>/dev/null || true
+  if ! mv "$backup_path" "$target_path" 2>/dev/null; then
+    preserve_staging=1
+  fi
   cleanup
   exit 1
 fi
@@ -2051,7 +2318,9 @@ fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf, UpdateErro
 
 fn map_fs_error(error: io::Error) -> UpdateErrorCode {
     match error.kind() {
-        io::ErrorKind::PermissionDenied => UpdateErrorCode::PermissionDenied,
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            UpdateErrorCode::PermissionDenied
+        }
         _ => UpdateErrorCode::ApplyFailed,
     }
 }
@@ -2149,6 +2418,24 @@ impl GitHubReleasesUpdatePort {
         extract_tar_gz_safe(&downloaded.archive_path, &extract_dir)?;
         let (candidate_path, relaunch_target) = verify_extracted_unix_target(target, &extract_dir)?;
 
+        if let InstallTarget::LinuxInstallDir { install_dir } = target {
+            // 保留现有 .lumaclip-managed 标记，确保卸载脚本仍可识别该托管安装
+            let marker_src = install_dir.join(MANAGED_MARKER_FILE);
+            let marker_src_meta =
+                fs::symlink_metadata(&marker_src).map_err(|_| UpdateErrorCode::ApplyFailed)?;
+            if !marker_src_meta.file_type().is_file() {
+                return Err(UpdateErrorCode::ApplyFailed);
+            }
+            let marker_dst = candidate_path.join(MANAGED_MARKER_FILE);
+            if let Ok(dst_meta) = fs::symlink_metadata(&marker_dst) {
+                if !dst_meta.file_type().is_file() {
+                    return Err(UpdateErrorCode::ApplyFailed);
+                }
+                fs::remove_file(&marker_dst).map_err(map_fs_error)?;
+            }
+            fs::copy(&marker_src, &marker_dst).map_err(map_fs_error)?;
+        }
+
         let backup_path = staging_dir.join("backup");
         let script_path = staging_dir.join("apply-update.sh");
         {
@@ -2194,7 +2481,30 @@ impl GitHubReleasesUpdatePort {
 
         match self.helper_execution {
             HelperExecutionMode::Detached => {
-                command.spawn().map_err(|_| UpdateErrorCode::ApplyFailed)?;
+                let mut detached = Command::new("/bin/sh");
+                detached
+                    .arg("-c")
+                    .arg(r#"trap "" HUP; exec /bin/sh "$@""#)
+                    .arg("lumaclip-update-launcher")
+                    .arg(&script_path)
+                    .arg(wait_pid.to_string())
+                    .arg(target_path)
+                    .arg(&candidate_path)
+                    .arg(&backup_path)
+                    .arg(&staging_dir)
+                    .arg(&downloaded.archive_path)
+                    .arg(&cleanup_dir)
+                    .arg(self.relaunch_mode.as_unix_arg())
+                    .arg(&relaunch_target)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    detached.process_group(0);
+                }
+                detached.spawn().map_err(|_| UpdateErrorCode::ApplyFailed)?;
                 staging_guard.disarm();
                 Ok(())
             }
@@ -2223,7 +2533,7 @@ impl GitHubReleasesUpdatePort {
             return Err(UpdateErrorCode::ApplyFailed);
         }
         let target_path = target.target_path();
-        if !target_path.exists() {
+        if !target_path.exists() || !has_managed_marker_file(target_path) {
             return Err(UpdateErrorCode::ApplyFailed);
         }
         let target_parent = target_path
@@ -2322,12 +2632,14 @@ impl UpdatePort for GitHubReleasesUpdatePort {
             self.transport.as_mut(),
             &RedirectRequest {
                 initial_url: &request.endpoint,
-                accept: Some("application/vnd.github+json"),
-                api_version: Some("2022-11-28"),
-                max_bytes: MAX_RELEASE_JSON_BYTES,
-                max_time_secs: API_MAX_TIME_SECS,
-                expected_total: None,
-                failure_code: UpdateErrorCode::NetworkFailed,
+                options: HttpRequestOptions {
+                    accept: Some("application/vnd.github+json"),
+                    api_version: Some("2022-11-28"),
+                    max_bytes: MAX_RELEASE_JSON_BYTES,
+                    max_time_secs: API_MAX_TIME_SECS,
+                    expected_total: None,
+                    failure_code: UpdateErrorCode::NetworkFailed,
+                },
             },
             &json_path,
             &mut ignore_progress,
@@ -2355,12 +2667,14 @@ impl UpdatePort for GitHubReleasesUpdatePort {
             self.transport.as_mut(),
             &RedirectRequest {
                 initial_url: &release.checksum_asset.download_url,
-                accept: None,
-                api_version: None,
-                max_bytes: MAX_CHECKSUM_BYTES,
-                max_time_secs: API_MAX_TIME_SECS,
-                expected_total: release.checksum_asset.size_bytes,
-                failure_code: UpdateErrorCode::DownloadFailed,
+                options: HttpRequestOptions {
+                    accept: None,
+                    api_version: None,
+                    max_bytes: MAX_CHECKSUM_BYTES,
+                    max_time_secs: API_MAX_TIME_SECS,
+                    expected_total: release.checksum_asset.size_bytes,
+                    failure_code: UpdateErrorCode::DownloadFailed,
+                },
             },
             &checksum_path,
             &mut ignore_progress,
@@ -2374,12 +2688,14 @@ impl UpdatePort for GitHubReleasesUpdatePort {
             self.transport.as_mut(),
             &RedirectRequest {
                 initial_url: &release.asset.download_url,
-                accept: None,
-                api_version: None,
-                max_bytes: MAX_UPDATE_ARCHIVE_BYTES,
-                max_time_secs: DOWNLOAD_MAX_TIME_SECS,
-                expected_total: release.asset.size_bytes,
-                failure_code: UpdateErrorCode::DownloadFailed,
+                options: HttpRequestOptions {
+                    accept: None,
+                    api_version: None,
+                    max_bytes: MAX_UPDATE_ARCHIVE_BYTES,
+                    max_time_secs: DOWNLOAD_MAX_TIME_SECS,
+                    expected_total: release.asset.size_bytes,
+                    failure_code: UpdateErrorCode::DownloadFailed,
+                },
             },
             &archive_path,
             on_progress,
@@ -2535,14 +2851,22 @@ mod tests {
             &format!("#!/bin/sh\necho {version_marker}\n"),
         );
         fs::write(root.join("LICENSE"), format!("MIT {version_marker}\n")).expect("write LICENSE");
+        fs::write(
+            root.join(".lumaclip-managed"),
+            format!("managed-marker-{version_marker}\n"),
+        )
+        .expect("write managed marker");
         root.to_path_buf()
     }
 
-    /// 构造一个未压缩的最小有效 ZIP 文件（用于纯 Rust ZIP 中央目录校验测试）
-    fn build_stored_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    /// 构造一个未压缩的最小有效 ZIP 文件（可自定义 creator OS、external attrs 与 EOCD 尾字节）
+    fn build_stored_zip_custom(
+        entries: &[(&str, &[u8], u16, u32)],
+        trailing_bytes: &[u8],
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
-        for &(name, data, is_symlink) in entries {
+        for &(name, data, version_made_by, ext_attr) in entries {
             let offset = out.len() as u32;
             let name_bytes = name.as_bytes();
             let size = data.len() as u32;
@@ -2562,8 +2886,6 @@ mod tests {
             out.extend_from_slice(data);
 
             // Central directory header
-            let version_made_by: u16 = if is_symlink { (3u16 << 8) | 20 } else { 20 };
-            let ext_attr: u32 = if is_symlink { 0o120777u32 << 16 } else { 0 };
             cd.extend_from_slice(b"PK\x01\x02");
             cd.extend_from_slice(&version_made_by.to_le_bytes());
             cd.extend_from_slice(&20u16.to_le_bytes());
@@ -2595,7 +2917,61 @@ mod tests {
         out.extend_from_slice(&cd_size.to_le_bytes());
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(trailing_bytes);
         out
+    }
+
+    /// 构造一个未压缩的最小有效 ZIP 文件（用于纯 Rust ZIP 中央目录校验测试）
+    fn build_stored_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let mapped: Vec<_> = entries
+            .iter()
+            .map(|&(name, data, is_symlink)| {
+                let version_made_by: u16 = if is_symlink { (3u16 << 8) | 20 } else { 20 };
+                let ext_attr: u32 = if is_symlink { 0o120777u32 << 16 } else { 0 };
+                (name, data, version_made_by, ext_attr)
+            })
+            .collect();
+        build_stored_zip_custom(&mapped, &[])
+    }
+
+    /// 构造包含单条 USTAR 头的 512 字节 tar 块
+    fn build_tar_header(name: &str, typeflag: u8, size: u64, linkname: &str) -> [u8; 512] {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[100..108].copy_from_slice(b"0000755\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        let size_field = format!("{size:011o}\0");
+        header[124..136].copy_from_slice(size_field.as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].fill(b' ');
+        header[156] = typeflag;
+        header[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u64 = header.iter().map(|&b| u64::from(b)).sum();
+        let sum_field = format!("{sum:06o}\0 ");
+        header[148..156].copy_from_slice(sum_field.as_bytes());
+        header
+    }
+
+    #[cfg(unix)]
+    fn gzip_bytes(raw: &[u8], out_path: &Path) {
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(
+                File::create(out_path).expect("create gzip file"),
+            ))
+            .spawn()
+            .expect("spawn gzip");
+        child
+            .stdin
+            .as_mut()
+            .expect("gzip stdin")
+            .write_all(raw)
+            .expect("write gzip stdin");
+        assert!(child.wait().expect("wait gzip").success());
     }
 
     struct StubHop {
@@ -2651,26 +3027,26 @@ mod tests {
             on_progress: &mut dyn FnMut(u64, Option<u64>),
         ) -> Result<HttpHopResponse, UpdateError> {
             self.requested_urls.push(request.url.to_owned());
+            let failure_code = request.options.failure_code;
             let hop = self
                 .responses
                 .get_mut(request.url)
                 .and_then(VecDeque::pop_front)
-                .ok_or_else(|| UpdateError::new(request.failure_code))?;
+                .ok_or_else(|| UpdateError::new(failure_code))?;
             let total = Some(hop.body.len() as u64);
             if let Some(chunks) = hop.chunks {
-                let mut file = File::create(output_path)
-                    .map_err(|_| UpdateError::new(request.failure_code))?;
+                let mut file =
+                    File::create(output_path).map_err(|_| UpdateError::new(failure_code))?;
                 let mut written = 0u64;
                 for size in chunks {
                     let end = (written as usize + size).min(hop.body.len());
                     file.write_all(&hop.body[written as usize..end])
-                        .map_err(|_| UpdateError::new(request.failure_code))?;
+                        .map_err(|_| UpdateError::new(failure_code))?;
                     written = end as u64;
                     on_progress(written, total);
                 }
             } else {
-                fs::write(output_path, &hop.body)
-                    .map_err(|_| UpdateError::new(request.failure_code))?;
+                fs::write(output_path, &hop.body).map_err(|_| UpdateError::new(failure_code))?;
                 if (200..=299).contains(&hop.status_code) {
                     on_progress(hop.body.len() as u64, total);
                 }
@@ -2815,12 +3191,14 @@ mod tests {
             &RedirectRequest {
                 initial_url:
                     "https://github.com/kevinjoy89/LumaClip/releases/download/v0.2.0/app.tar.gz",
-                accept: None,
-                api_version: None,
-                max_bytes: 1024,
-                max_time_secs: 10,
-                expected_total: None,
-                failure_code: UpdateErrorCode::DownloadFailed,
+                options: HttpRequestOptions {
+                    accept: None,
+                    api_version: None,
+                    max_bytes: 1024,
+                    max_time_secs: 10,
+                    expected_total: None,
+                    failure_code: UpdateErrorCode::DownloadFailed,
+                },
             },
             &output,
             &mut |done, total| progress.push((done, total)),
@@ -2841,12 +3219,14 @@ mod tests {
             &RedirectRequest {
                 initial_url:
                     "https://github.com/kevinjoy89/LumaClip/releases/download/v0.2.0/app.tar.gz",
-                accept: None,
-                api_version: None,
-                max_bytes: 1024,
-                max_time_secs: 10,
-                expected_total: None,
-                failure_code: UpdateErrorCode::DownloadFailed,
+                options: HttpRequestOptions {
+                    accept: None,
+                    api_version: None,
+                    max_bytes: 1024,
+                    max_time_secs: 10,
+                    expected_total: None,
+                    failure_code: UpdateErrorCode::DownloadFailed,
+                },
             },
             &output,
             &mut |_, _| {},
@@ -2868,12 +3248,14 @@ mod tests {
             &RedirectRequest {
                 initial_url:
                     "https://github.com/kevinjoy89/LumaClip/releases/download/v0.2.0/app.tar.gz",
-                accept: None,
-                api_version: None,
-                max_bytes: 1024,
-                max_time_secs: 10,
-                expected_total: None,
-                failure_code: UpdateErrorCode::DownloadFailed,
+                options: HttpRequestOptions {
+                    accept: None,
+                    api_version: None,
+                    max_bytes: 1024,
+                    max_time_secs: 10,
+                    expected_total: None,
+                    failure_code: UpdateErrorCode::DownloadFailed,
+                },
             },
             &output,
             &mut |_, _| {},
@@ -2891,12 +3273,14 @@ mod tests {
             &mut looping,
             &RedirectRequest {
                 initial_url: "https://github.com/loop",
-                accept: None,
-                api_version: None,
-                max_bytes: 1024,
-                max_time_secs: 10,
-                expected_total: None,
-                failure_code: UpdateErrorCode::DownloadFailed,
+                options: HttpRequestOptions {
+                    accept: None,
+                    api_version: None,
+                    max_bytes: 1024,
+                    max_time_secs: 10,
+                    expected_total: None,
+                    failure_code: UpdateErrorCode::DownloadFailed,
+                },
             },
             &output,
             &mut |_, _| {},
@@ -2911,12 +3295,14 @@ mod tests {
             &mut oversized,
             &RedirectRequest {
                 initial_url: "https://github.com/big",
-                accept: None,
-                api_version: None,
-                max_bytes: 32,
-                max_time_secs: 10,
-                expected_total: None,
-                failure_code: UpdateErrorCode::DownloadFailed,
+                options: HttpRequestOptions {
+                    accept: None,
+                    api_version: None,
+                    max_bytes: 32,
+                    max_time_secs: 10,
+                    expected_total: None,
+                    failure_code: UpdateErrorCode::DownloadFailed,
+                },
             },
             &output,
             &mut |_, _| {},
@@ -2959,12 +3345,14 @@ exit 0
             .fetch_hop(
                 &HttpHopRequest {
                     url: "https://api.github.com/repos/kevinjoy89/LumaClip/releases/latest",
-                    accept: Some("application/vnd.github+json"),
-                    api_version: Some("2022-11-28"),
-                    max_bytes: 1024,
-                    max_time_secs: 10,
-                    expected_total: None,
-                    failure_code: UpdateErrorCode::NetworkFailed,
+                    options: HttpRequestOptions {
+                        accept: Some("application/vnd.github+json"),
+                        api_version: Some("2022-11-28"),
+                        max_bytes: 1024,
+                        max_time_secs: 10,
+                        expected_total: None,
+                        failure_code: UpdateErrorCode::NetworkFailed,
+                    },
                 },
                 &out_path,
                 &mut |_, _| {},
@@ -2985,6 +3373,7 @@ exit 0
 
     #[test]
     fn detects_install_targets_and_rejects_non_app_macos_path() {
+        let dir = TestDir::new("detect-targets");
         assert_eq!(
             detect_install_target(
                 "macos",
@@ -3001,24 +3390,67 @@ exit 0
             ),
             None
         );
+
+        let managed_linux = dir.path.join("opt/lumaclip");
+        fs::create_dir_all(managed_linux.join("bin")).unwrap();
+        fs::write(managed_linux.join(".lumaclip-managed"), "v1\n").unwrap();
         assert_eq!(
-            detect_install_target("linux", Path::new("/opt/lumaclip/bin/lumaclip-native")),
+            detect_install_target("linux", &managed_linux.join("bin/lumaclip-native")),
             Some(InstallTarget::LinuxInstallDir {
-                install_dir: PathBuf::from("/opt/lumaclip")
+                install_dir: managed_linux
             })
+        );
+
+        // 缺少 .lumaclip-managed 标记时必须拒绝（含 ~/.local/bin/lumaclip-native）
+        let unmanaged_linux = dir.path.join("home/.local");
+        fs::create_dir_all(unmanaged_linux.join("bin")).unwrap();
+        assert_eq!(
+            detect_install_target("linux", &unmanaged_linux.join("bin/lumaclip-native")),
+            None
+        );
+        if let Some(home) = std::env::var_os("HOME") {
+            let local_bin = PathBuf::from(home).join(".local/bin/lumaclip-native");
+            assert_eq!(detect_install_target("linux", &local_bin), None);
+        }
+        assert_eq!(
+            detect_install_target("linux", Path::new("/usr/local/bin/lumaclip-native")),
+            None
+        );
+        assert_eq!(
+            detect_install_target("linux", Path::new("/opt/bin/lumaclip-native")),
+            None
         );
         assert_eq!(
             detect_install_target("linux", Path::new("/tmp/lumaclip-native")),
             None
         );
+
+        // Windows：无标记或共享根目录拒绝，带标记的安装目录通过
+        let managed_win = dir.path.join("win-app");
+        fs::create_dir_all(managed_win.join("bin")).unwrap();
+        fs::write(managed_win.join(".lumaclip-managed"), "v1\n").unwrap();
+        assert_eq!(
+            detect_install_target("windows", &managed_win.join("bin/lumaclip-native.exe")),
+            Some(InstallTarget::WindowsInstallDir {
+                install_dir: managed_win
+            })
+        );
+        let unmanaged_win = dir.path.join("win-unmanaged");
+        fs::create_dir_all(unmanaged_win.join("bin")).unwrap();
+        assert_eq!(
+            detect_install_target("windows", &unmanaged_win.join("bin/lumaclip-native.exe")),
+            None
+        );
+        assert_eq!(
+            detect_install_target("windows", Path::new(r"C:\bin\lumaclip-native.exe")),
+            None
+        );
         assert_eq!(
             detect_install_target(
                 "windows",
-                Path::new(r"C:\Users\alice\AppData\Local\LumaClip\bin\lumaclip-native.exe")
+                Path::new(r"C:\Program Files\bin\lumaclip-native.exe")
             ),
-            Some(InstallTarget::WindowsInstallDir {
-                install_dir: PathBuf::from(r"C:\Users\alice\AppData\Local\LumaClip")
-            })
+            None
         );
     }
 
@@ -3073,6 +3505,31 @@ exit 0
             Err(UpdateErrorCode::ApplyFailed)
         );
 
+        // 链式符号链接逃逸：a/b/c -> ../.. 后再经 a/b/c/escape -> ../etc/passwd
+        let mut chained = Vec::new();
+        chained.extend_from_slice(&build_tar_header("a/b/c", b'2', 0, "../.."));
+        chained.extend_from_slice(&build_tar_header("a/b/c/escape", b'2', 0, "../etc/passwd"));
+        chained.extend_from_slice(&[0u8; 1024]);
+        let chained_tar = dir.path.join("chained-link.tar.gz");
+        gzip_bytes(&chained, &chained_tar);
+        assert_eq!(
+            validate_tar_gz_archive(&chained_tar),
+            Err(UpdateErrorCode::ApplyFailed)
+        );
+
+        // 单个全零块后跟随隐藏条目（POSIX EOF 需要连续两个全零块）
+        let mut smuggled = Vec::new();
+        smuggled.extend_from_slice(&build_tar_header("ok.txt", b'0', 0, ""));
+        smuggled.extend_from_slice(&[0u8; 512]);
+        smuggled.extend_from_slice(&build_tar_header("../evil", b'0', 0, ""));
+        smuggled.extend_from_slice(&[0u8; 1024]);
+        let smuggled_tar = dir.path.join("single-zero.tar.gz");
+        gzip_bytes(&smuggled, &smuggled_tar);
+        assert_eq!(
+            validate_tar_gz_archive(&smuggled_tar),
+            Err(UpdateErrorCode::ApplyFailed)
+        );
+
         // 损坏归档
         let corrupt = dir.path.join("corrupt.tar.gz");
         fs::write(&corrupt, b"not a gzip stream").unwrap();
@@ -3118,6 +3575,83 @@ exit 0
             validate_zip_archive(&symlink_zip),
             Err(UpdateErrorCode::ApplyFailed)
         );
+
+        // macOS (creator OS = 19) symlink 模式位与 Unix FIFO 模式位
+        let macos_symlink_zip = dir.path.join("macos-symlink.zip");
+        fs::write(
+            &macos_symlink_zip,
+            build_stored_zip_custom(
+                &[(
+                    "bin/lumaclip-native.exe",
+                    b"/etc/passwd",
+                    (19u16 << 8) | 20,
+                    0o120777u32 << 16,
+                )],
+                &[],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_zip_archive(&macos_symlink_zip),
+            Err(UpdateErrorCode::ApplyFailed)
+        );
+
+        let fifo_zip = dir.path.join("fifo.zip");
+        fs::write(
+            &fifo_zip,
+            build_stored_zip_custom(
+                &[("bin/pipe", b"", (3u16 << 8) | 20, 0o010644u32 << 16)],
+                &[],
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_zip_archive(&fifo_zip),
+            Err(UpdateErrorCode::ApplyFailed)
+        );
+
+        // EOCD 尾部存在多余字节
+        let trailing_zip = dir.path.join("trailing.zip");
+        fs::write(
+            &trailing_zip,
+            build_stored_zip_custom(&[("bin/lumaclip-native.exe", b"MZ", 20, 0)], b"junk"),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_zip_archive(&trailing_zip),
+            Err(UpdateErrorCode::ApplyFailed)
+        );
+
+        // 重复条目（含大小写变体）
+        let dup_zip = dir.path.join("dup.zip");
+        fs::write(
+            &dup_zip,
+            build_stored_zip(&[("LICENSE", b"MIT", false), ("license", b"EVIL", false)]),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_zip_archive(&dup_zip),
+            Err(UpdateErrorCode::ApplyFailed)
+        );
+
+        // Windows 保留设备名与 NTFS ADS
+        for bad_name in [
+            "CON",
+            "bin/PRN.txt",
+            "AUX.exe",
+            "NUL",
+            "bin/COM1.dll",
+            "bin/LPT9",
+            "bin/lumaclip-native.exe:ads",
+        ] {
+            let bad_zip = dir.path.join("bad-win-name.zip");
+            fs::write(&bad_zip, build_stored_zip(&[(bad_name, b"MZ", false)])).unwrap();
+            assert_eq!(
+                validate_zip_archive(&bad_zip),
+                Err(UpdateErrorCode::ApplyFailed),
+                "zip should reject {bad_name}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -3272,6 +3806,10 @@ exit 0
         assert!(fs::read_to_string(current_dir.join("LICENSE"))
             .unwrap()
             .contains("v0.2.0"));
+        assert_eq!(
+            fs::read_to_string(current_dir.join(".lumaclip-managed")).unwrap(),
+            "managed-marker-v0.1.0\n"
+        );
         assert_eq!(
             fs::read_to_string(user_data.join("history.sqlite")).unwrap(),
             "linux-history"
@@ -3520,6 +4058,75 @@ exit 0
         assert!(!archive.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_updater_script_preserves_backup_when_rollback_fails() {
+        let root = TestDir::new("rollback-failed");
+        let target_app = build_fake_macos_app(&root.path.join("Apps"), "v0.1.0");
+        let staging = root.path.join("staging");
+        let candidate_app = build_fake_macos_app(&staging.join("extracted"), "v0.2.0");
+        let backup = staging.join("backup");
+        let archive = root.path.join("dummy.tar.gz");
+        fs::write(&archive, b"dummy").unwrap();
+        let script_path = staging.join("apply-update.sh");
+        write_exec_file(&script_path, unix_updater_script());
+
+        // 注入仅在第三次 mv（回滚阶段）失败的 PATH 包装脚本，验证真实脚本不会删除备份
+        let fake_bin = root.path.join("fake-bin");
+        let mv_count = root.path.join("mv-count");
+        let real_mv = Command::new("/bin/sh")
+            .args(["-c", "command -v mv"])
+            .output()
+            .expect("find mv")
+            .stdout;
+        let real_mv = String::from_utf8(real_mv).unwrap().trim().to_owned();
+        let mv_wrapper = format!(
+            "#!/bin/sh\nn=0\n[ -f \"{count}\" ] && n=$(cat \"{count}\")\nn=$((n + 1))\necho \"$n\" > \"{count}\"\nif [ \"$n\" -ge 3 ]; then\n  exit 1\nfi\nexec \"{real_mv}\" \"$@\"\n",
+            count = mv_count.display(),
+            real_mv = real_mv
+        );
+        write_exec_file(&fake_bin.join("mv"), &mv_wrapper);
+        let orig_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+        let status = Command::new("/bin/sh")
+            .env("PATH", test_path)
+            .arg(&script_path)
+            .arg(exited_pid().to_string())
+            .arg(&target_app)
+            .arg(&candidate_app)
+            .arg(&backup)
+            .arg(&staging)
+            .arg(&archive)
+            .arg("")
+            .arg("none")
+            .arg(target_app.join("Contents/MacOS/does-not-exist"))
+            .status()
+            .expect("run updater script");
+        assert!(!status.success());
+        assert!(
+            staging.exists(),
+            "staging dir must be preserved when rollback fails"
+        );
+        assert!(
+            backup.exists(),
+            "backup must be preserved when rollback fails"
+        );
+        assert!(!archive.exists());
+    }
+
+    #[test]
+    fn map_fs_error_maps_readonly_filesystem_to_permission_denied() {
+        assert_eq!(
+            map_fs_error(io::Error::from(io::ErrorKind::PermissionDenied)),
+            UpdateErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            map_fs_error(io::Error::from(io::ErrorKind::ReadOnlyFilesystem)),
+            UpdateErrorCode::PermissionDenied
+        );
+    }
+
     #[test]
     fn windows_updater_script_generator_validates_paths_and_includes_rollback() {
         let script = generate_windows_updater_script(&WindowsUpdaterConfig {
@@ -3535,6 +4142,8 @@ exit 0
         assert!(script.contains("$OldPid = 4242"));
         assert!(script.contains(r"'C:\Users\O''Brien\AppData\Local\LumaClip'"));
         assert!(script.contains("Expand-Archive -LiteralPath $ArchivePath"));
+        assert!(script.contains(".lumaclip-managed"));
+        assert!(script.contains("$PreserveBackup"));
         assert!(script.contains("Move-WithRetry -Source $TargetDir -Destination $BackupDir"));
         assert!(script.contains("Start-Process -FilePath $RelaunchExe"));
         assert!(script.contains("Remove-TempArtifacts"));
@@ -3548,6 +4157,10 @@ exit 0
             r"C:\$(whoami)\LumaClip",
             "C:\\LumaClip\0evil",
             r#"C:\LumaClip"evil"#,
+            "C:\\LumaClip\u{2018}evil",
+            "C:\\LumaClip\u{2019}evil",
+            "C:\\LumaClip\u{201A}evil",
+            "C:\\LumaClip\u{201B}evil",
         ] {
             let err = generate_windows_updater_script(&WindowsUpdaterConfig {
                 old_pid: 4242,

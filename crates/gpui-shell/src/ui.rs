@@ -1067,6 +1067,14 @@ pub enum StringKey {
     UpdateReleaseLinkHint,
     /// 更新提示：当前运行方式不支持原地替换
     UpdateUnsupportedInPlaceHint,
+    /// 打开 GitHub Release 下载页面按钮
+    OpenReleasePage,
+    /// 复制 GitHub Release 链接按钮
+    CopyReleaseLink,
+    /// 已复制 Release 链接反馈提示
+    ReleaseLinkCopied,
+    /// 打开 Release 链接失败反馈提示
+    ReleaseLinkOpenFailed,
     /// 更新错误：更新器未启用
     UpdateErrorDisabled,
     /// 更新错误：网络失败
@@ -1914,6 +1922,14 @@ impl Localizer {
             (Locale::EnUs, StringKey::UpdateUnsupportedInPlaceHint) => {
                 "In-place update is unsupported in this run mode. Download from the release page: {url}"
             }
+            (Locale::ZhCn, StringKey::OpenReleasePage) => "打开下载页面",
+            (Locale::EnUs, StringKey::OpenReleasePage) => "Open release page",
+            (Locale::ZhCn, StringKey::CopyReleaseLink) => "复制下载链接",
+            (Locale::EnUs, StringKey::CopyReleaseLink) => "Copy release link",
+            (Locale::ZhCn, StringKey::ReleaseLinkCopied) => "已复制 Release 链接",
+            (Locale::EnUs, StringKey::ReleaseLinkCopied) => "Release link copied",
+            (Locale::ZhCn, StringKey::ReleaseLinkOpenFailed) => "无法打开 Release 链接",
+            (Locale::EnUs, StringKey::ReleaseLinkOpenFailed) => "Failed to open release link",
             (Locale::ZhCn, StringKey::UpdateErrorDisabled) => "当前构建未启用在线更新",
             (Locale::EnUs, StringKey::UpdateErrorDisabled) => {
                 "Online updates are disabled in this build"
@@ -5431,5 +5447,16 @@ mod localization_and_preview_tests {
         assert!(failed.contains("SHA-256 verification failed"));
         assert!(failed.contains(&release.release_url));
         assert!(!contains_cjk(&failed));
+
+        for key in [
+            StringKey::OpenReleasePage,
+            StringKey::CopyReleaseLink,
+            StringKey::ReleaseLinkCopied,
+            StringKey::ReleaseLinkOpenFailed,
+        ] {
+            assert!(contains_cjk(zh.text(key)));
+            assert!(!en.text(key).trim().is_empty());
+            assert!(!contains_cjk(en.text(key)));
+        }
     }
 }

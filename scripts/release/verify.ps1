@@ -71,7 +71,10 @@ try {
         }
     }
     foreach ($forbiddenFile in @('LICENSE-APACHE', 'LICENSE-MIT')) {
-        if (Test-Path -LiteralPath (Join-Path $stageDir $forbiddenFile)) {
+        $foundForbidden = Get-ChildItem -LiteralPath $stageDir -Recurse -Force -ErrorAction Stop |
+            Where-Object { $_.Name -eq $forbiddenFile } |
+            Select-Object -First 1
+        if ($null -ne $foundForbidden) {
             throw "归档不应包含旧许可文件 $forbiddenFile：$Archive"
         }
     }
