@@ -14,6 +14,7 @@ use lumaclip_application::capture_actor::{CaptureStorageActor, CaptureStorageCor
 use lumaclip_application::clipboard_worker::{ClipboardIoWorker, ClipboardPauseGate};
 use lumaclip_application::fakes::{FakeClipboard, FakeForeground};
 use lumaclip_application::history::{HistoryClock, PersistentHistory};
+use lumaclip_application::update::UpdateState;
 use lumaclip_application::{
     ClipboardObservation, ClipboardObservationPort, PlatformCapabilities, PortError,
     ThumbnailCache, ThumbnailPort, ThumbnailRecoveryCapacity, MAX_CLIPBOARD_OBJECT_BYTES,
@@ -661,6 +662,10 @@ fn start_benchmark_host(
         library_visible: false,
         capture_paused: false,
         auto_paste_enabled: true,
+        auto_check_updates: false,
+        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        update_state: UpdateState::Idle,
+        update_in_place_supported: false,
         capabilities: PlatformCapabilities::available(),
         ui: UiState::default(),
         library: LibraryState::default(),

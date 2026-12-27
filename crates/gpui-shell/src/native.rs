@@ -14,6 +14,7 @@ use gpui::{
     WindowAppearance,
 };
 use gpui_platform::application;
+use lumaclip_application::update::UpdateState;
 #[cfg(test)]
 use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
@@ -801,6 +802,14 @@ fn settings_action_label(action: SettingsAction, settings: &SettingsRoot) -> &'s
         SettingsAction::LocaleZhCn => localizer.text(StringKey::SimplifiedChinese),
         SettingsAction::LocaleEnUs => localizer.text(StringKey::English),
         SettingsAction::Hotkey => localizer.text(StringKey::ConfigureHotkey),
+        SettingsAction::AutoCheckUpdates => {
+            if settings.auto_check_updates {
+                localizer.text(StringKey::DisableAutoCheckUpdates)
+            } else {
+                localizer.text(StringKey::EnableAutoCheckUpdates)
+            }
+        }
+        SettingsAction::CheckForUpdates => localizer.text(StringKey::CheckForUpdates),
     }
 }
 
@@ -1579,6 +1588,10 @@ pub struct SettingsRoot {
     ignored_source_apps: Vec<String>,
     ignored_source_app_input_active: bool,
     ignored_source_app_draft: String,
+    current_version: String,
+    auto_check_updates: bool,
+    update_state: UpdateState,
+    update_in_place_supported: bool,
     tokens: VisualTokens,
     capabilities: PlatformCapabilities,
     status_message: Option<String>,
@@ -1602,6 +1615,10 @@ impl SettingsRoot {
             ignored_source_apps: view.ui.ignored_source_apps.clone(),
             ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
             ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
+            current_version: view.current_version.clone(),
+            auto_check_updates: view.auto_check_updates,
+            update_state: view.update_state.clone(),
+            update_in_place_supported: view.update_in_place_supported,
             tokens: view.ui.tokens,
             capabilities: view.capabilities.clone(),
             status_message: view.ui.status_message.clone(),
@@ -1659,8 +1676,19 @@ impl SettingsRoot {
         } else {
             localizer.text(StringKey::Disabled)
         };
+        let auto_check_updates = if self.auto_check_updates {
+            localizer.text(StringKey::Enabled)
+        } else {
+            localizer.text(StringKey::Disabled)
+        };
+        let version_label = localizer.template(
+            StringKey::CurrentVersion,
+            &[("version", &self.current_version)],
+        );
+        let update_status =
+            localizer.update_status_text(&self.update_state, self.update_in_place_supported);
         let status = format!(
-            "{}: {}; {}: {}; {}: {}; {}: {}; {}: {}",
+            "{}: {}; {}: {}; {}: {}; {}: {}; {}: {}; {}: {}",
             localizer.text(StringKey::AutoPaste),
             auto_paste,
             localizer.text(StringKey::Capture),
@@ -1671,6 +1699,8 @@ impl SettingsRoot {
             language,
             localizer.text(StringKey::Theme),
             theme,
+            localizer.text(StringKey::AutoCheckUpdates),
+            auto_check_updates,
         );
         let tokens = self.tokens;
         div()
@@ -1684,6 +1714,10 @@ impl SettingsRoot {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::Settings))
                     .child(status)
+                    .child(format!(
+                        "{}: {version_label}; {update_status}",
+                        localizer.text(StringKey::Updates)
+                    ))
                     .child(self.ignored_source_apps_element(localizer))
             })
             .into_any_element()
@@ -1818,6 +1852,10 @@ impl ResidentRoot {
                 ignored_source_apps: view.ui.ignored_source_apps.clone(),
                 ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
                 ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
+                current_version: view.current_version.clone(),
+                auto_check_updates: view.auto_check_updates,
+                update_state: view.update_state.clone(),
+                update_in_place_supported: view.update_in_place_supported,
                 tokens: view.ui.tokens,
                 capabilities: view.capabilities.clone(),
                 status_message: view.ui.status_message.clone(),
@@ -3791,8 +3829,24 @@ impl NativeResidentView {
         let tokens = settings.tokens;
         let capability_label = capability_summary(&settings.capabilities, settings.locale);
         let status_label = settings.status_message.clone().unwrap_or_default();
+        let version_label = localizer.template(
+            StringKey::CurrentVersion,
+            &[("version", &settings.current_version)],
+        );
+        let auto_check_label = format!(
+            "{}: {}",
+            localizer.text(StringKey::AutoCheckUpdates),
+            if settings.auto_check_updates {
+                localizer.text(StringKey::Enabled)
+            } else {
+                localizer.text(StringKey::Disabled)
+            }
+        );
+        let update_status_label = localizer
+            .update_status_text(&settings.update_state, settings.update_in_place_supported);
+        let show_download_button = matches!(settings.update_state, UpdateState::Available(_));
         let view = self.runtime.view();
-        let buttons = SETTINGS_ACTIONS
+        let mut buttons = SETTINGS_ACTIONS
             .iter()
             .enumerate()
             .map(|(index, action)| {
@@ -3812,6 +3866,22 @@ impl NativeResidentView {
                 .into_any_element()
             })
             .collect::<Vec<_>>();
+        if show_download_button {
+            buttons.push(
+                self.settings_button(
+                    "settings-download-and-update",
+                    localizer.text(StringKey::DownloadAndUpdate).to_owned(),
+                    TrayCommand::DownloadAndUpdate,
+                    SettingsButtonPresentation {
+                        tokens,
+                        focused: false,
+                        focus_handle: None,
+                    },
+                    cx,
+                )
+                .into_any_element(),
+            );
+        }
         let ignored_section = self.settings_ignored_source_apps_element(settings, localizer, cx);
         div()
             .size_full()
@@ -3837,6 +3907,10 @@ impl NativeResidentView {
                         localizer.text(StringKey::Hotkey),
                         hotkey_value
                     ))
+                    .child(localizer.text(StringKey::Updates))
+                    .child(version_label)
+                    .child(auto_check_label)
+                    .child(update_status_label)
                     .children(buttons)
                     .child(ignored_section)
             })
@@ -5249,7 +5323,10 @@ impl NativeResidentView {
         for command in NativeTray::poll_commands() {
             if matches!(
                 command,
-                TrayCommand::OpenHistory | TrayCommand::OpenLibrary | TrayCommand::OpenSettings
+                TrayCommand::OpenHistory
+                    | TrayCommand::OpenLibrary
+                    | TrayCommand::OpenSettings
+                    | TrayCommand::CheckForUpdates
             ) {
                 explicit_wake = true;
             }
@@ -7807,6 +7884,7 @@ mod tests {
                 locale: SettingsLocale::EnUs,
                 reduced_motion: true,
                 hotkey: Some("Ctrl+Alt+K".into()),
+                auto_check_updates: false,
             })
             .expect("保存持久化设置失败");
         let service = ApplicationService::new(

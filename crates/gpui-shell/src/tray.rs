@@ -7,6 +7,7 @@ use tray_icon::{
 const OPEN_HISTORY: &str = "lumaclip.open-history";
 const OPEN_LIBRARY: &str = "lumaclip.open-library";
 const PAUSE_CAPTURE: &str = "lumaclip.pause-capture";
+const CHECK_FOR_UPDATES: &str = "lumaclip.check-for-updates";
 const OPEN_SETTINGS: &str = "lumaclip.open-settings";
 const QUIT: &str = "lumaclip.quit";
 
@@ -23,7 +24,7 @@ const PAUSE_CAPTURE_INDEX: usize = 2;
 pub struct NativeTray {
     icon: TrayIcon,
     _menu: Menu,
-    items: [MenuItem; 5],
+    items: [MenuItem; 6],
     locale: Locale,
     capture_paused: bool,
 }
@@ -102,11 +103,13 @@ impl NativeTray {
     /// @throws NativeTrayError 当前平台无法创建托盘时返回
     pub fn new(locale: Locale) -> Result<Self, NativeTrayError> {
         // 逐项解构菜单文本，避免依赖数组下标与菜单顺序的隐式约定
-        let [open_history, open_library, pause_capture, open_settings, quit] = tray_labels(locale);
+        let [open_history, open_library, pause_capture, check_for_updates, open_settings, quit] =
+            tray_labels(locale);
         let items = [
             MenuItem::with_id(OPEN_HISTORY, open_history, true, None),
             MenuItem::with_id(OPEN_LIBRARY, open_library, true, None),
             MenuItem::with_id(PAUSE_CAPTURE, pause_capture, true, None),
+            MenuItem::with_id(CHECK_FOR_UPDATES, check_for_updates, true, None),
             MenuItem::with_id(OPEN_SETTINGS, open_settings, true, None),
             MenuItem::with_id(QUIT, quit, true, None),
         ];
@@ -194,6 +197,7 @@ impl NativeTray {
             OPEN_HISTORY => Some(TrayCommand::OpenHistory),
             OPEN_LIBRARY => Some(TrayCommand::OpenLibrary),
             PAUSE_CAPTURE => Some(TrayCommand::PauseCapture),
+            CHECK_FOR_UPDATES => Some(TrayCommand::CheckForUpdates),
             OPEN_SETTINGS => Some(TrayCommand::OpenSettings),
             QUIT => Some(TrayCommand::Quit),
             _ => None,
@@ -201,16 +205,17 @@ impl NativeTray {
     }
 }
 
-/// 返回某个语言下五项托盘菜单的静态文本
+/// 返回某个语言下六项托盘菜单的静态文本
 ///
 /// @param locale 目标语言
 /// @return 按菜单项顺序排列的文本
-fn tray_labels(locale: Locale) -> [&'static str; 5] {
+fn tray_labels(locale: Locale) -> [&'static str; 6] {
     let localizer = Localizer::new(locale);
     [
         localizer.text(StringKey::OpenHistory),
         localizer.text(StringKey::OpenLibrary),
         localizer.text(StringKey::PauseCapture),
+        localizer.text(StringKey::CheckForUpdates),
         localizer.text(StringKey::Settings),
         localizer.text(StringKey::Quit),
     ]
@@ -233,7 +238,14 @@ mod tests {
     fn tray_labels_follow_locale() {
         assert_eq!(
             tray_labels(Locale::ZhCn),
-            ["打开历史", "打开 Library", "暂停采集", "设置", "退出"]
+            [
+                "打开历史",
+                "打开 Library",
+                "暂停采集",
+                "检查更新",
+                "设置",
+                "退出"
+            ]
         );
         assert_eq!(
             tray_labels(Locale::EnUs),
@@ -241,6 +253,7 @@ mod tests {
                 "Open history",
                 "Open Library",
                 "Pause capture",
+                "Check for updates",
                 "Settings",
                 "Quit"
             ]
@@ -267,6 +280,10 @@ mod tests {
         assert_eq!(
             NativeTray::command_for_id(PAUSE_CAPTURE),
             Some(TrayCommand::PauseCapture)
+        );
+        assert_eq!(
+            NativeTray::command_for_id(CHECK_FOR_UPDATES),
+            Some(TrayCommand::CheckForUpdates)
         );
         assert_eq!(
             NativeTray::command_for_id(OPEN_SETTINGS),
