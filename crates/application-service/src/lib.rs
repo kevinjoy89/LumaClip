@@ -4937,6 +4937,13 @@ impl ApplicationService {
         self.auto_paste_enabled
     }
 
+    /// 返回当前已忽略来源应用的确定性升序规范化列表
+    ///
+    /// @return 按字典序升序排列的规范化来源应用标识
+    pub fn ignored_source_apps(&self) -> Vec<String> {
+        self.core.ignored_source_apps()
+    }
+
     /// 设置界面主题并持久化
     ///
     /// @param mode 用户选择的主题模式
@@ -6198,6 +6205,26 @@ pub mod fakes {
         pub fn with_page(page: SearchPage) -> Self {
             Self {
                 page: Some(page),
+                ..Self::default()
+            }
+        }
+
+        /// 预置初始来源应用忽略规则
+        ///
+        /// @param apps 原始来源应用标识列表
+        /// @return 更新后的历史端口 fake
+        pub fn with_ignored_source_apps<I, S>(apps: I) -> Self
+        where
+            I: IntoIterator<Item = S>,
+            S: AsRef<str>,
+        {
+            let ignored_source_apps = apps
+                .into_iter()
+                .map(|name| normalize_source_app_name(name.as_ref()))
+                .filter(|name| !name.is_empty())
+                .collect();
+            Self {
+                ignored_source_apps,
                 ..Self::default()
             }
         }
@@ -11828,10 +11855,15 @@ mod tests {
             );
             assert_eq!(
                 service.set_source_app_ignored("Password Manager.app", true),
-                vec![UiEvent::SourceAppIgnoreChanged {
-                    process_name: "password manager.app".into(),
-                    ignored: true,
-                }]
+                vec![
+                    UiEvent::SourceAppIgnoreChanged {
+                        process_name: "password manager.app".into(),
+                        ignored: true,
+                    },
+                    UiEvent::IgnoredSourceAppsChanged {
+                        apps: vec!["password manager.app".into()],
+                    },
+                ]
             );
             let events = observations()
                 .into_iter()
@@ -12358,10 +12390,15 @@ mod tests {
             );
             assert_eq!(
                 service.set_source_app_ignored("password.manager", true),
-                vec![UiEvent::SourceAppIgnoreChanged {
-                    process_name: "password.manager".into(),
-                    ignored: true,
-                }]
+                vec![
+                    UiEvent::SourceAppIgnoreChanged {
+                        process_name: "password.manager".into(),
+                        ignored: true,
+                    },
+                    UiEvent::IgnoredSourceAppsChanged {
+                        apps: vec!["password.manager".into()],
+                    },
+                ]
             );
             assert!(service
                 .capture(ClipboardObservation::new(
@@ -12402,10 +12439,15 @@ mod tests {
                 process_name: "/Applications/Password.Manager --private".into(),
                 ignored: true,
             }),
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "password.manager".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "password.manager".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["password.manager".into()],
+                },
+            ]
         );
         assert!(service
             .capture(ClipboardObservation::new(
@@ -12467,10 +12509,15 @@ mod tests {
         }
         assert_eq!(
             service.set_source_app_ignored("Visual Studio Code", true),
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "visual studio code".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "visual studio code".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["visual studio code".into()],
+                },
+            ]
         );
         assert!(service
             .capture(ClipboardObservation::new("ignored", Some(source), 2))
@@ -12501,6 +12548,169 @@ mod tests {
             companion.push(suffix);
             let _ = fs::remove_file(companion);
         }
+    }
+
+    /// 验证来源应用忽略规则支持启动同步、手动添加规范化、幂等重复、空值/非法校验、取消忽略与仅影响未来采集
+    #[test]
+    fn source_app_ignore_rules_sync_on_startup_and_support_full_lifecycle() {
+        let history = FakeHistory::with_ignored_source_apps([
+            "/Applications/Bitwarden.app --flag",
+            "1Password",
+            "1password",
+            "   ",
+        ]);
+        let mut service = ApplicationService::new(
+            history,
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        assert_eq!(
+            service.ignored_source_apps(),
+            vec!["1password".to_owned(), "bitwarden.app".to_owned()]
+        );
+
+        let keepass = SourceApp {
+            process_name: "KeePassXC".into(),
+            display_name: Some("KeePassXC".into()),
+        };
+        let added_normal = service.capture(ClipboardObservation::new(
+            "existing normal",
+            Some(keepass.clone()),
+            1,
+        ));
+        let normal_id = match added_normal.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        let added_pinned = service.capture(ClipboardObservation::new(
+            "existing pinned",
+            Some(keepass.clone()),
+            2,
+        ));
+        let pinned_id = match added_pinned.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        service.handle(UiCommand::TogglePinned { id: pinned_id });
+
+        // 手动添加（带路径、引号、参数和大小写差异）
+        let events = service.handle(UiCommand::SetSourceAppIgnored {
+            process_name: "\"/Applications/KeePassXC\" --minimized".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            events,
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "keepassxc".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec![
+                        "1password".into(),
+                        "bitwarden.app".into(),
+                        "keepassxc".into(),
+                    ],
+                },
+            ]
+        );
+        assert_eq!(
+            service.ignored_source_apps(),
+            vec!["1password", "bitwarden.app", "keepassxc"]
+        );
+
+        // 重复添加保持幂等
+        let duplicate = service.handle(UiCommand::SetSourceAppIgnored {
+            process_name: "  KEEPASSXC  ".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            duplicate,
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "keepassxc".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec![
+                        "1password".into(),
+                        "bitwarden.app".into(),
+                        "keepassxc".into(),
+                    ],
+                },
+            ]
+        );
+
+        // 空值与非法标识返回强类型 SourceAppInvalid，且不改动规则列表
+        for invalid in ["", "   ", "\"\"", "--only-flag", "///", "\\\\\\"] {
+            assert_eq!(
+                service.handle(UiCommand::SetSourceAppIgnored {
+                    process_name: invalid.into(),
+                    ignored: true,
+                }),
+                vec![UiEvent::Error {
+                    code: ErrorCode::SourceAppInvalid,
+                }]
+            );
+        }
+        assert_eq!(
+            service.ignored_source_apps(),
+            vec!["1password", "bitwarden.app", "keepassxc"]
+        );
+
+        // 仅阻止未来采集，不删除或隐藏已有普通条目与固定条目
+        assert!(service
+            .capture(ClipboardObservation::new(
+                "future secret",
+                Some(keepass.clone()),
+                3,
+            ))
+            .is_empty());
+        let search_events = service.handle(UiCommand::Search(SearchQuery {
+            text: String::new(),
+            offset: 0,
+            limit: 20,
+            include_pinned: true,
+        }));
+        match search_events.as_slice() {
+            [UiEvent::SearchPage(page)] => {
+                let ids: Vec<i64> = page.items.iter().map(|record| record.id).collect();
+                assert!(ids.contains(&normal_id));
+                assert!(ids.contains(&pinned_id));
+                assert_eq!(page.total, 2);
+            }
+            other => panic!("unexpected search events: {other:?}"),
+        }
+
+        // 取消忽略后恢复未来采集
+        let unignored = service.handle(UiCommand::SetSourceAppIgnored {
+            process_name: "KeePassXC".into(),
+            ignored: false,
+        });
+        assert_eq!(
+            unignored,
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "keepassxc".into(),
+                    ignored: false,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["1password".into(), "bitwarden.app".into()],
+                },
+            ]
+        );
+        assert!(matches!(
+            service
+                .capture(ClipboardObservation::new(
+                    "captured after unignore",
+                    Some(keepass),
+                    4,
+                ))
+                .as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
     }
 
     /// 验证剪贴板不可用时仅报告剪贴板能力失败

@@ -281,6 +281,10 @@ pub enum TrayCommand {
     BeginHotkeyInput,
     /// 用户明确提交新的全局快捷键
     ConfigureHotkey { shortcut: String },
+    /// 进入忽略来源应用录入状态
+    BeginIgnoredSourceAppInput,
+    /// 设置来源应用的持久忽略状态
+    SetSourceAppIgnored { process_name: String, ignored: bool },
     /// 清理普通历史并保留固定条目
     ClearHistory,
     /// 请求清空全部历史并显示确认状态
@@ -534,6 +538,9 @@ impl ResidentEvent {
                 | UiEvent::ClipboardRestored(record) => record_payload_bytes(record),
                 UiEvent::PasteFailed { .. } | UiEvent::Error { .. } => 0,
                 UiEvent::SourceAppIgnoreChanged { process_name, .. } => process_name.len(),
+                UiEvent::IgnoredSourceAppsChanged { apps } => {
+                    apps.iter().map(String::len).sum::<usize>()
+                }
                 UiEvent::ClipboardDeleted { .. }
                 | UiEvent::DeleteUndoAvailable { .. }
                 | UiEvent::DeleteUndoUnavailable
@@ -1904,6 +1911,7 @@ impl GpuiResidentShell {
         ui.set_locale(ui_locale(settings.locale));
         ui.set_reduced_motion(settings.reduced_motion);
         ui.registered_hotkey = registered_hotkey.unwrap_or_default();
+        ui.set_ignored_source_apps(service.ignored_source_apps());
         if let Some(degradation) = service.settings_degradation() {
             ui.apply_event(&UiEvent::Error {
                 code: clipboard_domain::ErrorCode::from_code(&degradation.code),
@@ -2308,6 +2316,10 @@ impl GpuiResidentShell {
                     self.view.ui.cancel_hotkey_input();
                     return Vec::new();
                 }
+                if self.view.ui.ignored_source_app_input_active {
+                    self.view.ui.cancel_ignored_source_app_input();
+                    return Vec::new();
+                }
                 if self.view.settings_visible {
                     let events = self.cancel_clear_all_confirmation();
                     self.service.cancel_pending_foreground_restore();
@@ -2358,6 +2370,10 @@ impl GpuiResidentShell {
             ShellInput::TextInput(text) => {
                 if self.view.ui.hotkey_input_active {
                     self.view.ui.hotkey_draft = text;
+                    return Vec::new();
+                }
+                if self.view.ui.ignored_source_app_input_active {
+                    self.view.ui.ignored_source_app_draft = text;
                     return Vec::new();
                 }
                 self.view.ui.set_search_text(text.clone());
@@ -2421,6 +2437,19 @@ impl GpuiResidentShell {
                 }
                 KeyInput::Enter => self.handle_tray(TrayCommand::ConfigureHotkey {
                     shortcut: self.view.ui.hotkey_draft.clone(),
+                }),
+                _ => Vec::new(),
+            };
+        }
+        if self.view.ui.ignored_source_app_input_active {
+            return match key {
+                KeyInput::Escape => {
+                    self.view.ui.cancel_ignored_source_app_input();
+                    Vec::new()
+                }
+                KeyInput::Enter => self.handle_tray(TrayCommand::SetSourceAppIgnored {
+                    process_name: self.view.ui.ignored_source_app_draft.clone(),
+                    ignored: true,
                 }),
                 _ => Vec::new(),
             };
@@ -3048,6 +3077,28 @@ impl GpuiResidentShell {
                     return events;
                 }
                 self.view.ui.finish_hotkey_input(requested);
+                events
+            }
+            TrayCommand::BeginIgnoredSourceAppInput => {
+                self.view.settings_visible = true;
+                self.view.ui.begin_ignored_source_app_input();
+                Vec::new()
+            }
+            TrayCommand::SetSourceAppIgnored {
+                process_name,
+                ignored,
+            } => {
+                let events = self.service.handle(UiCommand::SetSourceAppIgnored {
+                    process_name,
+                    ignored,
+                });
+                self.apply_events(&events);
+                let has_error = events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::Error { .. }));
+                if ignored && !has_error {
+                    self.view.ui.finish_ignored_source_app_input();
+                }
                 events
             }
             TrayCommand::ClearHistory => {
@@ -4083,10 +4134,15 @@ mod tests {
 
         assert_eq!(
             events,
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "editor".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "editor".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["editor".into()],
+                },
+            ]
         );
     }
 
@@ -7334,5 +7390,131 @@ mod capability_refresh_tests {
             .expect("常驻运行时通道应可接收搜索事件");
         assert_eq!(runtime.dispatch_pending(), 1);
         assert_eq!(capabilities.snapshot_count(), 2);
+    }
+
+    #[test]
+    fn shell_syncs_ignored_source_apps_on_startup_and_manages_settings_rules() {
+        let service = ApplicationService::new(
+            FakeHistory::with_ignored_source_apps(["Zoom", "1Password"]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            lumaclip_application::fakes::FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "zoom"]
+        );
+
+        let keepass = clipboard_domain::SourceApp {
+            process_name: "KeePassXC".into(),
+            display_name: Some("KeePassXC".into()),
+        };
+        let added_normal = shell.service.capture(ClipboardObservation::new(
+            "existing normal",
+            Some(keepass.clone()),
+            1,
+        ));
+        let normal_id = match added_normal.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        let added_pinned = shell.service.capture(ClipboardObservation::new(
+            "existing pinned",
+            Some(keepass.clone()),
+            2,
+        ));
+        let pinned_id = match added_pinned.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        shell
+            .service
+            .handle(UiCommand::TogglePinned { id: pinned_id });
+
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::BeginIgnoredSourceAppInput);
+        assert!(shell.view().ui.ignored_source_app_input_active);
+
+        // 空值提交返回本地化强类型错误并保留输入状态
+        shell.handle_input(ShellInput::TextInput("   ".into()));
+        let invalid = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert_eq!(
+            invalid,
+            vec![UiEvent::Error {
+                code: clipboard_domain::ErrorCode::SourceAppInvalid,
+            }]
+        );
+        assert!(shell.view().ui.ignored_source_app_input_active);
+        assert_eq!(
+            shell.view().ui.status_message.as_deref(),
+            Some("来源应用标识无效")
+        );
+
+        // 切换到英文后空值错误也使用英文资源
+        shell.handle_tray(TrayCommand::SetLocale(Locale::EnUs));
+        let invalid_en = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert_eq!(
+            invalid_en,
+            vec![UiEvent::Error {
+                code: clipboard_domain::ErrorCode::SourceAppInvalid,
+            }]
+        );
+        assert_eq!(
+            shell.view().ui.status_message.as_deref(),
+            Some("The source application identifier is invalid")
+        );
+
+        // 手动添加并规范化
+        shell.handle_input(ShellInput::TextInput("  KeePassXC  ".into()));
+        shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert!(!shell.view().ui.ignored_source_app_input_active);
+        assert!(shell.view().ui.ignored_source_app_draft.is_empty());
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "keepassxc", "zoom"]
+        );
+
+        // 重复添加幂等
+        shell.handle_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "KEEPASSXC".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "keepassxc", "zoom"]
+        );
+
+        // 仅阻止未来采集，不删除或隐藏已有与固定条目
+        assert!(shell
+            .service
+            .capture(ClipboardObservation::new(
+                "blocked future secret",
+                Some(keepass),
+                3,
+            ))
+            .is_empty());
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        let ids: Vec<i64> = shell
+            .view()
+            .library
+            .results
+            .iter()
+            .map(|record| record.id)
+            .collect();
+        assert!(ids.contains(&normal_id));
+        assert!(ids.contains(&pinned_id));
+
+        // 取消忽略
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "1password".into(),
+            ignored: false,
+        });
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["keepassxc", "zoom"]
+        );
     }
 }

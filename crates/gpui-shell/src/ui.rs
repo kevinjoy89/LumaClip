@@ -958,6 +958,18 @@ pub enum StringKey {
     PasteFailureAutoPasteFailed,
     /// 自动粘贴失败原因：未知原因
     PasteFailureUnknown,
+    /// 设置页标题：已忽略来源应用
+    IgnoredSourceApps,
+    /// 设置页空状态：暂无已忽略的来源应用
+    IgnoredSourceAppsEmpty,
+    /// 设置页输入框提示：输入来源应用名称或路径
+    IgnoredSourceAppPlaceholder,
+    /// 设置页操作：添加已忽略来源应用
+    AddIgnoredSourceApp,
+    /// 设置页操作：取消忽略来源应用
+    UnignoreSourceApp,
+    /// 设置页提示：开始输入要忽略的来源应用
+    IgnoredSourceAppInputPrompt,
 }
 
 /// 本地化文本访问器
@@ -1561,6 +1573,26 @@ impl Localizer {
             }
             (Locale::ZhCn, StringKey::PasteFailureUnknown) => "原因不可用",
             (Locale::EnUs, StringKey::PasteFailureUnknown) => "reason unavailable",
+            (Locale::ZhCn, StringKey::IgnoredSourceApps) => "已忽略来源应用",
+            (Locale::EnUs, StringKey::IgnoredSourceApps) => "Ignored Source Apps",
+            (Locale::ZhCn, StringKey::IgnoredSourceAppsEmpty) => "暂无已忽略的来源应用",
+            (Locale::EnUs, StringKey::IgnoredSourceAppsEmpty) => "No ignored source apps",
+            (Locale::ZhCn, StringKey::IgnoredSourceAppPlaceholder) => {
+                "输入应用名称或路径，如 1Password"
+            }
+            (Locale::EnUs, StringKey::IgnoredSourceAppPlaceholder) => {
+                "Enter an app name or path, e.g. 1Password"
+            }
+            (Locale::ZhCn, StringKey::AddIgnoredSourceApp) => "添加",
+            (Locale::EnUs, StringKey::AddIgnoredSourceApp) => "Add",
+            (Locale::ZhCn, StringKey::UnignoreSourceApp) => "取消忽略",
+            (Locale::EnUs, StringKey::UnignoreSourceApp) => "Unignore",
+            (Locale::ZhCn, StringKey::IgnoredSourceAppInputPrompt) => {
+                "请输入要忽略的来源应用名称或路径，按 Enter 添加"
+            }
+            (Locale::EnUs, StringKey::IgnoredSourceAppInputPrompt) => {
+                "Enter a source app name or path and press Enter to add"
+            }
         }
     }
 
@@ -2452,6 +2484,12 @@ pub struct UiState {
     pub hotkey_input_active: bool,
     /// 设置页正在录入的全局快捷键草案
     pub hotkey_draft: String,
+    /// 当前已忽略来源应用的确定性升序规范化列表
+    pub ignored_source_apps: Vec<String>,
+    /// 设置页是否正在录入新的忽略来源应用
+    pub ignored_source_app_input_active: bool,
+    /// 设置页正在录入的忽略来源应用草案
+    pub ignored_source_app_draft: String,
 }
 
 impl Default for UiState {
@@ -2468,6 +2506,9 @@ impl Default for UiState {
             registered_hotkey: String::new(),
             hotkey_input_active: false,
             hotkey_draft: String::new(),
+            ignored_source_apps: Vec::new(),
+            ignored_source_app_input_active: false,
+            ignored_source_app_draft: String::new(),
         }
     }
 }
@@ -2516,6 +2557,7 @@ impl UiState {
     ///
     /// @param current 当前已注册的快捷键描述
     pub fn begin_hotkey_input(&mut self, current: impl Into<String>) {
+        self.ignored_source_app_input_active = false;
         self.registered_hotkey = current.into();
         self.hotkey_draft.clear();
         self.hotkey_input_active = true;
@@ -2537,6 +2579,41 @@ impl UiState {
         self.hotkey_input_active = false;
         self.hotkey_draft.clear();
         self.status_message = Some(self.localizer().text(StringKey::HotkeyUpdated).to_owned());
+    }
+
+    /// 同步完整的规范化已忽略来源应用列表（确定性升序去重）
+    ///
+    /// @param apps 已忽略来源应用标识列表
+    pub fn set_ignored_source_apps(&mut self, mut apps: Vec<String>) {
+        apps.retain(|name| !name.is_empty());
+        apps.sort();
+        apps.dedup();
+        self.ignored_source_apps = apps;
+    }
+
+    /// 进入忽略来源应用录入状态
+    pub fn begin_ignored_source_app_input(&mut self) {
+        self.hotkey_input_active = false;
+        self.hotkey_draft.clear();
+        self.ignored_source_app_input_active = true;
+        self.status_message = Some(
+            self.localizer()
+                .text(StringKey::IgnoredSourceAppInputPrompt)
+                .to_owned(),
+        );
+    }
+
+    /// 取消忽略来源应用录入状态
+    pub fn cancel_ignored_source_app_input(&mut self) {
+        self.ignored_source_app_input_active = false;
+        self.ignored_source_app_draft.clear();
+        self.status_message = None;
+    }
+
+    /// 完成忽略来源应用录入并清空草案
+    pub fn finish_ignored_source_app_input(&mut self) {
+        self.ignored_source_app_input_active = false;
+        self.ignored_source_app_draft.clear();
     }
 
     /// 获取当前本地化文本访问器
@@ -2876,6 +2953,24 @@ impl UiState {
                     self.localizer()
                         .template(StringKey::PasteFailedStatus, &[("reason", reason)]),
                 );
+            }
+            UiEvent::SourceAppIgnoreChanged {
+                process_name,
+                ignored,
+            } => {
+                if *ignored {
+                    if !process_name.is_empty() && !self.ignored_source_apps.contains(process_name)
+                    {
+                        self.ignored_source_apps.push(process_name.clone());
+                        self.ignored_source_apps.sort();
+                        self.ignored_source_apps.dedup();
+                    }
+                } else {
+                    self.ignored_source_apps.retain(|name| name != process_name);
+                }
+            }
+            UiEvent::IgnoredSourceAppsChanged { apps } => {
+                self.set_ignored_source_apps(apps.clone());
             }
             UiEvent::Error { code } => {
                 self.status_message = Some(self.localizer().error_message(*code).to_owned())
@@ -4181,5 +4276,70 @@ mod localization_and_preview_tests {
             LibraryRowMetrics::from_font_metrics(-4.0, 20.0).row_height(),
             80.0
         );
+    }
+
+    #[test]
+    fn ignored_source_apps_strings_are_localized_in_both_locales() {
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+        for key in [
+            StringKey::IgnoredSourceApps,
+            StringKey::IgnoredSourceAppsEmpty,
+            StringKey::IgnoredSourceAppPlaceholder,
+            StringKey::AddIgnoredSourceApp,
+            StringKey::UnignoreSourceApp,
+            StringKey::IgnoredSourceAppInputPrompt,
+        ] {
+            let zh_text = zh.text(key);
+            let en_text = en.text(key);
+            assert!(!zh_text.is_empty(), "{key:?} zh-CN should not be empty");
+            assert!(!en_text.is_empty(), "{key:?} en-US should not be empty");
+            assert_ne!(zh_text, en_text, "{key:?} should differ between locales");
+        }
+    }
+
+    #[test]
+    fn ui_state_tracks_ignored_source_apps_events_and_input_lifecycle() {
+        let mut ui = UiState::default();
+        ui.apply_event(&UiEvent::IgnoredSourceAppsChanged {
+            apps: vec![
+                "zoom".into(),
+                "1password".into(),
+                "1password".into(),
+                "".into(),
+            ],
+        });
+        assert_eq!(ui.ignored_source_apps, vec!["1password", "zoom"]);
+
+        ui.apply_event(&UiEvent::SourceAppIgnoreChanged {
+            process_name: "bitwarden".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            ui.ignored_source_apps,
+            vec!["1password", "bitwarden", "zoom"]
+        );
+
+        ui.apply_event(&UiEvent::SourceAppIgnoreChanged {
+            process_name: "zoom".into(),
+            ignored: false,
+        });
+        assert_eq!(ui.ignored_source_apps, vec!["1password", "bitwarden"]);
+
+        ui.begin_hotkey_input("Ctrl+Shift+V");
+        assert!(ui.hotkey_input_active);
+        ui.begin_ignored_source_app_input();
+        assert!(!ui.hotkey_input_active);
+        assert!(ui.ignored_source_app_input_active);
+        ui.ignored_source_app_draft = "KeePassXC".into();
+        ui.cancel_ignored_source_app_input();
+        assert!(!ui.ignored_source_app_input_active);
+        assert!(ui.ignored_source_app_draft.is_empty());
+
+        ui.begin_ignored_source_app_input();
+        ui.ignored_source_app_draft = "1Password".into();
+        ui.finish_ignored_source_app_input();
+        assert!(!ui.ignored_source_app_input_active);
+        assert!(ui.ignored_source_app_draft.is_empty());
     }
 }

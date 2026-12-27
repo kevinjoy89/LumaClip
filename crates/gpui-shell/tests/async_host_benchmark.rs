@@ -574,6 +574,9 @@ fn event_summary(events: &[UiEvent]) -> Vec<String> {
             UiEvent::SourceAppIgnoreChanged { process_name, .. } => {
                 format!("SourceAppIgnoreChanged(process={process_name})")
             }
+            UiEvent::IgnoredSourceAppsChanged { apps } => {
+                format!("IgnoredSourceAppsChanged(count={})", apps.len())
+            }
         })
         .collect()
 }
