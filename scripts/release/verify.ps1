@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [string]$Archive
 )
@@ -65,9 +65,14 @@ try {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
         throw "归档缺少 bin/lumaclip-native.exe：$Archive"
     }
-    foreach ($requiredFile in @('README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'docs/release.md', 'docs/platform-capabilities.md', 'docs/performance-benchmark.md', 'install.ps1', 'start.ps1', 'uninstall.ps1')) {
+    foreach ($requiredFile in @('README.md', 'LICENSE', 'docs/release.md', 'docs/platform-capabilities.md', 'docs/performance-benchmark.md', 'install.ps1', 'start.ps1', 'uninstall.ps1')) {
         if (-not (Test-Path -LiteralPath (Join-Path $stageDir $requiredFile) -PathType Leaf)) {
             throw "归档缺少文件 $requiredFile：$Archive"
+        }
+    }
+    foreach ($forbiddenFile in @('LICENSE-APACHE', 'LICENSE-MIT')) {
+        if (Test-Path -LiteralPath (Join-Path $stageDir $forbiddenFile)) {
+            throw "归档不应包含旧许可文件 $forbiddenFile：$Archive"
         }
     }
     $versionOutput = & $binary --version

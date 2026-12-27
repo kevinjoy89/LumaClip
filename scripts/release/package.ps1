@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot 'target' }
@@ -32,7 +32,7 @@ try {
     foreach ($binary in $binaryPaths) {
         Copy-Item $binary.FullName (Join-Path $stageDir 'bin')
     }
-    Copy-Item (Join-Path $repoRoot 'README.md'), (Join-Path $repoRoot 'LICENSE-MIT'), (Join-Path $repoRoot 'LICENSE-APACHE') $stageDir
+    Copy-Item (Join-Path $repoRoot 'README.md'), (Join-Path $repoRoot 'LICENSE') $stageDir
     Copy-Item (Join-Path $repoRoot 'docs/release.md'), (Join-Path $repoRoot 'docs/platform-capabilities.md'), (Join-Path $repoRoot 'docs/performance-benchmark.md') (Join-Path $stageDir 'docs')
     Copy-Item (Join-Path $repoRoot 'scripts/release/install.ps1'), (Join-Path $repoRoot 'scripts/release/start.ps1'), (Join-Path $repoRoot 'scripts/release/uninstall.ps1') $stageDir
     Get-ChildItem -LiteralPath $stageDir -Recurse -File | ForEach-Object {

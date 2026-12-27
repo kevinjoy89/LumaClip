@@ -84,7 +84,7 @@ if [[ "$os_name" == "darwin" || "$os_name" == "macos" ]]; then
   cp "$helper_binary" "$stage_dir/bin/"
   chmod +x "$stage_dir/bin/lumaclip-macos-pasteboard-helper"
 fi
-cp "$repo_root/README.md" "$repo_root/LICENSE-MIT" "$repo_root/LICENSE-APACHE" "$stage_dir/"
+cp "$repo_root/README.md" "$repo_root/LICENSE" "$stage_dir/"
 cp "$repo_root/docs/release.md" \
   "$repo_root/docs/platform-capabilities.md" \
   "$repo_root/docs/performance-benchmark.md" \

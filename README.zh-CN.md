@@ -5,7 +5,7 @@
 **一款用 Rust 与 GPUI 构建的快速、本地优先剪切板管理器。**
 
 [![CI](https://github.com/kevinjoy89/LumaClip/actions/workflows/ci.yml/badge.svg)](https://github.com/kevinjoy89/LumaClip/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](#许可证)
 [![Rust](https://img.shields.io/badge/rust-1.100.1-orange.svg)](rust-toolchain.toml)
 [![GPUI](https://img.shields.io/badge/GPUI-0.3.0-5B6CFF.svg)](crates/gpui-shell/Cargo.toml)
 
@@ -175,9 +175,4 @@ bash scripts/benchmark/run.sh
 
 ## 许可证
 
-本项目采用以下任一许可证，由你自行选择。
-
-- [Apache License, Version 2.0](LICENSE-APACHE)
-- [MIT License](LICENSE-MIT)
-
-除非你另有明确说明，否则你有意提交给 LumaClip 并入本项目的任何贡献，都将按照 Apache-2.0 许可证的定义，以相同双许可证方式授权，且不附加其他条款或条件。
+本项目采用 [MIT License](LICENSE) 许可。
