@@ -112,7 +112,7 @@ stop_process() {
 dump_process_log() {
   local label="$1"
   local log_file="$2"
-  echo "===== $label 日志（$log_file）=====" >&2
+  echo "===== $label 日志（${log_file}）=====" >&2
   if [[ -f "$log_file" ]]; then
     cat "$log_file" >&2
   else
@@ -391,9 +391,9 @@ if [[ "$mode" == "authorized" ]]; then
 _k_friendly_name=LumaClip
 open-history=Ctrl+Alt+V,Ctrl+Alt+V,Open LumaClip history
 EOF
-  echo "会话模式：$mode（已预置 kglobalshortcutsrc）"
+  echo "会话模式：${mode}（已预置 kglobalshortcutsrc）"
 else
-  echo "会话模式：$mode（全新配置，不预置 kglobalshortcutsrc）"
+  echo "会话模式：${mode}（全新配置，不预置 kglobalshortcutsrc）"
 fi
 
 portal_backend="$(find_portal_backend)" || {

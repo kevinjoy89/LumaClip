@@ -99,7 +99,7 @@ reject_legacy_licenses() {
   for legacy_name in LICENSE-APACHE LICENSE-MIT; do
     found="$(find "$root_dir" -name "$legacy_name" -print -quit)"
     if [[ -n "$found" ]]; then
-      echo "发布产物不应包含旧许可文件 $legacy_name：$source_archive" >&2
+      echo "发布产物不应包含旧许可文件 ${legacy_name}：$source_archive" >&2
       exit 1
     fi
   done
@@ -134,19 +134,19 @@ verify_macos_app_bundle() {
 
   bundle_id="$(plutil -extract CFBundleIdentifier raw -o - "$plist" 2>/dev/null || true)"
   [[ "$bundle_id" == "org.lumaclip.LumaClip" ]] || {
-    echo "CFBundleIdentifier 不符合约定（期望 org.lumaclip.LumaClip，实际 $bundle_id）：$source_archive" >&2
+    echo "CFBundleIdentifier 不符合约定（期望 org.lumaclip.LumaClip，实际 ${bundle_id}）：$source_archive" >&2
     exit 1
   }
 
   executable="$(plutil -extract CFBundleExecutable raw -o - "$plist" 2>/dev/null || true)"
   [[ "$executable" == "lumaclip-native" ]] || {
-    echo "CFBundleExecutable 不符合约定（期望 lumaclip-native，实际 $executable）：$source_archive" >&2
+    echo "CFBundleExecutable 不符合约定（期望 lumaclip-native，实际 ${executable}）：$source_archive" >&2
     exit 1
   }
 
   lsui_element="$(plutil -extract LSUIElement raw -o - "$plist" 2>/dev/null || true)"
   [[ "$lsui_element" == "true" || "$lsui_element" == "1" ]] || {
-    echo "LSUIElement 必须为 true（实际 $lsui_element）：$source_archive" >&2
+    echo "LSUIElement 必须为 true（实际 ${lsui_element}）：$source_archive" >&2
     exit 1
   }
 
@@ -160,7 +160,7 @@ verify_macos_app_bundle() {
     icon_path="$app_path/Contents/Resources/${icon_file}.icns"
   fi
   [[ -s "$icon_path" ]] || {
-    echo "LumaClip.app 缺少图标资源 $icon_file：$source_archive" >&2
+    echo "LumaClip.app 缺少图标资源 ${icon_file}：$source_archive" >&2
     exit 1
   }
 
@@ -223,7 +223,7 @@ if [[ "$expected_os" == "darwin" || "$expected_os" == "macos" ]]; then
     }
     for required_file in LICENSE README.md; do
       [[ -f "$mount_dir/$required_file" && ! -L "$mount_dir/$required_file" ]] || {
-        echo "DMG 缺少文件 $required_file：$archive" >&2
+        echo "DMG 缺少文件 ${required_file}：$archive" >&2
         exit 1
       }
     done
@@ -263,19 +263,19 @@ binary="$stage_dir/bin/lumaclip-native"
 for required_file in README.md LICENSE docs/release.md docs/platform-capabilities.md \
   docs/performance-benchmark.md install.sh start.sh uninstall.sh; do
   [[ -f "$stage_dir/$required_file" ]] || {
-    echo "归档缺少文件 $required_file：$archive" >&2
+    echo "归档缺少文件 ${required_file}：$archive" >&2
     exit 1
   }
 done
 for forbidden_file in LICENSE-APACHE LICENSE-MIT; do
   if [[ -e "$stage_dir/$forbidden_file" || -L "$stage_dir/$forbidden_file" ]]; then
-    echo "归档不应包含旧许可文件 $forbidden_file：$archive" >&2
+    echo "归档不应包含旧许可文件 ${forbidden_file}：$archive" >&2
     exit 1
   fi
 done
 for executable_file in bin/lumaclip-native install.sh start.sh uninstall.sh; do
   [[ -x "$stage_dir/$executable_file" ]] || {
-    echo "归档文件不可执行 $executable_file：$archive" >&2
+    echo "归档文件不可执行 ${executable_file}：$archive" >&2
     exit 1
   }
 done

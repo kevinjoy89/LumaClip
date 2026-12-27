@@ -273,7 +273,7 @@ validate_native_benchmark_log() {
   fi
   if [[ "$status_value" != "completed" ]]; then
     error_code="$(extract_metric "$log_file" "benchmark.native.error_code" || true)"
-    echo "原生窗口采样未完成，状态为 $status_value，错误码为 ${error_code:-unknown}；真实窗口采样需要可交互的 macOS 桌面会话" >&2
+    echo "原生窗口采样未完成，状态为 ${status_value}，错误码为 ${error_code:-unknown}；真实窗口采样需要可交互的 macOS 桌面会话" >&2
     return 1
   fi
   if ! window_active="$(extract_metric "$log_file" "benchmark.native.window_active")"; then
@@ -297,7 +297,7 @@ validate_native_benchmark_log() {
     return 1
   fi
   if [[ "$scroll_count" != "$expected_scroll_steps" ]]; then
-    echo "原生窗口采样滚动帧数量不符，期望 $expected_scroll_steps，实际 $scroll_count" >&2
+    echo "原生窗口采样滚动帧数量不符，期望 ${expected_scroll_steps}，实际 $scroll_count" >&2
     return 1
   fi
 }

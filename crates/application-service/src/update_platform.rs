@@ -2935,6 +2935,7 @@ mod tests {
     }
 
     /// 构造包含单条 USTAR 头的 512 字节 tar 块
+    #[cfg(unix)]
     fn build_tar_header(name: &str, typeflag: u8, size: u64, linkname: &str) -> [u8; 512] {
         let mut header = [0u8; 512];
         header[..name.len()].copy_from_slice(name.as_bytes());

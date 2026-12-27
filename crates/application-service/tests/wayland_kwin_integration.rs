@@ -790,7 +790,7 @@ fn kwin_virtual_global_shortcuts_authorized() {
     );
 
     let combined = WaylandCapabilities::from_current_environment(
-        capabilities.data_control.clone(),
+        capabilities.data_control,
         CapabilityStatus::Available,
     );
     assert_eq!(combined.compositor, WaylandCompositor::Kde);
@@ -858,10 +858,8 @@ fn kwin_virtual_global_shortcuts_permission_boundary() {
     let unavailable = CapabilityStatus::Unavailable {
         reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
     };
-    let combined = WaylandCapabilities::from_current_environment(
-        capabilities.data_control.clone(),
-        unavailable,
-    );
+    let combined =
+        WaylandCapabilities::from_current_environment(capabilities.data_control, unavailable);
     assert_eq!(combined.compositor, WaylandCompositor::Kde);
     assert_eq!(combined.data_control, CapabilityStatus::Available);
     assert_eq!(

@@ -307,11 +307,11 @@ pub fn native_capabilities(hotkey_override: Option<CapabilityStatus>) -> Platfor
     #[cfg(target_os = "linux")]
     {
         let mut capabilities = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            if let Some(hotkey) = hotkey_override.as_ref() {
+            if let Some(hotkey) = hotkey_override {
                 let detected = lumaclip_application::wayland::WaylandCapabilities::from_process();
                 lumaclip_application::wayland::WaylandCapabilities::from_current_environment(
-                    detected.data_control.clone(),
-                    hotkey.clone(),
+                    detected.data_control,
+                    hotkey,
                 )
                 .platform_capabilities()
             } else {
