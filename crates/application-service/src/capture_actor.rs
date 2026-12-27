@@ -9,7 +9,7 @@ use crate::{
     ClipboardObservation, ClipboardRepresentations, HistoryPort, PortError, ThumbnailPort, UiEvent,
     CLIPBOARD_SIZE_LIMIT_ERROR_CODE, MAX_CLIPBOARD_OBJECT_BYTES,
 };
-use clipboard_domain::{ClipRecord, PasteMode, SearchPage, SearchQuery, SensitiveState};
+use clipboard_domain::{ClipRecord, ErrorCode, PasteMode, SearchPage, SearchQuery, SensitiveState};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -1162,8 +1162,7 @@ impl CaptureStorageCore {
                 events: vec![
                     UiEvent::ClipboardWriteCompleted { id },
                     UiEvent::Error {
-                        code: error.code,
-                        message: error.message,
+                        code: ErrorCode::from_code(&error.code),
                     },
                 ],
             },
@@ -1516,8 +1515,7 @@ impl CaptureStorageCore {
                 id,
                 revision: self.history.history_revision(),
                 events: vec![UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 }],
             },
         ];
@@ -1601,8 +1599,7 @@ impl CaptureStorageCore {
                 id: in_flight_write.id,
                 revision: self.history.history_revision(),
                 events: vec![UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 }],
             });
         }
@@ -1669,8 +1666,7 @@ impl CaptureStorageCore {
                     id: selection.id,
                     revision: self.history.history_revision(),
                     events: vec![UiEvent::Error {
-                        code: error.code,
-                        message: error.message,
+                        code: ErrorCode::from_code(&error.code),
                     }],
                 }];
                 self.advance_after_write_barrier(&mut outputs);
@@ -1767,13 +1763,12 @@ impl CaptureStorageCore {
             }
             Err(error) => {
                 let mut events = vec![UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: error.message.clone(),
+                    code: ErrorCode::ForegroundRestoreFailed,
                 }];
                 if auto_paste_requested && self.auto_paste_enabled {
                     events.push(UiEvent::PasteFailed {
                         id,
-                        reason: error.message,
+                        reason: crate::paste_failure_reason_from_error(&error),
                     });
                 }
                 self.pending_selection = None;
@@ -1813,7 +1808,7 @@ impl CaptureStorageCore {
             Ok(()) => vec![UiEvent::PasteCompleted { id }],
             Err(error) => vec![UiEvent::PasteFailed {
                 id,
-                reason: error.message,
+                reason: crate::paste_failure_reason_from_error(&error),
             }],
         };
         self.pending_selection = None;
@@ -2457,7 +2452,8 @@ mod tests {
         ClipboardRepresentations, DeletedHistorySnapshot, ThumbnailCache,
     };
     use clipboard_domain::{
-        ClipKind, ClipRecord, PasteMode, PinnedFilter, SearchQuery, SensitiveState, SourceApp,
+        ClipKind, ClipRecord, PasteFailureReason, PasteMode, PinnedFilter, SearchQuery,
+        SensitiveState, SourceApp,
     };
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
@@ -3121,7 +3117,7 @@ mod tests {
                 events,
             }] if matches!(
                 events.as_slice(),
-                [UiEvent::Error { code, .. }] if code == "clipboard_write_failed"
+                [UiEvent::Error { code }] if *code == ErrorCode::ClipboardWriteFailed
             )
         ));
 
@@ -3165,8 +3161,7 @@ mod tests {
                 events: vec![
                     UiEvent::ClipboardWriteCompleted { id: 1 },
                     UiEvent::Error {
-                        code: "mark_used_failed".into(),
-                        message: "最近使用时间无法保存".into(),
+                        code: ErrorCode::MarkUsedFailed,
                     },
                 ],
             }
@@ -3253,7 +3248,7 @@ mod tests {
                 assert_eq!(*revision, 0);
                 assert!(matches!(
                     events.as_slice(),
-                    [UiEvent::Error { code, .. }] if code == "clip_not_found"
+                    [UiEvent::Error { code }] if *code == ErrorCode::ClipNotFound
                 ));
             }
             other => panic!("预期选择收尾错误，实际为 {other:?}"),
@@ -3762,12 +3757,11 @@ mod tests {
                 revision: 1,
                 events: vec![
                     UiEvent::Error {
-                        code: "foreground_restore_failed".into(),
-                        message: "无法恢复窗口".into(),
+                        code: ErrorCode::ForegroundRestoreFailed,
                     },
                     UiEvent::PasteFailed {
                         id: 1,
-                        reason: "无法恢复窗口".into(),
+                        reason: PasteFailureReason::ForegroundUnavailable,
                     },
                 ],
             }]

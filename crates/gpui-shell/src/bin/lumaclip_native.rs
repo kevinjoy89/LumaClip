@@ -26,7 +26,7 @@ use lumaclip_gpui_shell::resident_support::macos_listener_unavailable_log;
 use lumaclip_gpui_shell::resident_support::{
     default_history_path, history_recovery_notice, history_unavailable_notice, hotkey_conflict_log,
     hotkey_conflict_notice, hotkey_unavailable_log, hotkey_unavailable_notice,
-    preferred_startup_hotkey, settings_degradation_notice, startup_degradation_notice,
+    preferred_startup_hotkey,
 };
 #[cfg(not(target_os = "macos"))]
 use lumaclip_gpui_shell::HotkeyCapabilitiesPort;
@@ -148,8 +148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut startup_events = Vec::new();
     if let Some(degradation) = loaded_settings.degradation.as_ref() {
         startup_events.push(UiEvent::Error {
-            code: degradation.code.clone(),
-            message: settings_degradation_notice(&degradation.code),
+            code: clipboard_domain::ErrorCode::from_code(&degradation.code),
         });
     }
     let startup_hotkey = {
@@ -174,8 +173,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (false, notice)
         }
     };
-    if let Some((code, message)) = hotkey_notice {
-        startup_events.push(UiEvent::Error { code, message });
+    if let Some((code, _message)) = hotkey_notice {
+        startup_events.push(UiEvent::Error {
+            code: clipboard_domain::ErrorCode::from_code(&code),
+        });
     }
     let (observer, clipboard, clipboard_capability) = native_clipboard_ports();
     let capabilities = native_capabilities_port(&hotkey_capabilities, &clipboard_capability);
@@ -198,8 +199,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("{notice}");
                 if let Ok(mut events) = actor_startup_events.lock() {
                     events.push(UiEvent::Error {
-                        code: recovery_code,
-                        message: notice,
+                        code: clipboard_domain::ErrorCode::from_code(&recovery_code),
                     });
                 }
                 let recovery_path = history_path_for_actor.with_extension("recovery");
@@ -214,8 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(code) = history.startup_degradation().map(str::to_owned) {
             if let Ok(mut events) = actor_startup_events.lock() {
                 events.push(UiEvent::Error {
-                    message: startup_degradation_notice(&code),
-                    code,
+                    code: clipboard_domain::ErrorCode::from_code(&code),
                 });
             }
         }
@@ -1624,8 +1623,7 @@ mod tests {
         assert_eq!(
             service.replace_global_hotkey("Ctrl+Alt+L"),
             vec![UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前平台暂时缺少快捷键后端".into(),
+                code: clipboard_domain::ErrorCode::HotkeyUnavailable,
             }]
         );
         assert!(matches!(

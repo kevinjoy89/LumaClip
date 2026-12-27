@@ -551,9 +551,8 @@ impl ResidentEvent {
                 UiEvent::ClipboardAdded(record)
                 | UiEvent::ClipboardUpdated(record)
                 | UiEvent::ClipboardRestored(record) => record_payload_bytes(record),
-                UiEvent::PasteFailed { reason, .. } => reason.len(),
+                UiEvent::PasteFailed { .. } | UiEvent::Error { .. } => 0,
                 UiEvent::SourceAppIgnoreChanged { process_name, .. } => process_name.len(),
-                UiEvent::Error { code, message } => code.len().saturating_add(message.len()),
                 UiEvent::ClipboardDeleted { .. }
                 | UiEvent::DeleteUndoAvailable { .. }
                 | UiEvent::DeleteUndoUnavailable
@@ -1204,7 +1203,7 @@ impl ResidentRuntime {
             .any(|event| matches!(event, UiEvent::PasteFailed { .. }));
         let selection_restore_failed = selection_flow
             && events.iter().any(|event| {
-                matches!(event, UiEvent::Error { code, .. } if code == "foreground_restore_failed")
+                matches!(event, UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed)
             });
         if paste_failed || selection_restore_failed {
             self.host_wake_requested = true;
@@ -1420,8 +1419,7 @@ fn dispatch_async_runtime_event(
             Ok(()) => host.take_ui_events(),
             Err(error) => {
                 let event = UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: clipboard_domain::ErrorCode::from_code(&error.code),
                 };
                 host.apply_service_event(event);
                 host.take_ui_events()
@@ -1431,8 +1429,7 @@ fn dispatch_async_runtime_event(
             Ok(()) => host.take_ui_events(),
             Err(error) => {
                 let event = UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: clipboard_domain::ErrorCode::from_code(&error.code),
                 };
                 host.apply_service_event(event);
                 host.take_ui_events()
@@ -1446,8 +1443,7 @@ fn dispatch_async_runtime_event(
             Ok(()) => host.take_ui_events(),
             Err(error) => {
                 let event = UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: clipboard_domain::ErrorCode::from_code(&error.code),
                 };
                 host.apply_service_event(event);
                 host.take_ui_events()
@@ -1929,8 +1925,7 @@ impl GpuiResidentShell {
         ui.registered_hotkey = registered_hotkey.unwrap_or_default();
         if let Some(degradation) = service.settings_degradation() {
             ui.apply_event(&UiEvent::Error {
-                code: degradation.code.clone(),
-                message: degradation.message.clone(),
+                code: clipboard_domain::ErrorCode::from_code(&degradation.code),
             });
         }
         let capture_paused = service.capture_paused();
@@ -2982,7 +2977,7 @@ impl GpuiResidentShell {
             matches!(event, UiEvent::PasteFailed { id, .. } if *id == selected_id)
                 || matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                    UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
                 )
         });
         let cancel_events = self.cancel_clear_all_confirmation();
@@ -3460,7 +3455,7 @@ mod tests {
 
         let failed = shell.handle_input(ShellInput::GlobalHotkey);
         assert!(failed.iter().any(
-            |event| matches!(event, UiEvent::Error { code, .. } if code == "hotkey_conflict")
+            |event| matches!(event, UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::HotkeyConflict)
         ));
         assert!(!shell.view().quick_picker_visible);
 
@@ -3525,7 +3520,7 @@ mod tests {
         assert!(shell.ui_state().hotkey_input_active);
         assert_eq!(shell.ui_state().hotkey_draft, new);
         assert!(events.iter().any(
-            |event| matches!(event, UiEvent::Error { code, .. } if code == "hotkey_conflict")
+            |event| matches!(event, UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::HotkeyConflict)
         ));
     }
 
@@ -4061,7 +4056,7 @@ mod tests {
 
         shell.apply_events(&[UiEvent::PasteFailed {
             id: added.id,
-            reason: "权限不足".into(),
+            reason: clipboard_domain::PasteFailureReason::PermissionDenied,
         }]);
         assert_eq!(
             shell.ui_state().status_message.as_deref(),
@@ -4207,7 +4202,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
         assert_eq!(ui_record_ids(&shell.view().library.results), [1]);
     }
@@ -4238,7 +4233,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
         shell.handle_tray(TrayCommand::OpenLibrary);
         assert_eq!(ui_record_ids(&shell.view().library.results), [1]);
@@ -4253,7 +4248,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
 
         shell.handle_tray(TrayCommand::OpenLibrary);
@@ -4271,7 +4266,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
     }
 
@@ -4333,8 +4328,7 @@ mod tests {
         assert!(runtime.is_projection_driven());
         handle
             .send(ResidentEvent::Service(UiEvent::Error {
-                code: "startup_degraded".into(),
-                message: "历史存储发生降级".into(),
+                code: clipboard_domain::ErrorCode::StartupDegraded,
             }))
             .expect("异步运行时通道应可接收服务事件");
 
@@ -4343,7 +4337,7 @@ mod tests {
         let events = runtime.take_ui_events();
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "startup_degraded"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::StartupDegraded
         )));
         assert!(runtime.take_ui_events().is_empty());
 
@@ -4750,23 +4744,18 @@ mod tests {
         let mut ui = crate::UiState::default();
         ui.set_locale(Locale::EnUs);
         ui.apply_event(&UiEvent::Error {
-            code: "hotkey_conflict".into(),
-            message: "快捷键已被占用".into(),
+            code: clipboard_domain::ErrorCode::HotkeyConflict,
         });
 
         let message = ui.status_message.clone().unwrap_or_default();
         assert!(message.contains("shortcut"), "实际提示：{message}");
         assert!(!message.contains("快捷键"));
 
-        // 未识别的稳定错误码只显示通用失败提示，不直接回显平台原始说明
+        // 未识别的稳定错误码在领域边界收敛为 Unknown，仅显示通用失败提示
         ui.apply_event(&UiEvent::Error {
-            code: "unmapped_code".into(),
-            message: "原始说明".into(),
+            code: clipboard_domain::ErrorCode::from_code("unmapped_code"),
         });
-        assert_eq!(
-            ui.status_message.as_deref(),
-            Some("Operation failed (error code: unmapped_code)")
-        );
+        assert_eq!(ui.status_message.as_deref(), Some("Operation failed"));
     }
 
     /// 验证未知错误码不会把原始说明中的路径或剪切板正文展示到界面
@@ -4775,49 +4764,36 @@ mod tests {
     /// @since 2026-12-24
     #[test]
     fn unknown_error_codes_hide_raw_paths_and_clipboard_content() {
-        let raw_message = "/Users/secret clipboard-secret-body";
-
         let mut zh = UiState::default();
         zh.apply_event(&UiEvent::Error {
-            code: "dependency_failure".into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code("dependency_failure"),
         });
         let zh_message = zh.status_message.as_deref().unwrap_or_default();
-        assert_eq!(zh_message, "操作失败（错误码：dependency_failure）");
-        assert!(zh_message.contains("dependency_failure"));
-        assert!(zh_message.contains("操作失败"));
+        assert_eq!(zh_message, "操作失败");
         assert!(!zh_message.contains("/Users/secret"));
         assert!(!zh_message.contains("clipboard-secret-body"));
 
         let mut en = UiState::default();
         en.set_locale(Locale::EnUs);
         en.apply_event(&UiEvent::Error {
-            code: "dependency_failure".into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code("dependency_failure"),
         });
         let en_message = en.status_message.as_deref().unwrap_or_default();
-        assert_eq!(
-            en_message,
-            "Operation failed (error code: dependency_failure)"
-        );
-        assert!(en_message.contains("dependency_failure"));
-        assert!(en_message.contains("Operation failed"));
+        assert_eq!(en_message, "Operation failed");
         assert!(!en_message.contains("/Users/secret"));
         assert!(!en_message.contains("clipboard-secret-body"));
 
         let untrusted_code = "/Users/private/secret/clip.txt clipboard-secret-body";
         let mut untrusted_zh = UiState::default();
         untrusted_zh.apply_event(&UiEvent::Error {
-            code: untrusted_code.into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code(untrusted_code),
         });
         assert_eq!(untrusted_zh.status_message.as_deref(), Some("操作失败"));
 
         let mut untrusted_en = UiState::default();
         untrusted_en.set_locale(Locale::EnUs);
         untrusted_en.apply_event(&UiEvent::Error {
-            code: untrusted_code.into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code(untrusted_code),
         });
         assert_eq!(
             untrusted_en.status_message.as_deref(),
@@ -4831,11 +4807,10 @@ mod tests {
     /// @since 2026-12-26
     #[test]
     fn settings_error_codes_localize_without_exposing_raw_messages() {
-        let raw_message = "open /Users/private/secret/settings failed: clipboard-secret-body";
         let cases = [
             (
                 "settings_read_failed",
-                "无法读取设置",
+                "设置文件无法读取",
                 "unable to read the settings",
             ),
             (
@@ -4850,15 +4825,14 @@ mod tests {
             ),
             (
                 "settings_write_failed",
-                "无法保存设置",
+                "设置文件无法保存",
                 "unable to save settings",
             ),
         ];
         for (code, chinese_fragment, english_fragment) in cases {
             let mut zh = UiState::default();
             zh.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: raw_message.into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             let zh_message = zh.status_message.as_deref().unwrap_or_default();
             assert!(
@@ -4879,8 +4853,7 @@ mod tests {
             let mut en = UiState::default();
             en.set_locale(Locale::EnUs);
             en.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: raw_message.into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             let en_message = en.status_message.as_deref().unwrap_or_default();
             assert!(
@@ -6066,7 +6039,9 @@ mod tests {
                         id: failed_id,
                         reason,
                     }
-                ] if *write_id == record.id && *failed_id == record.id && reason == "权限不足"
+                ] if *write_id == record.id
+                    && *failed_id == record.id
+                    && *reason == clipboard_domain::PasteFailureReason::PermissionDenied
             ),
             "实际事件：{events:?}"
         );
@@ -6116,7 +6091,7 @@ mod tests {
         let message = shell.ui_state().status_message.clone().unwrap_or_default();
         assert_eq!(
             message,
-            "Clipboard updated; automatic paste failed: Automatic paste permission is unavailable"
+            "Clipboard updated; automatic paste failed: The automatic paste backend is unavailable on this platform"
         );
         assert!(!contains_cjk_for_test(&message), "实际提示：{message}");
     }
@@ -6270,22 +6245,20 @@ mod tests {
             let mut en = UiState::default();
             en.set_locale(Locale::EnUs);
             en.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: "平台原始中文原因".into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             assert_eq!(en.status_message.as_deref(), Some(english), "code={code}");
             assert!(!contains_cjk_for_test(english));
 
             let mut zh = UiState::default();
             zh.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: "平台原始中文原因".into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             assert_eq!(zh.status_message.as_deref(), Some(chinese), "code={code}");
         }
     }
 
-    /// 验证自动粘贴失败原因在英文界面映射已知原因并约束未知后备
+    /// 验证自动粘贴失败原因在英文界面映射强类型枚举并约束未知后备
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-25
@@ -6295,7 +6268,7 @@ mod tests {
         en.set_locale(Locale::EnUs);
         en.apply_event(&UiEvent::PasteFailed {
             id: 1,
-            reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+            reason: clipboard_domain::PasteFailureReason::AccessibilityRequired,
         });
         let message = en.status_message.clone().unwrap_or_default();
         assert!(message.contains("Clipboard updated"));
@@ -6308,7 +6281,7 @@ mod tests {
 
         en.apply_event(&UiEvent::PasteFailed {
             id: 2,
-            reason: "权限不足".into(),
+            reason: clipboard_domain::PasteFailureReason::PermissionDenied,
         });
         let message = en.status_message.clone().unwrap_or_default();
         assert!(
@@ -6319,7 +6292,7 @@ mod tests {
 
         en.apply_event(&UiEvent::PasteFailed {
             id: 3,
-            reason: "平台内部未知原因".into(),
+            reason: clipboard_domain::PasteFailureReason::Unknown,
         });
         assert_eq!(
             en.status_message.as_deref(),
@@ -6328,30 +6301,19 @@ mod tests {
 
         en.apply_event(&UiEvent::PasteFailed {
             id: 4,
-            reason: "Target application rejected paste".into(),
+            reason: clipboard_domain::PasteFailureReason::from_code(
+                "Target application rejected paste",
+            ),
         });
         assert_eq!(
             en.status_message.as_deref(),
             Some("Clipboard updated; automatic paste failed: reason unavailable")
         );
 
-        en.apply_event(&UiEvent::PasteFailed {
-            id: 5,
-            reason: "Target /Users/private/secret rejected clipboard-secret-body".into(),
-        });
-        let message = en.status_message.clone().unwrap_or_default();
-        assert_eq!(
-            message,
-            "Clipboard updated; automatic paste failed: reason unavailable"
-        );
-        assert!(!message.contains("/Users/private"));
-        assert!(!message.contains("clipboard-secret-body"));
-        assert!(!contains_cjk_for_test(&message));
-
         let mut zh = UiState::default();
         zh.apply_event(&UiEvent::PasteFailed {
             id: 6,
-            reason: "权限不足".into(),
+            reason: clipboard_domain::PasteFailureReason::PermissionDenied,
         });
         assert_eq!(
             zh.status_message.as_deref(),
@@ -6360,7 +6322,7 @@ mod tests {
 
         zh.apply_event(&UiEvent::PasteFailed {
             id: 7,
-            reason: "平台内部未知原因".into(),
+            reason: clipboard_domain::PasteFailureReason::Unknown,
         });
         assert_eq!(
             zh.status_message.as_deref(),
@@ -6369,16 +6331,9 @@ mod tests {
 
         zh.apply_event(&UiEvent::PasteFailed {
             id: 8,
-            reason: "Unknown /Users/private/secret clipboard-secret-body".into(),
-        });
-        let message = zh.status_message.clone().unwrap_or_default();
-        assert_eq!(message, "剪切板已写回，自动粘贴失败：原因不可用");
-        assert!(!message.contains("/Users/private"));
-        assert!(!message.contains("clipboard-secret-body"));
-
-        zh.apply_event(&UiEvent::PasteFailed {
-            id: 9,
-            reason: "目标应用拒绝 /Users/private/secret 的 clipboard-secret-body".into(),
+            reason: clipboard_domain::PasteFailureReason::from_code(
+                "Unknown /Users/private/secret clipboard-secret-body",
+            ),
         });
         let message = zh.status_message.clone().unwrap_or_default();
         assert_eq!(message, "剪切板已写回，自动粘贴失败：原因不可用");
@@ -6502,14 +6457,14 @@ mod tests {
                 Locale::EnUs,
                 "全局快捷键暂时不可用（hotkey_invalid），其他功能仍可使用"
             ),
-            "Global shortcuts are temporarily unavailable (hotkey_invalid). Other features remain available"
+            "reason unavailable"
         );
         assert_eq!(
             localized_unavailable_reason(
                 Locale::EnUs,
                 "全局快捷键暂时不可用（unknown_error），其他功能仍可使用"
             ),
-            "Global shortcuts are temporarily unavailable (unknown_error). Other features remain available"
+            "reason unavailable"
         );
     }
 

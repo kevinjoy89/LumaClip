@@ -118,6 +118,348 @@ pub enum PasteMode {
     PlainText,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ErrorCode {
+    AutoPasteFailed,
+    AutoPasteUnavailable,
+    BlockingPathForbidden,
+    CaptureActorCaptureQueueFull,
+    CaptureActorInputChannelClosed,
+    CaptureUnsupported,
+    ClearAllConfirmationRequired,
+    ClipNotFound,
+    ClipboardChangeMonitorUnavailable,
+    ClipboardChangedDuringRead,
+    ClipboardIdle,
+    ClipboardReadFailed,
+    ClipboardSizeLimitExceeded,
+    ClipboardUnavailable,
+    ClipboardWriteFailed,
+    ClipboardWriteProtocolViolation,
+    ClipboardWriteUnavailable,
+    ForegroundCaptureFailed,
+    ForegroundRestoreFailed,
+    ForegroundUnavailable,
+    HistoryDecodeFailed,
+    HistoryDeleteFailed,
+    HistoryMirrorAborted,
+    HistoryOpenFailed,
+    HistoryReadFailed,
+    HistoryRecovered,
+    HistorySearchFailed,
+    HistoryUnavailable,
+    HistoryWriteFailed,
+    HotkeyConflict,
+    HotkeyInvalid,
+    HotkeyRegistrationFailed,
+    HotkeyUnavailable,
+    MacosClipboardReadFailed,
+    MarkUsedFailed,
+    NativeClipboardUnavailable,
+    NativePasteboardUnavailable,
+    PlatformCommandFailed,
+    PlatformCommandTimeout,
+    PlainTextUnavailable,
+    RichRejected,
+    SettingsCorrupt,
+    SettingsReadFailed,
+    SettingsVersionUnsupported,
+    SettingsWriteFailed,
+    SourceAppInvalid,
+    SourceIgnoreUnsupported,
+    StartupDegraded,
+    ThumbnailDegraded,
+    ThumbnailGenerationUnavailable,
+    ThumbnailQueueFull,
+    ThumbnailScheduleFailed,
+    Unsupported,
+    WaylandPortalEventStream,
+    WindowGone,
+    Unknown,
+}
+
+impl ErrorCode {
+    /// 全部领域错误码变体列表，供穷举本地化与契约测试使用
+    pub const ALL: &'static [Self] = &[
+        Self::AutoPasteFailed,
+        Self::AutoPasteUnavailable,
+        Self::BlockingPathForbidden,
+        Self::CaptureActorCaptureQueueFull,
+        Self::CaptureActorInputChannelClosed,
+        Self::CaptureUnsupported,
+        Self::ClearAllConfirmationRequired,
+        Self::ClipNotFound,
+        Self::ClipboardChangeMonitorUnavailable,
+        Self::ClipboardChangedDuringRead,
+        Self::ClipboardIdle,
+        Self::ClipboardReadFailed,
+        Self::ClipboardSizeLimitExceeded,
+        Self::ClipboardUnavailable,
+        Self::ClipboardWriteFailed,
+        Self::ClipboardWriteProtocolViolation,
+        Self::ClipboardWriteUnavailable,
+        Self::ForegroundCaptureFailed,
+        Self::ForegroundRestoreFailed,
+        Self::ForegroundUnavailable,
+        Self::HistoryDecodeFailed,
+        Self::HistoryDeleteFailed,
+        Self::HistoryMirrorAborted,
+        Self::HistoryOpenFailed,
+        Self::HistoryReadFailed,
+        Self::HistoryRecovered,
+        Self::HistorySearchFailed,
+        Self::HistoryUnavailable,
+        Self::HistoryWriteFailed,
+        Self::HotkeyConflict,
+        Self::HotkeyInvalid,
+        Self::HotkeyRegistrationFailed,
+        Self::HotkeyUnavailable,
+        Self::MacosClipboardReadFailed,
+        Self::MarkUsedFailed,
+        Self::NativeClipboardUnavailable,
+        Self::NativePasteboardUnavailable,
+        Self::PlatformCommandFailed,
+        Self::PlatformCommandTimeout,
+        Self::PlainTextUnavailable,
+        Self::RichRejected,
+        Self::SettingsCorrupt,
+        Self::SettingsReadFailed,
+        Self::SettingsVersionUnsupported,
+        Self::SettingsWriteFailed,
+        Self::SourceAppInvalid,
+        Self::SourceIgnoreUnsupported,
+        Self::StartupDegraded,
+        Self::ThumbnailDegraded,
+        Self::ThumbnailGenerationUnavailable,
+        Self::ThumbnailQueueFull,
+        Self::ThumbnailScheduleFailed,
+        Self::Unsupported,
+        Self::WaylandPortalEventStream,
+        Self::WindowGone,
+        Self::Unknown,
+    ];
+
+    /// 返回对应的稳定小写蛇形错误码
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoPasteFailed => "auto_paste_failed",
+            Self::AutoPasteUnavailable => "auto_paste_unavailable",
+            Self::BlockingPathForbidden => "blocking_path_forbidden",
+            Self::CaptureActorCaptureQueueFull => "capture_actor_capture_queue_full",
+            Self::CaptureActorInputChannelClosed => "capture_actor_input_channel_closed",
+            Self::CaptureUnsupported => "capture_unsupported",
+            Self::ClearAllConfirmationRequired => "clear_all_confirmation_required",
+            Self::ClipNotFound => "clip_not_found",
+            Self::ClipboardChangeMonitorUnavailable => "clipboard_change_monitor_unavailable",
+            Self::ClipboardChangedDuringRead => "clipboard_changed_during_read",
+            Self::ClipboardIdle => "clipboard_idle",
+            Self::ClipboardReadFailed => "clipboard_read_failed",
+            Self::ClipboardSizeLimitExceeded => "clipboard_size_limit_exceeded",
+            Self::ClipboardUnavailable => "clipboard_unavailable",
+            Self::ClipboardWriteFailed => "clipboard_write_failed",
+            Self::ClipboardWriteProtocolViolation => "clipboard_write_protocol_violation",
+            Self::ClipboardWriteUnavailable => "clipboard_write_unavailable",
+            Self::ForegroundCaptureFailed => "foreground_capture_failed",
+            Self::ForegroundRestoreFailed => "foreground_restore_failed",
+            Self::ForegroundUnavailable => "foreground_unavailable",
+            Self::HistoryDecodeFailed => "history_decode_failed",
+            Self::HistoryDeleteFailed => "history_delete_failed",
+            Self::HistoryMirrorAborted => "history_mirror_aborted",
+            Self::HistoryOpenFailed => "history_open_failed",
+            Self::HistoryReadFailed => "history_read_failed",
+            Self::HistoryRecovered => "history_recovered",
+            Self::HistorySearchFailed => "history_search_failed",
+            Self::HistoryUnavailable => "history_unavailable",
+            Self::HistoryWriteFailed => "history_write_failed",
+            Self::HotkeyConflict => "hotkey_conflict",
+            Self::HotkeyInvalid => "hotkey_invalid",
+            Self::HotkeyRegistrationFailed => "hotkey_registration_failed",
+            Self::HotkeyUnavailable => "hotkey_unavailable",
+            Self::MacosClipboardReadFailed => "macos_clipboard_read_failed",
+            Self::MarkUsedFailed => "mark_used_failed",
+            Self::NativeClipboardUnavailable => "native_clipboard_unavailable",
+            Self::NativePasteboardUnavailable => "native_pasteboard_unavailable",
+            Self::PlatformCommandFailed => "platform_command_failed",
+            Self::PlatformCommandTimeout => "platform_command_timeout",
+            Self::PlainTextUnavailable => "plain_text_unavailable",
+            Self::RichRejected => "rich_rejected",
+            Self::SettingsCorrupt => "settings_corrupt",
+            Self::SettingsReadFailed => "settings_read_failed",
+            Self::SettingsVersionUnsupported => "settings_version_unsupported",
+            Self::SettingsWriteFailed => "settings_write_failed",
+            Self::SourceAppInvalid => "source_app_invalid",
+            Self::SourceIgnoreUnsupported => "source_ignore_unsupported",
+            Self::StartupDegraded => "startup_degraded",
+            Self::ThumbnailDegraded => "thumbnail_degraded",
+            Self::ThumbnailGenerationUnavailable => "thumbnail_generation_unavailable",
+            Self::ThumbnailQueueFull => "thumbnail_queue_full",
+            Self::ThumbnailScheduleFailed => "thumbnail_schedule_failed",
+            Self::Unsupported => "unsupported",
+            Self::WaylandPortalEventStream => "wayland_portal_event_stream",
+            Self::WindowGone => "window_gone",
+            Self::Unknown => "unknown_error",
+        }
+    }
+
+    /// 仅识别已知稳定错误码，未匹配时返回 `None`
+    pub fn from_known_code(code: &str) -> Option<Self> {
+        match code.trim() {
+            "auto_paste_failed" => Some(Self::AutoPasteFailed),
+            "auto_paste_unavailable" => Some(Self::AutoPasteUnavailable),
+            "blocking_path_forbidden" => Some(Self::BlockingPathForbidden),
+            "capture_actor_capture_queue_full" => Some(Self::CaptureActorCaptureQueueFull),
+            "capture_actor_input_channel_closed" => Some(Self::CaptureActorInputChannelClosed),
+            "capture_unsupported" => Some(Self::CaptureUnsupported),
+            "clear_all_confirmation_required" => Some(Self::ClearAllConfirmationRequired),
+            "clip_not_found" => Some(Self::ClipNotFound),
+            "clipboard_change_monitor_unavailable" => Some(Self::ClipboardChangeMonitorUnavailable),
+            "clipboard_changed_during_read" => Some(Self::ClipboardChangedDuringRead),
+            "clipboard_idle" => Some(Self::ClipboardIdle),
+            "clipboard_read_failed" => Some(Self::ClipboardReadFailed),
+            "clipboard_size_limit_exceeded" => Some(Self::ClipboardSizeLimitExceeded),
+            "clipboard_unavailable" => Some(Self::ClipboardUnavailable),
+            "clipboard_write_failed" => Some(Self::ClipboardWriteFailed),
+            "clipboard_write_protocol_violation" => Some(Self::ClipboardWriteProtocolViolation),
+            "clipboard_write_unavailable" => Some(Self::ClipboardWriteUnavailable),
+            "foreground_capture_failed" => Some(Self::ForegroundCaptureFailed),
+            "foreground_restore_failed" => Some(Self::ForegroundRestoreFailed),
+            "foreground_unavailable" => Some(Self::ForegroundUnavailable),
+            "history_decode_failed" => Some(Self::HistoryDecodeFailed),
+            "history_delete_failed" => Some(Self::HistoryDeleteFailed),
+            "history_mirror_aborted" => Some(Self::HistoryMirrorAborted),
+            "history_open_failed" => Some(Self::HistoryOpenFailed),
+            "history_read_failed" => Some(Self::HistoryReadFailed),
+            "history_recovered" => Some(Self::HistoryRecovered),
+            "history_search_failed" => Some(Self::HistorySearchFailed),
+            "history_unavailable" => Some(Self::HistoryUnavailable),
+            "history_write_failed" => Some(Self::HistoryWriteFailed),
+            "hotkey_conflict" => Some(Self::HotkeyConflict),
+            "hotkey_invalid" => Some(Self::HotkeyInvalid),
+            "hotkey_registration_failed" => Some(Self::HotkeyRegistrationFailed),
+            "hotkey_unavailable" => Some(Self::HotkeyUnavailable),
+            "macos_clipboard_read_failed" => Some(Self::MacosClipboardReadFailed),
+            "mark_used_failed" => Some(Self::MarkUsedFailed),
+            "native_clipboard_unavailable" => Some(Self::NativeClipboardUnavailable),
+            "native_pasteboard_unavailable" => Some(Self::NativePasteboardUnavailable),
+            "platform_command_failed" => Some(Self::PlatformCommandFailed),
+            "platform_command_timeout" => Some(Self::PlatformCommandTimeout),
+            "plain_text_unavailable" => Some(Self::PlainTextUnavailable),
+            "rich_rejected" => Some(Self::RichRejected),
+            "settings_corrupt" => Some(Self::SettingsCorrupt),
+            "settings_read_failed" => Some(Self::SettingsReadFailed),
+            "settings_version_unsupported" => Some(Self::SettingsVersionUnsupported),
+            "settings_write_failed" => Some(Self::SettingsWriteFailed),
+            "source_app_invalid" => Some(Self::SourceAppInvalid),
+            "source_ignore_unsupported" => Some(Self::SourceIgnoreUnsupported),
+            "startup_degraded" => Some(Self::StartupDegraded),
+            "thumbnail_degraded" => Some(Self::ThumbnailDegraded),
+            "thumbnail_generation_unavailable" => Some(Self::ThumbnailGenerationUnavailable),
+            "thumbnail_queue_full" => Some(Self::ThumbnailQueueFull),
+            "thumbnail_schedule_failed" => Some(Self::ThumbnailScheduleFailed),
+            "unsupported" => Some(Self::Unsupported),
+            "wayland_portal_event_stream" => Some(Self::WaylandPortalEventStream),
+            "window_gone" => Some(Self::WindowGone),
+            "unknown_error" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    /// 将外部稳定错误码字符串收敛为强类型枚举，未知或不可信输入映射为 `ErrorCode::Unknown`
+    pub fn from_code(code: &str) -> Self {
+        Self::from_known_code(code).unwrap_or(Self::Unknown)
+    }
+}
+
+impl core::fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PasteFailureReason {
+    /// 需要 macOS Accessibility 辅助功能授权
+    AccessibilityRequired,
+    /// 权限不足
+    PermissionDenied,
+    /// 自动化命令或 System Events 不可用
+    AutomationUnavailable,
+    /// 未捕获可恢复的原前台目标
+    ForegroundTargetMissing,
+    /// 原前台窗口或应用已关闭/退出
+    ForegroundWindowGone,
+    /// 无法恢复或激活原前台窗口
+    ForegroundRestoreFailed,
+    /// 当前平台不提供可靠的前台窗口恢复能力
+    ForegroundUnavailable,
+    /// Wayland 安全策略不保证自动粘贴
+    WaylandUnsupported,
+    /// 当前平台未接入或无法使用自动粘贴后端
+    AutoPasteUnavailable,
+    /// 自动粘贴命令执行失败
+    AutoPasteFailed,
+    /// 未知或未分类的粘贴失败原因
+    Unknown,
+}
+
+impl PasteFailureReason {
+    /// 全部自动粘贴失败原因变体列表，供穷举本地化与契约测试使用
+    pub const ALL: &'static [Self] = &[
+        Self::AccessibilityRequired,
+        Self::PermissionDenied,
+        Self::AutomationUnavailable,
+        Self::ForegroundTargetMissing,
+        Self::ForegroundWindowGone,
+        Self::ForegroundRestoreFailed,
+        Self::ForegroundUnavailable,
+        Self::WaylandUnsupported,
+        Self::AutoPasteUnavailable,
+        Self::AutoPasteFailed,
+        Self::Unknown,
+    ];
+
+    /// 返回对应的稳定小写蛇形原因码
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AccessibilityRequired => "accessibility_required",
+            Self::PermissionDenied => "permission_denied",
+            Self::AutomationUnavailable => "automation_unavailable",
+            Self::ForegroundTargetMissing => "foreground_target_missing",
+            Self::ForegroundWindowGone => "foreground_window_gone",
+            Self::ForegroundRestoreFailed => "foreground_restore_failed",
+            Self::ForegroundUnavailable => "foreground_unavailable",
+            Self::WaylandUnsupported => "wayland_unsupported",
+            Self::AutoPasteUnavailable => "auto_paste_unavailable",
+            Self::AutoPasteFailed => "auto_paste_failed",
+            Self::Unknown => "unknown_paste_failure",
+        }
+    }
+
+    /// 将稳定原因码映射为强类型枚举，未知输入映射为 `PasteFailureReason::Unknown`
+    pub fn from_code(code: &str) -> Self {
+        match code.trim() {
+            "accessibility_required" => Self::AccessibilityRequired,
+            "permission_denied" => Self::PermissionDenied,
+            "automation_unavailable" => Self::AutomationUnavailable,
+            "foreground_target_missing" => Self::ForegroundTargetMissing,
+            "foreground_window_gone" | "window_gone" => Self::ForegroundWindowGone,
+            "foreground_restore_failed" => Self::ForegroundRestoreFailed,
+            "foreground_unavailable" => Self::ForegroundUnavailable,
+            "wayland_unsupported" => Self::WaylandUnsupported,
+            "auto_paste_unavailable" => Self::AutoPasteUnavailable,
+            "auto_paste_failed" => Self::AutoPasteFailed,
+            "unknown_paste_failure" => Self::Unknown,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl core::fmt::Display for PasteFailureReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiEvent {
     SearchPage(SearchPage),
@@ -150,7 +492,7 @@ pub enum UiEvent {
     },
     PasteFailed {
         id: i64,
-        reason: String,
+        reason: PasteFailureReason,
     },
     CaptureStateChanged {
         paused: bool,
@@ -161,8 +503,7 @@ pub enum UiEvent {
         ignored: bool,
     },
     Error {
-        code: String,
-        message: String,
+        code: ErrorCode,
     },
 }
 
@@ -206,6 +547,59 @@ mod tests {
         };
 
         assert_eq!(record.sensitive, SensitiveState::Excluded);
+    }
+
+    #[test]
+    fn error_code_round_trips_and_rejects_untrusted_strings() {
+        let mut seen = std::collections::HashSet::new();
+        for &code in ErrorCode::ALL {
+            assert!(
+                seen.insert(code.as_str()),
+                "duplicate ErrorCode string: {}",
+                code.as_str()
+            );
+            assert_eq!(ErrorCode::from_code(code.as_str()), code);
+            assert_eq!(ErrorCode::from_known_code(code.as_str()), Some(code));
+            assert_eq!(code.to_string(), code.as_str());
+        }
+        assert_eq!(
+            ErrorCode::from_known_code("/Users/secret clipboard-body"),
+            None
+        );
+        assert_eq!(
+            ErrorCode::from_code("/Users/secret clipboard-body"),
+            ErrorCode::Unknown
+        );
+        assert_eq!(
+            ErrorCode::from_code("dependency_failure"),
+            ErrorCode::Unknown
+        );
+    }
+
+    #[test]
+    fn paste_failure_reason_round_trips_and_rejects_untrusted_strings() {
+        let mut seen = std::collections::HashSet::new();
+        for &reason in PasteFailureReason::ALL {
+            assert!(
+                seen.insert(reason.as_str()),
+                "duplicate PasteFailureReason string: {}",
+                reason.as_str()
+            );
+            assert_eq!(PasteFailureReason::from_code(reason.as_str()), reason);
+            assert_eq!(reason.to_string(), reason.as_str());
+        }
+        assert_eq!(
+            PasteFailureReason::from_code("window_gone"),
+            PasteFailureReason::ForegroundWindowGone
+        );
+        assert_eq!(
+            PasteFailureReason::from_code("权限不足"),
+            PasteFailureReason::Unknown
+        );
+        assert_eq!(
+            PasteFailureReason::from_code("/Users/secret"),
+            PasteFailureReason::Unknown
+        );
     }
 }
 

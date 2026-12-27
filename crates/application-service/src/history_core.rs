@@ -8,7 +8,8 @@ use super::{
     MAX_THUMBNAIL_RECOVERY_BATCH_ENTRIES, THUMBNAIL_RECOVERY_PAGE_SIZE,
 };
 use clipboard_domain::{
-    ClipKind, ClipRecord, PinnedFilter, SearchPage, SearchQuery, SensitiveState, SourceApp,
+    ClipKind, ClipRecord, ErrorCode, PinnedFilter, SearchPage, SearchQuery, SensitiveState,
+    SourceApp,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -690,8 +691,7 @@ impl HistoryCore {
         if schedule_thumbnail {
             if let Err(error) = self.thumbnail.schedule(observation) {
                 events.push(UiEvent::Error {
-                    code: error.code.clone(),
-                    message: "图片缩略图暂时不可用，剪切板历史仍已保存".into(),
+                    code: ErrorCode::from_code(&error.code),
                 });
                 thumbnail_errors.push(error);
             }
@@ -776,8 +776,7 @@ impl HistoryCore {
                 Ok(HistoryCoreResult::from_batch(batch))
             }
             Ok(_) => Ok(HistoryCoreResult::from_events(vec![UiEvent::Error {
-                code: "clip_not_found".into(),
-                message: format!("未找到剪切板条目 {id}"),
+                code: ErrorCode::ClipNotFound,
             }])),
             Err(error) => Err(error),
         }
@@ -913,8 +912,7 @@ impl HistoryCore {
     ) -> Result<HistoryCoreResult, PortError> {
         if !self.clear_all_confirmation_pending {
             return Ok(HistoryCoreResult::from_events(vec![UiEvent::Error {
-                code: "clear_all_confirmation_required".into(),
-                message: "清空全部历史前需要明确确认".into(),
+                code: ErrorCode::ClearAllConfirmationRequired,
             }]));
         }
         self.clear_all_confirmation_pending = false;
@@ -1028,8 +1026,7 @@ impl HistoryCore {
         let process_name = normalize_source_app_name(process_name);
         if process_name.is_empty() {
             return Ok(HistoryCoreResult::from_events(vec![UiEvent::Error {
-                code: "source_app_invalid".into(),
-                message: "来源应用标识不能为空".into(),
+                code: ErrorCode::SourceAppInvalid,
             }]));
         }
         self.history

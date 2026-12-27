@@ -1457,8 +1457,8 @@ fn wait_for_host_condition<F>(
 fn inspect_host_events(events: Vec<UiEvent>, added_ids: &mut Vec<i64>) {
     for event in events {
         match event {
-            UiEvent::Error { code, message } => {
-                panic!("持续背压链路产生错误 {code}: {message}");
+            UiEvent::Error { code } => {
+                panic!("持续背压链路产生错误 {code}");
             }
             UiEvent::ClipboardAdded(record) => {
                 let expected_batch = added_ids.len() + 1;

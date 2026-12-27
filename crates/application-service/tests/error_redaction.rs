@@ -5,7 +5,7 @@
 //! @author LumaClip Contributors
 //! @since 2026-12-26
 
-use clipboard_domain::{PinnedFilter, SearchQuery, UiCommand, UiEvent};
+use clipboard_domain::{ErrorCode, PinnedFilter, SearchQuery, UiCommand, UiEvent};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeDiagnostics, FakeForeground, FakeHistory,
     FakeNotifications, FakeThumbnail,
@@ -55,8 +55,7 @@ fn thumbnail_degradation_notifications_and_diagnostics_are_redacted() {
     assert!(!serialized_events.contains("clipboard-secret-body"));
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::Error { code, message }
-            if code == "thumbnail_queue_full" && message.contains("剪切板历史仍已保存")
+        UiEvent::Error { code } if *code == ErrorCode::ThumbnailQueueFull
     )));
 
     let recorded = diagnostic_events.lock().expect("诊断记录锁不应中毒");

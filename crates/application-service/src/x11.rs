@@ -2262,7 +2262,7 @@ mod platform_tests {
         assert!(
             matches!(
                 events.as_slice(),
-                [UiEvent::Error { code, .. }] if code == "clipboard_unavailable"
+                [UiEvent::Error { code }] if *code == clipboard_domain::ErrorCode::ClipboardUnavailable
             ),
             "xsel-only 应返回显式能力错误而不是静默丢弃: {events:?}"
         );

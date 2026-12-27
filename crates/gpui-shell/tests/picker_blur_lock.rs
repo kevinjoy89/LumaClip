@@ -1,6 +1,6 @@
 //! Quick Picker 锁定状态、失焦关闭与显式重开重置的确定性回归测试
 
-use clipboard_domain::{ClipKind, ClipRecord, SensitiveState, SourceApp, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, ErrorCode, SensitiveState, SourceApp, UiEvent};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeGlobalHotkey, FakeHistory,
 };
@@ -255,7 +255,7 @@ fn foreground_restore_failure_does_not_block_blur_close() {
     assert!(!shell.view().quick_picker_visible);
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+        UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed
     )));
 }
 

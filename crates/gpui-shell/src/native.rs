@@ -1996,7 +1996,7 @@ impl PickerActivationGuard {
         let restore_failed = events.iter().any(|event| {
             matches!(
                 event,
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
             )
         });
         if !clipboard_written || restore_failed {
@@ -2021,7 +2021,7 @@ impl PickerActivationGuard {
         let restore_failed = events.iter().any(|event| {
             matches!(
                 event,
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
             )
         });
         if restore_failed {
@@ -2057,7 +2057,7 @@ impl PickerActivationGuard {
         let restore_failed = events.iter().any(|event| {
             matches!(
                 event,
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
             )
         });
         if restore_failed {
@@ -5248,8 +5248,7 @@ impl NativeResidentView {
         {
             runtime_events.extend(self.runtime.dispatch(ResidentEvent::Service(
                 clipboard_domain::UiEvent::Error {
-                    code: "wayland_portal_event_stream".into(),
-                    message: String::new(),
+                    code: clipboard_domain::ErrorCode::WaylandPortalEventStream,
                 },
             )));
             self.processed_events += 1;
@@ -5959,7 +5958,7 @@ mod tests {
         guard.track_projection_outcome_events(
             &[UiEvent::PasteFailed {
                 id: 1,
-                reason: "自动粘贴失败".into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
             }],
             true,
             false,
@@ -6001,8 +6000,7 @@ mod tests {
         failed_guard.arm_restore_deactivation();
         failed_guard.track_projection_outcome_events(
             &[UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "无法恢复前台窗口".into(),
+                code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
             }],
             true,
             false,
@@ -7350,12 +7348,11 @@ mod tests {
         let restore_failed = [
             UiEvent::ClipboardWriteCompleted { id: 1 },
             UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "无法恢复原前台窗口".into(),
+                code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
             },
             UiEvent::PasteFailed {
                 id: 1,
-                reason: "无法恢复原前台窗口".into(),
+                reason: clipboard_domain::PasteFailureReason::ForegroundRestoreFailed,
             },
         ];
         let mut failed = PickerActivationGuard::default();
@@ -7370,7 +7367,7 @@ mod tests {
             UiEvent::ClipboardWriteCompleted { id: 1 },
             UiEvent::PasteFailed {
                 id: 1,
-                reason: "auto_paste_failed".into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
             },
         ];
         let mut reactivated = PickerActivationGuard::default();
@@ -7412,12 +7409,11 @@ mod tests {
 
         let restore_failed = [
             UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "原前台窗口已关闭".into(),
+                code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
             },
             UiEvent::PasteFailed {
                 id: 1,
-                reason: "原前台窗口已关闭".into(),
+                reason: clipboard_domain::PasteFailureReason::ForegroundWindowGone,
             },
         ];
         let mut failed = PickerActivationGuard::default();
@@ -7430,7 +7426,7 @@ mod tests {
 
         let paste_failed = [UiEvent::PasteFailed {
             id: 1,
-            reason: "auto_paste_failed".into(),
+            reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
         }];
         let mut reactivated = PickerActivationGuard::default();
         reactivated.arm_restore_deactivation();

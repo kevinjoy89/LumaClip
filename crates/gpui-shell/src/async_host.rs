@@ -13,7 +13,7 @@ use crate::{
     ColorScheme, FocusTarget, KeyInput, LibraryActionTarget, LibraryState, Locale, PickerAction,
     PointerInput, ShellInput, ShellView, ThemeMode, TrayCommand, UiState, SETTINGS_ACTIONS,
 };
-use clipboard_domain::{PasteMode, PinnedFilter, SearchPage, SearchQuery, UiEvent};
+use clipboard_domain::{ErrorCode, PasteMode, PinnedFilter, SearchPage, SearchQuery, UiEvent};
 use lumaclip_application::capture_actor::{
     CaptureClipboardCommand, CaptureEffectCompletion, CaptureEffectRequest, CaptureStorageActor,
     CaptureStorageActorSubmitError, CaptureStorageCommand, CaptureStorageInput,
@@ -28,9 +28,7 @@ use lumaclip_application::effect_worker::{
     PasteEffectRequest, PasteEffectResult, PasteEffectWorker,
 };
 use lumaclip_application::history_core::{CommittedBatch, ThumbnailKeyUpdate};
-use lumaclip_application::settings::{
-    AppSettings, SettingsStore, SETTINGS_WRITE_FAILED_ERROR_CODE, SETTINGS_WRITE_FAILED_MESSAGE,
-};
+use lumaclip_application::settings::{AppSettings, SettingsStore};
 use lumaclip_application::{
     CapabilitiesPort, CapabilityStatus, ClipboardRepresentations, ForegroundRestoreDriver,
     ForegroundRestoreProgress, ForegroundWindowPort, GlobalHotkeyPort, PlatformCapabilities,
@@ -61,12 +59,6 @@ const ASYNC_HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 /// @author LumaClip Contributors
 /// @since 2026-12-28
 const ASYNC_HOST_ERROR_AUTO_PASTE_UNAVAILABLE: &str = "auto_paste_unavailable";
-
-/// 捕获当前前台窗口失败时使用的稳定错误代码
-///
-/// @author LumaClip Contributors
-/// @since 2026-12-28
-const ASYNC_HOST_ERROR_FOREGROUND_CAPTURE_FAILED: &str = "foreground_capture_failed";
 
 /// 已应用到界面投影的一页搜索结果
 ///
@@ -611,7 +603,7 @@ impl ShellProjection {
                 UiEvent::PasteFailed { .. } => {
                     outcome.host_wake_required = true;
                 }
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed" => {
+                UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed => {
                     outcome.host_wake_required = true;
                 }
                 UiEvent::ClipboardAdded(_)
@@ -720,7 +712,7 @@ impl ShellProjection {
             matches!(event, UiEvent::PasteFailed { id: failed_id, .. } if *failed_id == id)
                 || matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                    UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed
                 )
         });
         // 只有当前仍挂起的选择请求才能关闭界面，避免取消后迟到的收尾结果关闭新打开的窗口
@@ -956,7 +948,7 @@ impl ShellProjection {
             matches!(event, UiEvent::PasteFailed { id, .. } if *id == selected_id)
                 || matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                    UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed
                 )
         });
         let picker_locked = self.view.ui.picker.is_locked();
@@ -2436,8 +2428,7 @@ impl AsyncResidentHost {
         let shortcut = shortcut.trim();
         if self.hotkey.is_none() {
             self.record_ui_event(UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前进程未接入系统全局快捷键后端".into(),
+                code: ErrorCode::HotkeyUnavailable,
             });
             self.sync_registered_hotkey_projection();
             self.refresh_capabilities();
@@ -2445,8 +2436,7 @@ impl AsyncResidentHost {
         }
         if shortcut.is_empty() {
             self.record_ui_event(UiEvent::Error {
-                code: "hotkey_invalid".into(),
-                message: "全局快捷键不能为空".into(),
+                code: ErrorCode::HotkeyInvalid,
             });
             self.sync_registered_hotkey_projection();
             self.refresh_capabilities();
@@ -2502,8 +2492,7 @@ impl AsyncResidentHost {
         match outcome {
             HotkeyOutcome::UnregisterFailed(error) => {
                 self.record_ui_event(UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 });
             }
             HotkeyOutcome::Registered => {
@@ -2515,8 +2504,7 @@ impl AsyncResidentHost {
             HotkeyOutcome::RegisterFailed { error, restored } => {
                 self.registered_hotkey = if restored { previous } else { None };
                 self.record_ui_event(UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 });
             }
         }
@@ -2556,8 +2544,7 @@ impl AsyncResidentHost {
         };
         if store.save(&self.settings).is_err() {
             self.record_ui_event(UiEvent::Error {
-                code: SETTINGS_WRITE_FAILED_ERROR_CODE.into(),
-                message: SETTINGS_WRITE_FAILED_MESSAGE.into(),
+                code: ErrorCode::SettingsWriteFailed,
             });
             false
         } else {
@@ -2611,10 +2598,9 @@ impl AsyncResidentHost {
 
     /// 在打开表面前捕获当前前台窗口
     fn capture_foreground_before_open(&mut self) {
-        if let Err(error) = self.foreground.capture_current() {
+        if let Err(_error) = self.foreground.capture_current() {
             self.record_ui_event(UiEvent::Error {
-                code: ASYNC_HOST_ERROR_FOREGROUND_CAPTURE_FAILED.into(),
-                message: error.message,
+                code: ErrorCode::ForegroundCaptureFailed,
             });
         }
     }
@@ -2789,8 +2775,7 @@ impl AsyncResidentHost {
     /// @param error 需要展示的稳定错误
     fn report_error(&mut self, error: PortError) {
         self.record_ui_event(UiEvent::Error {
-            code: error.code,
-            message: error.message,
+            code: ErrorCode::from_code(&error.code),
         });
     }
 
@@ -3371,14 +3356,14 @@ impl AsyncResidentHost {
             .events
             .iter()
             .filter_map(|event| match event {
-                UiEvent::Error { code, .. } => Some(code.clone()),
+                UiEvent::Error { code } => Some(*code),
                 _ => None,
             })
             .collect::<HashSet<_>>();
         let thumbnail_errors = batch
             .thumbnail_errors
             .iter()
-            .filter(|error| !committed_error_codes.contains(&error.code))
+            .filter(|error| !committed_error_codes.contains(&ErrorCode::from_code(&error.code)))
             .cloned()
             .collect::<Vec<_>>();
         self.ui_events.extend(batch.events.iter().cloned());
@@ -3493,12 +3478,10 @@ impl AsyncResidentHost {
     /// 平台能力明确不可用时直接投影脱敏错误并唤醒宿主，与同步关闭路径保持一致
     fn start_close_picker_restore(&mut self) {
         if let Some(capabilities) = self.capabilities.as_ref() {
-            if let CapabilityStatus::Unavailable { reason } =
-                capabilities.snapshot().foreground_window
+            if let CapabilityStatus::Unavailable { .. } = capabilities.snapshot().foreground_window
             {
                 self.record_ui_event(UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: reason,
+                    code: ErrorCode::ForegroundRestoreFailed,
                 });
                 return;
             }
@@ -3594,10 +3577,9 @@ impl AsyncResidentHost {
                 self.submit_foreground_restore_completion(request_id, generation, result);
             }
             PendingForegroundRestoreKind::ClosePicker => {
-                if let Err(error) = result {
+                if let Err(_error) = result {
                     self.record_ui_event(UiEvent::Error {
-                        code: "foreground_restore_failed".into(),
-                        message: error.message,
+                        code: ErrorCode::ForegroundRestoreFailed,
                     });
                 }
             }
@@ -4639,7 +4621,7 @@ mod tests {
             2,
             &[UiEvent::PasteFailed {
                 id: 2,
-                reason: ASYNC_HOST_ERROR_AUTO_PASTE_UNAVAILABLE.into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteUnavailable,
             }],
         );
         assert!(outcome.search_refresh_required);
@@ -4662,7 +4644,7 @@ mod tests {
             3,
             &[UiEvent::PasteFailed {
                 id: 3,
-                reason: "auto_paste_failed".into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
             }],
         );
         assert!(!outcome.search_refresh_required);
@@ -5300,8 +5282,8 @@ mod tests {
         assert!(!events.iter().any(|event| {
             matches!(
                 event,
-                UiEvent::Error { code, .. }
-                    if code == CAPTURE_STORAGE_ACTOR_ERROR_CAPTURE_QUEUE_FULL
+                UiEvent::Error { code }
+                    if *code == ErrorCode::CaptureActorCaptureQueueFull
             )
         }));
         let delivered = events
@@ -5487,8 +5469,7 @@ mod tests {
         assert_eq!(
             fixture.host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "原前台应用恢复失败".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             }]
         );
         assert!(fixture.host.take_host_wake_request());
@@ -5531,8 +5512,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "未授予前台恢复权限".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             }]
         );
         assert!(host.take_host_wake_request());
@@ -5657,8 +5637,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: SETTINGS_WRITE_FAILED_ERROR_CODE.into(),
-                message: SETTINGS_WRITE_FAILED_MESSAGE.into(),
+                code: ErrorCode::SettingsWriteFailed,
             }]
         );
         assert!(host
@@ -5666,7 +5645,7 @@ mod tests {
             .ui
             .status_message
             .as_deref()
-            .is_some_and(|message| message.contains(SETTINGS_WRITE_FAILED_ERROR_CODE)));
+            .is_some_and(|message| message.contains(ErrorCode::SettingsWriteFailed.as_str())));
     }
 
     /// 验证更换快捷键会注销旧值、注册新值并同步投影与设置文件
@@ -5762,8 +5741,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_conflict".into(),
-                message: "快捷键已被占用".into(),
+                code: ErrorCode::HotkeyConflict,
             }]
         );
     }
@@ -5821,8 +5799,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_conflict".into(),
-                message: "快捷键已被占用".into(),
+                code: ErrorCode::HotkeyConflict,
             }]
         );
 
@@ -5874,8 +5851,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: SETTINGS_WRITE_FAILED_ERROR_CODE.into(),
-                message: SETTINGS_WRITE_FAILED_MESSAGE.into(),
+                code: ErrorCode::SettingsWriteFailed,
             }]
         );
         let status = host
@@ -5884,7 +5860,7 @@ mod tests {
             .status_message
             .as_deref()
             .expect("写入失败应保留状态提示");
-        assert!(status.contains(SETTINGS_WRITE_FAILED_ERROR_CODE));
+        assert!(status.contains(ErrorCode::SettingsWriteFailed.as_str()));
         assert!(!status.contains("全局快捷键已更新"));
     }
 
@@ -5921,8 +5897,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_invalid".into(),
-                message: "全局快捷键不能为空".into(),
+                code: ErrorCode::HotkeyInvalid,
             }]
         );
     }
@@ -6038,8 +6013,7 @@ mod tests {
         );
         let revision = host.projection_revision();
         let event = UiEvent::Error {
-            code: "settings_read_failed".into(),
-            message: "设置文件无法读取".into(),
+            code: ErrorCode::SettingsReadFailed,
         };
 
         host.apply_service_event(event.clone());
@@ -6089,8 +6063,7 @@ mod tests {
     #[test]
     fn shared_startup_events_drain_into_projection_and_ui_events() {
         let queue = Arc::new(Mutex::new(vec![UiEvent::Error {
-            code: "history_read_failed".into(),
-            message: "历史文件无法读取".into(),
+            code: ErrorCode::HistoryReadFailed,
         }]));
         let TestHost { mut host, .. } = spawn_test_host(
             Vec::new(),
@@ -6106,8 +6079,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "history_read_failed".into(),
-                message: "历史文件无法读取".into(),
+                code: ErrorCode::HistoryReadFailed,
             }]
         );
         assert!(host.take_ui_events().is_empty());
@@ -6135,8 +6107,7 @@ mod tests {
                 .lock()
                 .expect("共享事件队列锁不应失败")
                 .push(UiEvent::Error {
-                    code: "history_read_failed".into(),
-                    message: "历史文件无法读取".into(),
+                    code: ErrorCode::HistoryReadFailed,
                 });
             Ok(CaptureStorageCore::new(FakeHistory::default()).with_pause_gate(pause_gate))
         })
@@ -6158,8 +6129,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "history_read_failed".into(),
-                message: "历史文件无法读取".into(),
+                code: ErrorCode::HistoryReadFailed,
             }]
         );
 
@@ -6347,7 +6317,7 @@ mod tests {
             .filter(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "thumbnail_queue_full"
+                    UiEvent::Error { code } if *code == ErrorCode::ThumbnailQueueFull
                 )
             })
             .count();
@@ -6406,7 +6376,7 @@ mod tests {
             .filter(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "thumbnail_schedule_failed"
+                    UiEvent::Error { code } if *code == ErrorCode::ThumbnailScheduleFailed
                 )
             })
             .count();
@@ -6467,8 +6437,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前进程未接入系统全局快捷键后端".into(),
+                code: ErrorCode::HotkeyUnavailable,
             }]
         );
 
@@ -6483,8 +6452,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前进程未接入系统全局快捷键后端".into(),
+                code: ErrorCode::HotkeyUnavailable,
             }]
         );
     }
@@ -6530,7 +6498,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6578,7 +6546,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6613,7 +6581,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6647,7 +6615,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6673,7 +6641,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));

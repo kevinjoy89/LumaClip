@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use clipboard_domain::{
-    ClipKind, ClipRecord, PasteMode, PinnedFilter, SearchPage, SearchQuery, SensitiveState,
-    SourceApp, UiCommand, UiEvent,
+    ClipKind, ClipRecord, ErrorCode, PasteFailureReason, PasteMode, PinnedFilter, SearchPage,
+    SearchQuery, SensitiveState, SourceApp, UiCommand, UiEvent,
 };
 use history_core::HistoryCore;
 use settings::{AppSettings, Locale, SettingsDegradation, SettingsStore, ThemeMode};
@@ -4874,8 +4874,7 @@ impl ApplicationService {
         let shortcut = shortcut.as_ref().trim();
         if shortcut.is_empty() {
             return vec![UiEvent::Error {
-                code: "hotkey_invalid".into(),
-                message: "全局快捷键不能为空".into(),
+                code: ErrorCode::HotkeyInvalid,
             }];
         }
         if self.registered_hotkey.as_deref() == Some(shortcut) {
@@ -4997,8 +4996,7 @@ impl ApplicationService {
                     message: error.message.clone(),
                 });
                 vec![UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 }]
             }
         }
@@ -5025,8 +5023,7 @@ impl ApplicationService {
                     message: "自动保留清理失败".into(),
                 });
                 events.push(UiEvent::Error {
-                    code: error.code,
-                    message: "历史自动保留清理暂时失败，请稍后重试".into(),
+                    code: ErrorCode::from_code(&error.code),
                 });
                 events
             }
@@ -5041,18 +5038,16 @@ impl ApplicationService {
     pub fn open_picker(&mut self) -> Vec<UiEvent> {
         // 重新捕获目标前必须作废旧挂起流程，避免旧轮询用新目标恢复或粘贴
         self.cancel_pending_foreground_restore();
-        if let CapabilityStatus::Unavailable { reason } = self.capabilities().foreground_window {
+        if let CapabilityStatus::Unavailable { .. } = self.capabilities().foreground_window {
             return vec![UiEvent::Error {
-                code: "foreground_capture_failed".into(),
-                message: reason,
+                code: ErrorCode::ForegroundCaptureFailed,
             }];
         }
 
         match self.foreground.capture_current() {
             Ok(()) => Vec::new(),
-            Err(error) => vec![UiEvent::Error {
-                code: "foreground_capture_failed".into(),
-                message: error.message,
+            Err(_) => vec![UiEvent::Error {
+                code: ErrorCode::ForegroundCaptureFailed,
             }],
         }
     }
@@ -5393,11 +5388,10 @@ impl ApplicationService {
             return Vec::new();
         }
 
-        if let CapabilityStatus::Unavailable { reason } = self.capabilities().clipboard {
+        if let CapabilityStatus::Unavailable { .. } = self.capabilities().clipboard {
             self.core.clear_suppression_for_event(sequence, revision);
             return vec![UiEvent::Error {
-                code: "clipboard_unavailable".into(),
-                message: reason,
+                code: ErrorCode::ClipboardUnavailable,
             }];
         }
 
@@ -5414,8 +5408,7 @@ impl ApplicationService {
         if prepared.exceeds_size_limit {
             self.core.clear_suppression_for_event(sequence, revision);
             return vec![UiEvent::Error {
-                code: CLIPBOARD_SIZE_LIMIT_ERROR_CODE.into(),
-                message: "剪切板对象超过单项大小限制".into(),
+                code: ErrorCode::ClipboardSizeLimitExceeded,
             }];
         }
         match self.core.capture_prevalidated(
@@ -5458,8 +5451,7 @@ impl ApplicationService {
             Ok(Some(record)) => record,
             Ok(None) => {
                 return vec![UiEvent::Error {
-                    code: "clip_not_found".into(),
-                    message: format!("未找到剪切板条目 {id}"),
+                    code: ErrorCode::ClipNotFound,
                 }]
             }
             Err(error) => return vec![self.error_event(error)],
@@ -5536,14 +5528,17 @@ impl ApplicationService {
         }
 
         if let CapabilityStatus::Unavailable { reason } = self.capabilities().auto_paste {
-            return vec![UiEvent::PasteFailed { id, reason }];
+            return vec![UiEvent::PasteFailed {
+                id,
+                reason: paste_failure_reason_from_capability(&reason),
+            }];
         }
 
         match self.auto_paste.paste() {
             Ok(()) => vec![UiEvent::PasteCompleted { id }],
             Err(error) => vec![UiEvent::PasteFailed {
                 id,
-                reason: error.message,
+                reason: paste_failure_reason_from_error(&error),
             }],
         }
     }
@@ -5561,8 +5556,7 @@ impl ApplicationService {
         reason: String,
     ) -> Vec<UiEvent> {
         let mut events = vec![UiEvent::Error {
-            code: "foreground_restore_failed".into(),
-            message: reason.clone(),
+            code: ErrorCode::ForegroundRestoreFailed,
         }];
         if let PendingForegroundRestoreAction::Select {
             id,
@@ -5570,7 +5564,10 @@ impl ApplicationService {
         } = action
         {
             if auto_paste_requested && self.auto_paste_enabled {
-                events.push(UiEvent::PasteFailed { id, reason });
+                events.push(UiEvent::PasteFailed {
+                    id,
+                    reason: paste_failure_reason_from_capability(&reason),
+                });
             }
         }
         events
@@ -5661,10 +5658,9 @@ impl ApplicationService {
     /// @return 恢复失败时返回错误事件
     fn close_picker(&mut self) -> Vec<UiEvent> {
         self.cancel_pending_foreground_restore();
-        if let CapabilityStatus::Unavailable { reason } = self.capabilities().foreground_window {
+        if let CapabilityStatus::Unavailable { .. } = self.capabilities().foreground_window {
             return vec![UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: reason,
+                code: ErrorCode::ForegroundRestoreFailed,
             }];
         }
 
@@ -5691,8 +5687,7 @@ impl ApplicationService {
             message: "外部端口操作失败".into(),
         });
         UiEvent::Error {
-            code: error.code,
-            message: error.message,
+            code: ErrorCode::from_code(&error.code),
         }
     }
 
@@ -5707,7 +5702,7 @@ impl ApplicationService {
             message: "缩略图任务已降级，剪切板历史仍会保存".into(),
         });
         self.notifications.notify(Notification {
-            code: "thumbnail_degraded".into(),
+            code: ErrorCode::ThumbnailDegraded.as_str().into(),
             message: "图片缩略图暂时不可用，剪切板历史仍已保存".into(),
         });
     }
@@ -5719,6 +5714,77 @@ impl ApplicationService {
         for error in errors {
             self.report_thumbnail_degradation(error);
         }
+    }
+}
+
+/// 将能力不可用原因文本映射为强类型自动粘贴失败原因
+///
+/// 该映射收口于应用服务边界，避免界面层解析平台或适配器返回的中文文本
+pub fn paste_failure_reason_from_capability(reason: &str) -> PasteFailureReason {
+    let trimmed = reason.trim();
+    match trimmed {
+        "未获得 macOS Accessibility 辅助功能权限"
+        | "当前构建无法独立确认 macOS Accessibility 授权"
+        | "自动粘贴需要可独立确认的 macOS Accessibility 授权"
+        | "需要在系统设置中允许辅助功能" => PasteFailureReason::AccessibilityRequired,
+        "权限不足" => PasteFailureReason::PermissionDenied,
+        "未找到 osascript 自动粘贴边界" | "System Events 自动化查询不可用" => {
+            PasteFailureReason::AutomationUnavailable
+        }
+        "没有可恢复的 Windows 前台窗口"
+        | "没有可恢复的 macOS 前台应用"
+        | "没有可恢复的 X11 前台窗口"
+        | "没有可恢复的前台目标"
+        | "没有可恢复的测试前台目标" => PasteFailureReason::ForegroundTargetMissing,
+        "原前台应用已退出，无法恢复窗口" | "原前台窗口已关闭或无法恢复" | "原前台窗口已关闭" => {
+            PasteFailureReason::ForegroundWindowGone
+        }
+        "无法取消隐藏原前台应用"
+        | "无法激活原前台应用"
+        | "原前台应用未在限定时间内激活"
+        | "无法确认原前台窗口状态"
+        | "原前台应用在窗口恢复后不再处于激活状态"
+        | "原前台应用尚未在后续事件循环回合激活"
+        | "原前台应用尚未激活"
+        | "macOS 前台窗口捕获必须在主线程执行"
+        | "macOS 前台窗口恢复必须在主线程执行"
+        | "无法驱动 macOS 主运行循环"
+        | "无法驱动主运行循环"
+        | "无法恢复原前台窗口" => PasteFailureReason::ForegroundRestoreFailed,
+        "Wayland 不提供可靠的原前台窗口恢复接口"
+        | "当前 Wayland 会话未提供可靠的前台窗口恢复能力"
+        | "当前平台未接入前台窗口边界"
+        | "当前平台未接入前台窗口后端"
+        | "未找到 xdotool，窗口恢复和自动粘贴不可用" => {
+            PasteFailureReason::ForegroundUnavailable
+        }
+        "Wayland compositor 安全策略不保证自动粘贴，请手动粘贴"
+        | "当前 Wayland 会话未提供可靠的自动粘贴能力" => {
+            PasteFailureReason::WaylandUnsupported
+        }
+        "自动粘贴权限不可用" | "当前平台未接入自动粘贴边界" | "当前平台未接入自动粘贴后端" => {
+            PasteFailureReason::AutoPasteUnavailable
+        }
+        "自动粘贴失败，请手动粘贴" | "auto_paste_failed" => {
+            PasteFailureReason::AutoPasteFailed
+        }
+        other => PasteFailureReason::from_code(other),
+    }
+}
+
+/// 将外部端口错误映射为强类型自动粘贴失败原因
+pub fn paste_failure_reason_from_error(error: &PortError) -> PasteFailureReason {
+    let from_message = paste_failure_reason_from_capability(&error.message);
+    if from_message != PasteFailureReason::Unknown {
+        return from_message;
+    }
+    match error.code.trim() {
+        "window_gone" => PasteFailureReason::ForegroundWindowGone,
+        "foreground_unavailable" => PasteFailureReason::ForegroundUnavailable,
+        "foreground_restore_failed" => PasteFailureReason::ForegroundRestoreFailed,
+        "auto_paste_unavailable" => PasteFailureReason::AutoPasteUnavailable,
+        "auto_paste_failed" | "paste_failed" => PasteFailureReason::AutoPasteFailed,
+        other => PasteFailureReason::from_code(other),
     }
 }
 
@@ -8054,7 +8120,7 @@ mod tests {
                 UiEvent::ClipboardWriteCompleted { id: record.id },
                 UiEvent::PasteFailed {
                     id: record.id,
-                    reason: "自动粘贴权限不可用".into(),
+                    reason: PasteFailureReason::AutoPasteUnavailable,
                 },
             ]
         );
@@ -8124,12 +8190,11 @@ mod tests {
             vec![
                 UiEvent::ClipboardWriteCompleted { id: record.id },
                 UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: "原前台窗口已关闭".into(),
+                    code: ErrorCode::ForegroundRestoreFailed,
                 },
                 UiEvent::PasteFailed {
                     id: record.id,
-                    reason: "原前台窗口已关闭".into(),
+                    reason: PasteFailureReason::ForegroundWindowGone,
                 },
             ]
         );
@@ -8168,8 +8233,7 @@ mod tests {
             vec![
                 UiEvent::ClipboardWriteCompleted { id: record.id },
                 UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: "原前台窗口已关闭".into(),
+                    code: ErrorCode::ForegroundRestoreFailed,
                 },
             ]
         );
@@ -8258,12 +8322,11 @@ mod tests {
                 selected_id: Some(record.id),
                 events: vec![
                     UiEvent::Error {
-                        code: "foreground_restore_failed".into(),
-                        message: "原前台窗口已关闭".into(),
+                        code: ErrorCode::ForegroundRestoreFailed,
                     },
                     UiEvent::PasteFailed {
                         id: record.id,
-                        reason: "原前台窗口已关闭".into(),
+                        reason: PasteFailureReason::ForegroundWindowGone,
                     },
                 ],
             })
@@ -8299,12 +8362,11 @@ mod tests {
             service.drive_pending_foreground_restore(),
             Some(vec![
                 UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: "无法驱动主运行循环".into(),
+                    code: ErrorCode::ForegroundRestoreFailed,
                 },
                 UiEvent::PasteFailed {
                     id: record.id,
-                    reason: "无法驱动主运行循环".into(),
+                    reason: PasteFailureReason::ForegroundRestoreFailed,
                 },
             ])
         );
@@ -8376,7 +8438,7 @@ mod tests {
                 selected_id: Some(record.id),
                 events: vec![UiEvent::PasteFailed {
                     id: record.id,
-                    reason: "权限不足".into(),
+                    reason: PasteFailureReason::PermissionDenied,
                 }],
             })
         );
@@ -8643,8 +8705,7 @@ mod tests {
             Some(PendingForegroundRestoreOutcome::Completed {
                 selected_id: Some(record.id),
                 events: vec![UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: "原前台窗口已关闭".into(),
+                    code: ErrorCode::ForegroundRestoreFailed,
                 }],
             })
         );
@@ -8691,8 +8752,7 @@ mod tests {
         assert_eq!(
             service.drive_pending_foreground_restore(),
             Some(vec![UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "无法驱动主运行循环".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             }])
         );
         assert_eq!(foreground.drive_calls(), 1);
@@ -8732,8 +8792,7 @@ mod tests {
             Some(PendingForegroundRestoreOutcome::Completed {
                 selected_id: None,
                 events: vec![UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: "目标应用已退出".into(),
+                    code: ErrorCode::ForegroundRestoreFailed,
                 }],
             })
         );
@@ -8762,8 +8821,7 @@ mod tests {
         assert_eq!(
             events,
             vec![UiEvent::Error {
-                code: "history_write_failed".into(),
-                message: "历史自动保留清理暂时失败，请稍后重试".into(),
+                code: ErrorCode::HistoryWriteFailed,
             }]
         );
         assert!(!format!("{events:?}").contains(private_detail));
@@ -8842,8 +8900,7 @@ mod tests {
 
         assert!(events.contains(&UiEvent::ClipboardWriteCompleted { id: record.id }));
         assert!(events.contains(&UiEvent::Error {
-            code: "mark_used_failed".into(),
-            message: "最近使用时间无法保存".into(),
+            code: ErrorCode::MarkUsedFailed,
         }));
     }
 
@@ -9049,8 +9106,7 @@ mod tests {
             .any(|event| matches!(event, UiEvent::ClipboardAdded(_))));
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, message }
-                if code == "thumbnail_queue_full" && message.contains("剪切板历史仍已保存")
+            UiEvent::Error { code } if *code == ErrorCode::ThumbnailQueueFull
         )));
         assert_eq!(
             diagnostics_events.lock().unwrap()[0].code,
@@ -11009,8 +11065,7 @@ mod tests {
         assert_eq!(
             service.capture(observation),
             vec![UiEvent::Error {
-                code: CLIPBOARD_SIZE_LIMIT_ERROR_CODE.into(),
-                message: "剪切板对象超过单项大小限制".into(),
+                code: ErrorCode::ClipboardSizeLimitExceeded,
             }]
         );
         assert!(observations.lock().unwrap().is_empty());
@@ -11062,8 +11117,7 @@ mod tests {
         assert_eq!(
             service.capture(observation),
             vec![UiEvent::Error {
-                code: CLIPBOARD_SIZE_LIMIT_ERROR_CODE.into(),
-                message: "剪切板对象超过单项大小限制".into(),
+                code: ErrorCode::ClipboardSizeLimitExceeded,
             }]
         );
 
@@ -11554,8 +11608,7 @@ mod tests {
                 pinned_filter: PinnedFilter::UnpinnedOnly,
             })),
             vec![UiEvent::Error {
-                code: "history_unavailable".into(),
-                message: "历史存储暂时不可用".into(),
+                code: ErrorCode::HistoryUnavailable,
             }]
         );
     }
@@ -11581,7 +11634,7 @@ mod tests {
                 UiEvent::ClipboardWriteCompleted { id: record.id },
                 UiEvent::PasteFailed {
                     id: record.id,
-                    reason: "自动粘贴权限不可用".into(),
+                    reason: PasteFailureReason::AutoPasteUnavailable,
                 },
             ]
         );
@@ -11611,8 +11664,7 @@ mod tests {
         assert_eq!(
             events,
             vec![UiEvent::Error {
-                code: "clipboard_unavailable".into(),
-                message: "系统剪切板不可用".into(),
+                code: ErrorCode::ClipboardUnavailable,
             }]
         );
     }
@@ -11635,8 +11687,7 @@ mod tests {
         assert_eq!(
             service.handle(UiCommand::ClosePicker),
             vec![UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "原前台窗口已关闭".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             }]
         );
     }
@@ -11835,8 +11886,7 @@ mod tests {
         assert_eq!(
             normal_events[2],
             vec![UiEvent::Error {
-                code: CLIPBOARD_SIZE_LIMIT_ERROR_CODE.into(),
-                message: "剪切板对象超过单项大小限制".into(),
+                code: ErrorCode::ClipboardSizeLimitExceeded,
             }]
         );
         assert!(normal_events[3].is_empty());
@@ -12484,8 +12534,7 @@ mod tests {
         assert_eq!(
             service.capture(ClipboardObservation::new("not captured", None, 1)),
             vec![UiEvent::Error {
-                code: "clipboard_unavailable".into(),
-                message: "剪切板权限不可用".into(),
+                code: ErrorCode::ClipboardUnavailable,
             }]
         );
     }
@@ -12509,8 +12558,7 @@ mod tests {
         assert_eq!(
             service.register_global_hotkey("Cmd+Shift+V"),
             vec![UiEvent::Error {
-                code: "hotkey_conflict".into(),
-                message: "快捷键已被占用".into(),
+                code: ErrorCode::HotkeyConflict,
             }]
         );
         assert_eq!(registrations.lock().unwrap().as_slice(), &["Cmd+Shift+V"]);
@@ -12536,8 +12584,7 @@ mod tests {
         assert_eq!(
             service.register_global_hotkey("无效快捷键"),
             vec![UiEvent::Error {
-                code: "hotkey_invalid".into(),
-                message: "快捷键格式无效".into(),
+                code: ErrorCode::HotkeyInvalid,
             }]
         );
         assert!(service.register_global_hotkey("Ctrl+Alt+L").is_empty());
@@ -12624,8 +12671,7 @@ mod tests {
         assert_eq!(
             service.replace_global_hotkey("Ctrl+Alt+L"),
             vec![UiEvent::Error {
-                code: "hotkey_conflict".into(),
-                message: "快捷键已被占用".into(),
+                code: ErrorCode::HotkeyConflict,
             }]
         );
         assert_eq!(service.registered_hotkey(), Some("Ctrl+Shift+V"));
@@ -12649,8 +12695,7 @@ mod tests {
         assert_eq!(
             service.register_global_hotkey("CmdOrCtrl+Shift+V"),
             vec![UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前进程未接入系统全局快捷键后端".into(),
+                code: ErrorCode::HotkeyUnavailable,
             }]
         );
     }
@@ -12958,7 +13003,7 @@ mod tests {
         );
         assert!(matches!(
             service.capture(oversized).as_slice(),
-            [UiEvent::Error { code, .. }] if code == CLIPBOARD_SIZE_LIMIT_ERROR_CODE
+            [UiEvent::Error { code }] if *code == ErrorCode::ClipboardSizeLimitExceeded
         ));
 
         // 早退拒绝一次观察后，抑制状态必须失效，后续相同内容的真实复制仍应入库
@@ -13476,8 +13521,7 @@ mod tests {
         assert_eq!(
             service.handle(UiCommand::Delete { id }),
             vec![UiEvent::Error {
-                code: "clip_not_found".into(),
-                message: format!("未找到剪切板条目 {id}"),
+                code: ErrorCode::ClipNotFound,
             }]
         );
         assert!(service.thumbnail_key(id).is_none());
