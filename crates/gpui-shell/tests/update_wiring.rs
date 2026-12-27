@@ -229,6 +229,7 @@ fn shell_manual_check_requires_explicit_download_and_apply() {
         shell.update_state(),
         UpdateState::Applying { version } if version == "9.9.9"
     ));
+    assert!(!shell.view().running);
     let state = recorder.lock().expect("recorder lock");
     assert_eq!(state.download_calls, 1);
     assert_eq!(state.apply_calls, 1);
@@ -275,6 +276,7 @@ fn shell_unsupported_install_and_failed_apply_surface_localized_feedback() {
             release_url: Some(_),
         }
     ));
+    assert!(fail_shell.view().running);
     assert_eq!(
         fail_recorder.lock().expect("recorder lock").cleanup_calls,
         1
@@ -333,7 +335,54 @@ fn async_host_dispatches_update_commands_and_startup_opt_in() {
     host.dispatch_tray(TrayCommand::DownloadAndUpdate)
         .expect("download and update");
     assert!(matches!(host.update_state(), UpdateState::Applying { .. }));
+    assert!(!host.projection().view().running);
     assert_eq!(recorder.lock().expect("recorder lock").apply_calls, 1);
+
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn async_host_stays_running_when_update_apply_fails() {
+    let data_dir = temp_data_dir("async-host-fail");
+    let store = SettingsStore::open_in_data_dir(&data_dir);
+    let initial_settings = store.load().settings;
+    let actor =
+        CaptureStorageActor::spawn_with(|| Ok(CaptureStorageCore::new(FakeHistory::default())))
+            .expect("spawn actor");
+    let pause_gate = ClipboardPauseGate::new();
+    let worker = ClipboardIoWorker::spawn(IdleObserver, FakeClipboard::default(), pause_gate)
+        .expect("spawn clipboard worker");
+    let (mut port, recorder) = FakeUpdatePort::available("v9.9.9");
+    port.apply_result = Err(UpdateError::new(UpdateErrorCode::PermissionDenied));
+    let projection = ShellProjection::from_settings(
+        &initial_settings,
+        FakeCapabilities::available().state,
+        None,
+    );
+    let mut host = AsyncResidentHost::new(
+        actor,
+        worker,
+        None,
+        Box::new(FakeForeground::default()),
+        ThumbnailCache::new(),
+        projection,
+    )
+    .with_settings_store(store, initial_settings)
+    .with_update_port(port);
+
+    host.dispatch_tray(TrayCommand::CheckForUpdates)
+        .expect("check for updates");
+    host.dispatch_tray(TrayCommand::DownloadAndUpdate)
+        .expect("download and update failure should not error dispatch");
+    assert!(matches!(
+        host.update_state(),
+        UpdateState::Failed {
+            code: UpdateErrorCode::PermissionDenied,
+            release_url: Some(_),
+        }
+    ));
+    assert!(host.projection().view().running);
+    assert_eq!(recorder.lock().expect("recorder lock").cleanup_calls, 1);
 
     let _ = fs::remove_dir_all(data_dir);
 }
