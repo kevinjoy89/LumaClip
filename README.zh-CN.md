@@ -37,7 +37,7 @@ LumaClip 目前处于早期 MVP 阶段，仍在积极开发。应用服务、SQL
 | 平台 | 实现 | 验证状态 |
 | --- | --- | --- |
 | Windows | 通过 PowerShell 桥接剪切板，并借助 Windows 消息循环支持全局快捷键。自动粘贴取决于输入权限。 | 适配器和 CI 工作流已接入，真实交互式剪切板与粘贴验收仍待完成。 |
-| macOS | 生产入口通过受监督的 `lumaclip-macos-pasteboard-helper` 子进程访问 AppKit 和 `NSPasteboard`。自动粘贴需要辅助功能权限，并通过 System Events 发送粘贴操作。 | 本机主要验证平台，当前覆盖 arm64。TCC、辅助功能、自动化、VoiceOver、输入法和跨应用插入仍需人工验收。当前分发形态为二进制 tar 归档，尚未提供已签名或公证的 `.app` 应用包。 |
+| macOS | 生产入口通过受监督的 `lumaclip-macos-pasteboard-helper` 子进程访问 AppKit 和 `NSPasteboard`。自动粘贴需要辅助功能权限，并通过 System Events 发送粘贴操作。 | 本机主要验证平台，当前覆盖 arm64。分发形态为原生 `.dmg`（内含 ad-hoc 签名的 `LumaClip.app`，不含 Apple Developer ID 公证）与配对的 `-app.tar.gz` 在线更新归档。TCC、辅助功能、自动化、VoiceOver、输入法和跨应用插入仍需人工验收。 |
 | Linux X11 | 使用 `x11rb` 实现原生 selection owner，通过 XFixes 监听变化，使用 `xclip` 完成完整读取，以 `xsel` 作为纯文本读取回退，并使用 `xdotool` 支持前台窗口恢复和自动粘贴。 | CI 已配置 Xvfb 集成测试，完整 X11 桌面会话验收仍待完成。 |
 | Linux Wayland | 通过 `wl-clipboard-rs` 的 `data-control` 采集并写回剪切板，支持 `wl-paste` 和 `wl-copy` 命令回退。全局快捷键依赖 GlobalShortcuts portal。 | Tier B，不同 compositor 的能力存在差异。自动粘贴和前台窗口恢复当前会降级为不可用，GNOME、KDE 和 Hyprland 的实机验证仍待完成。 |
 
@@ -97,7 +97,7 @@ $env:LUMACLIP_VERSION = "0.1.0"
 pwsh ./scripts/release/package.ps1
 ```
 
-macOS 归档同时包含 `lumaclip-native` 和 `lumaclip-macos-pasteboard-helper`。归档校验、安装、卸载、恢复和真实桌面测试命令见 [docs/release.md](docs/release.md)。
+macOS 打包流程会构建 ad-hoc 签名的原生 `LumaClip.app`（`Contents/MacOS/` 同目录包含 `lumaclip-native` 与 `lumaclip-macos-pasteboard-helper`），生成内含 `Applications` 快捷方式的压缩 `.dmg` 安装包，并产出配对的 `-app.tar.gz` 在线更新归档。因未进行 Apple Developer ID 签名与公证，首次打开可能需要在 **系统设置 → 隐私与安全性** 点击“仍要打开”，或执行 `xattr -dr com.apple.quarantine /Applications/LumaClip.app`。校验、安装、卸载、恢复和真实桌面测试命令见 [docs/release.md](docs/release.md)。
 
 ## 使用方法
 

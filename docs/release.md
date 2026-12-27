@@ -45,26 +45,57 @@ cargo test -p lumaclip-gpui-shell --test macos_image_pipeline --locked -- --igno
 
 ## 发布产物
 
-仓库提供可重复执行的打包入口。Unix 目标生成 `dist/lumaclip-<version>-<os>-<arch>.tar.gz`，Windows 目标生成同名 ZIP。包内包含 `bin/`、安装/启动/卸载脚本、许可证，以及 `docs/` 下的发布、平台能力与性能基准说明。macOS 归档的 `bin/` 同时包含 `lumaclip-native` 与 `lumaclip-macos-pasteboard-helper`，Windows 与 Linux 归档只包含各自的 `lumaclip-native` 入口。
+仓库提供可重复执行的打包入口。macOS 目标生成配对的原生安装载体 `dist/lumaclip-<version>-darwin-<arch>.dmg`（含 `LumaClip.app`、`Applications` 快捷方式、`LICENSE` 与 `README.md`）以及在线更新载荷 `dist/lumaclip-<version>-darwin-<arch>-app.tar.gz`（仅含签名后的 `LumaClip.app`），不再生成旧式 macOS 便携 CLI `.tar.gz`。Linux 目标生成 `dist/lumaclip-<version>-linux-<arch>.tar.gz`，Windows 目标生成同名 ZIP，包内包含 `bin/`、安装/启动/卸载脚本、单 `LICENSE`，以及 `docs/` 下的发布、平台能力与性能基准说明。
 
 ```bash
-# Windows/macOS/Linux 的 Unix shell
-LUMACLIP_VERSION=0.1.0 scripts/release/package.sh
+# macOS（产出 .dmg + -app.tar.gz 及对应 .sha256）与 Linux（产出 .tar.gz 及 .sha256）
+LUMACLIP_VERSION=0.1.0 bash scripts/release/package.sh
 
 # Windows PowerShell
 $env:LUMACLIP_VERSION = "0.1.0"
 ./scripts/release/package.ps1
 ```
 
-`package.sh` 会先执行 `cargo build --release --workspace --all-features --locked`。脚本要求 release 构建产物中存在 `lumaclip-native` 或 `lumaclip-native.exe`，找不到可执行文件会失败，不会生成伪安装包。macOS 打包还要求存在 `lumaclip-macos-pasteboard-helper`，并把它复制到 `bin/` 后设置可执行权限。CI seam 的 `lumaclip` 不会进入发布包。每个归档旁边都会生成同名 `.sha256` 校验文件，文件内记录归档文件名而不是构建机绝对路径，因此归档移动目录后仍可校验传输完整性。Linux 归档还包含 `share/applications/org.lumaclip.LumaClip.desktop` 作为随包提供的桌面入口模板，安装器只把它放进安装目录，不会自动写入 XDG 用户应用目录或执行 `update-desktop-database`。GitHub Actions 的 `Release artifacts` workflow 在版本 tag 或手动触发时为三种 CI 系统分别生成归档。
+`package.sh` 会先执行 `cargo build --release --workspace --all-features --locked`。脚本要求 release 构建产物中存在 `lumaclip-native`（Linux/macOS）或 `lumaclip-native.exe`（Windows），找不到可执行文件会失败，不会生成伪安装包。macOS 打包同时要求存在 `lumaclip-macos-pasteboard-helper`，将其与 `lumaclip-native` 并列放入 `LumaClip.app/Contents/MacOS/`，由 `packaging/macos/generate-icon.sh` 确定性生成 `Contents/Resources/AppIcon.icns`，从 `packaging/macos/Info.plist.in` 渲染并校验 `Contents/Info.plist`，再执行 ad-hoc 代码签名（`codesign --force --deep --sign -`）。CI seam 的 `lumaclip` 不会进入发布包。每个产物旁边都会生成同名 `.sha256` 校验文件，文件内记录产物文件名而不是构建机绝对路径，因此移动目录后仍可校验传输完整性。Linux 归档还包含 `share/applications/org.lumaclip.LumaClip.desktop` 作为随包提供的桌面入口模板，安装器只把它放进安装目录，不会自动写入 XDG 用户应用目录或执行 `update-desktop-database`。
+
+GitHub Actions 的 `Release artifacts` workflow 支持两种触发方式：
+
+- **`workflow_dispatch`（试跑校验）**：为三种 CI 系统构建、校验并冒烟测试全部产物，仅上传 workflow artifact，不创建或修改 GitHub Release。
+- **推送 `v*` tag（自动发布）**：在三平台打包、校验与冒烟全部通过后，由 `publish` job（`permissions: contents: write`）汇总下载 macOS `.dmg`、macOS `-app.tar.gz`、Linux `.tar.gz`、Windows `.zip` 以及全部 `.sha256` 校验文件，使用 `gh release create` / `gh release upload --clobber` 自动创建或更新对应的 GitHub Release（含 `-` 后缀的预发布 tag 自动标记为 prerelease）。
 
 Windows 打包前会清理暂存文件上的只读属性，归档根目录直接包含 `bin/`、`docs/`、许可证和安装脚本，不会额外套一层暂存目录。
 
 ## macOS 发布形态与边界
 
-当前 macOS 发布物是脚本分发的可执行文件 tar 归档，文件名为 `dist/lumaclip-<version>-darwin-<arch>.tar.gz`。归档包含 `bin/lumaclip-native`、`bin/lumaclip-macos-pasteboard-helper`、`install.sh`、`start.sh`、`uninstall.sh`、许可证和文档，生命周期与 Linux 归档共用同一套 SHA256 校验、成员检查、安装、卸载和数据保留脚本。`verify.sh` 对 macOS 归档强制检查 helper 存在且可执行，对 Linux 归档拒绝意外携带 helper。仓库当前没有 `.app` 打包、Developer ID 签名、公证与 quarantine 验收流水线，因此 macOS 发布物维持脚本分发的可执行文件 tar 归档，已验证范围限于本机脚本分发路径。
+macOS 主分发载体升级为原生压缩只读 `UDZO` 磁盘镜像 `dist/lumaclip-<version>-darwin-<arch>.dmg`，同时产出配对的在线更新载荷 `dist/lumaclip-<version>-darwin-<arch>-app.tar.gz`（决策见 [ADR-0006](adr/0006-github-releases-distribution-and-online-update.md)）：
 
-macOS 发布物是可执行文件 tar，不包含 `.app` 应用包、`Info.plist` 和 bundle identifier，也没有进行 Developer ID 代码签名、公证（notarization）、Gatekeeper 放行检查或 `com.apple.quarantine` 下载隔离升级验收。安装脚本复制未签名 CLI 主程序与 helper，主程序按需启动同目录 helper。以下能力属于真机或后续发布边界，当前不能宣称已经验证。
+- **`LumaClip.app` 应用包结构**：
+  - Bundle ID：`org.lumaclip.LumaClip`
+  - 运行形态：`LSUIElement = true`（菜单栏常驻，不占 Dock 图标）
+  - 可执行入口：`CFBundleExecutable = lumaclip-native`，`Contents/MacOS/` 内同目录放置 `lumaclip-native` 与 `lumaclip-macos-pasteboard-helper`
+  - 应用图标：由 `packaging/macos/generate-icon.sh` 使用纯 Python 标准库确定性生成的 `Contents/Resources/AppIcon.icns`，在 `Info.plist` 中声明为 `CFBundleIconFile`
+  - 签名方式：默认 **ad-hoc 签名**（`codesign --force --deep --sign -`）
+- **`.dmg` 首次安装**：包含 `LumaClip.app`、指向 `/Applications` 的 `Applications` 快捷方式、`LICENSE` 与 `README.md`。用户打开 `.dmg` 后将 `LumaClip.app` 拖入 `Applications` 即可安装。
+- **`-app.tar.gz` 在线更新载荷**：仅包含签名后的 `LumaClip.app` 目录，供客户端完成 `.sha256` 校验后直接解压原地替换并重启，避免静默挂载/卸载磁盘镜像。
+- **校验门禁**：`verify.sh` 同时支持校验 `.dmg` 与 `-app.tar.gz`（均要求同名 `.sha256`），拒绝旧式便携 CLI `.tar.gz` 与残余 `LICENSE-APACHE`/`LICENSE-MIT` 文件。对 `.app` 强制校验 `Info.plist` 格式与关键字段、`AppIcon.icns`、`Contents/MacOS/` 双二进制可执行性、`codesign --verify --deep --strict` 以及 `lumaclip-native --version`。
+
+### 无 Apple Developer ID 签名与公证说明（首次打开 / quarantine 指引）
+
+按照 ADR-0006，LumaClip **不使用 Apple Developer ID 证书签名，也不经过 Apple 公证（notarization）**，仅提供 ad-hoc 签名构建。通过浏览器从 GitHub Releases 下载的 `.dmg` 或 `LumaClip.app` 会被 macOS 附加 `com.apple.quarantine` 隔离属性，首次打开时可能出现 Gatekeeper 拦截提示（例如“无法验证开发者”或“已损坏，无法打开”）。用户可按以下方式完成首次放行：
+
+1. **推荐：系统设置放行**
+   - 将 `LumaClip.app` 拖入 `/Applications` 并尝试打开一次。
+   - 打开 **系统设置 → 隐私与安全性**，在安全性区域找到关于 `LumaClip` 的提示，点击 **“仍要打开”** 并确认。
+2. **命令行移除隔离属性**
+   - 若系统提示应用已损坏或未出现“仍要打开”按钮，可在终端执行：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/LumaClip.app
+```
+
+3. **后续权限**：自动粘贴仍需在 **系统设置 → 隐私与安全性 → 辅助功能** 中授权 `LumaClip`。
+
+以下边界在无 Apple Developer ID 签名条件下仍须在真实 macOS 桌面环境人工确认：
 
 - macOS TCC 权限归属主体与 Accessibility/Automation 授权弹窗的实际表现
 - 真实 `lumaclip-native` 完整桌面链路中的 UI 心跳上限与 150 ms 端到端链路。真实图片经 helper、后台队列到宿主投影与缩略图缓存，以及 macOS 原生窗口首帧、60 步滚动帧、隐藏后空闲 RSS/线程数均已有本机验收，但仍不等同于 GPUI 绘制像素、完整桌面 150 ms 链路或 Windows 与 Linux 对应指标
@@ -145,17 +176,24 @@ Windows 发布 ZIP 提供相同生命周期的 PowerShell 入口，默认安装�
 Release workflow 会在上传前执行归档 smoke test，校验 SHA256、许可证与 `docs/` 文档、`lumaclip-native --version`、Linux `.desktop` 条件，以及安装、重复安装、已安装入口启动、默认卸载保留历史与 `settings`、显式清理删除已知历史、`settings` 与原子写崩溃临时文件、保留非托管用户文件和重复清理幂等契约。升级 smoke 会注入暂存复制失败与文件替换失败，确认旧版本和旧标记仍可回滚使用、没有 staging/备份残留，并确认随后重试与重复升级成功。并发 smoke 会同时启动两个不同版本升级并覆盖安装持锁期间的并发卸载，断言只有一个版本完整落地、托管标记与入口一致、用户文件保留、失败者给出固定取锁提示、不破坏成功者且没有 staging/备份残留；强杀持锁安装后还会确认旧锁不会阻塞重试，并验证监督进程在启动窗口失去父脚本时自行退出。Windows smoke test 同时验证首次安装、重装、失败重试与并发安装后不遗留 `lumaclip-install-*`、`.lumaclip-stage.*` 与 `.lumaclip-backup.*` 临时目录。Unix smoke test 同时验证安装器和校验器拒绝符号链接与路径穿越归档，验证显式清理拒绝通过符号链接、目录或 FIFO 访问原子写临时路径，并在预检失败前保持全部已知数据不变，验证 NFC/NFD 与符号链接父目录别名共享锁路径，验证纯 Wayland 会话允许启动并输出能力降级提示，验证既无 `DISPLAY` 又无 `WAYLAND_DISPLAY` 时拒绝启动，并验证安装目录消失后显式数据清理仍然有效。Unix 目标可以在本地复现：
 
 ```bash
+# Linux 校验与冒烟
 archive=""
-for candidate in dist/*.tar.gz; do
+for candidate in dist/*-linux-*.tar.gz; do
   if [[ -f "$candidate" ]]; then
     archive="$candidate"
     break
   fi
 done
-[[ -n "$archive" ]] || { echo "未找到 Unix 发布归档" >&2; exit 1; }
-platform="$(uname -s | tr '[:upper:]' '[:lower:]')"
-bash scripts/release/verify.sh "$archive" "$platform"
-bash scripts/release/smoke.sh "$archive" "$platform"
+[[ -n "$archive" ]] || { echo "未找到 Linux 发布归档" >&2; exit 1; }
+bash scripts/release/verify.sh "$archive" linux
+bash scripts/release/smoke.sh "$archive" linux
+
+# macOS 校验与冒烟（配对 .dmg 与 -app.tar.gz）
+dmg="$(ls dist/*-darwin-*.dmg | head -n 1)"
+app_archive="$(ls dist/*-darwin-*-app.tar.gz | head -n 1)"
+bash scripts/release/verify.sh "$dmg" darwin
+bash scripts/release/verify.sh "$app_archive" darwin
+bash scripts/release/smoke.sh "$dmg" darwin "$app_archive"
 ```
 
 Windows 目标可以在 PowerShell 中复现：
@@ -166,9 +204,9 @@ $archive = (Get-ChildItem dist/*.zip | Select-Object -First 1).FullName
 ./scripts/release/smoke.ps1 -Archive $archive
 ```
 
-无归档参数时，`smoke.sh` 使用最小版本入口夹具验证脚本生命周期。该 smoke test 证明归档内容、安装包入口、恶意归档拒绝规则和卸载边界，不替代 Windows、macOS、Linux X11 或真实 Wayland compositor 上的剪切板、权限和自动粘贴验收。
+无归档参数时，`smoke.sh` 在 Linux 上使用最小版本入口夹具验证脚本生命周期，在 macOS 上构建最小 `LumaClip.app`、`.dmg` 与 `-app.tar.gz` 夹具验证应用包结构、签名校验、负例拒绝、挂载复制与启动。该 smoke test 证明归档内容、安装入口、恶意归档拒绝规则和卸载边界，不替代 Windows、macOS、Linux X11 或真实 Wayland compositor 上的剪切板、权限和自动粘贴验收。
 
-若要在对应 runner 的真实桌面会话中验证已安装发布产物的写入、观察、读回和卸载闭环，可在 `Release artifacts` 的 `workflow_dispatch` 中开启 `real_clipboard_smoke`。Unix 使用 `scripts/release/installed-clipboard-smoke.sh`，Windows 使用 `scripts/release/installed-clipboard-smoke.ps1`。这两个入口会在存在可保存文本时先保存剪切板、在超时或失败时终止被测进程并恢复原内容；Linux X11 在干净会话没有 selection owner 时将其视为空剪切板并跳过恢复（不会伪造已有内容），真实保存失败、显示连接失败、缺少 xclip/xsel 或恢复失败仍会使步骤失败；未开启该输入时发布 tag 不会伪造真实剪切板通过结果。
+若要在对应 runner 的真实桌面会话中验证已安装发布产物的写入、观察、读回和清理闭环，可在 `Release artifacts` 的 `workflow_dispatch` 中开启 `real_clipboard_smoke`。Linux 使用 `scripts/release/installed-clipboard-smoke.sh <tar.gz> linux`，macOS 使用 `scripts/release/installed-clipboard-smoke.sh <dmg> darwin`（挂载 `.dmg`、将 `LumaClip.app` 复制到隔离目录后启动真实闭环并清理），Windows 使用 `scripts/release/installed-clipboard-smoke.ps1`。这两个入口会在存在可保存文本时先保存剪切板、在超时或失败时终止被测进程并恢复原内容；Linux X11 在干净会话没有 selection owner 时将其视为空剪切板并跳过恢复（不会伪造已有内容），真实保存失败、显示连接失败、缺少 xclip/xsel 或恢复失败仍会使步骤失败；未开启该输入时发布 tag 不会伪造真实剪切板通过结果。
 
 ## 性能检查
 
