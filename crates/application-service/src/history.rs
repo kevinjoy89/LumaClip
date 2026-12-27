@@ -3201,7 +3201,12 @@ impl HistoryPort for PersistentHistory {
                     continue;
                 }
             }
-            if !query.include_pinned && record.pinned {
+            if let Some(kind) = query.kind {
+                if record.kind != kind {
+                    continue;
+                }
+            }
+            if !query.pinned_filter.matches(record.pinned) {
                 continue;
             }
             if record.sensitive != SensitiveState::Normal {
@@ -5629,7 +5634,7 @@ fn hex_decode(value: &str) -> Result<String, PortError> {
 mod tests {
     use super::*;
     use crate::{ClipboardObservation, HistoryPort};
-    use clipboard_domain::{fixtures::generate_records, SourceApp};
+    use clipboard_domain::{fixtures::generate_records, PinnedFilter, SourceApp};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
     use std::time::{Duration, Instant};
@@ -5782,7 +5787,8 @@ mod tests {
         let mut matches = history
             .records
             .iter()
-            .filter(|record| query.include_pinned || !record.pinned)
+            .filter(|record| query.kind.is_none_or(|kind| record.kind == kind))
+            .filter(|record| query.pinned_filter.matches(record.pinned))
             .filter(|record| record.sensitive == SensitiveState::Normal)
             .filter_map(|record| {
                 relevance_score(record, history.representations.get(&record.id), &tokens)
@@ -6235,7 +6241,8 @@ mod tests {
                 text: "editor".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -6286,7 +6293,8 @@ mod tests {
                     text: text.into(),
                     offset: 0,
                     limit: 10,
-                    include_pinned: true,
+                    kind: None,
+                    pinned_filter: PinnedFilter::All,
                 })
                 .unwrap()
         };
@@ -6328,7 +6336,8 @@ mod tests {
                     text: text.into(),
                     offset: 0,
                     limit: 10,
-                    include_pinned: true,
+                    kind: None,
+                    pinned_filter: PinnedFilter::All,
                 })
                 .unwrap()
         };
@@ -6350,7 +6359,8 @@ mod tests {
             text: "rust".into(),
             offset: 0,
             limit: 50,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         };
         let started = Instant::now();
         let page = history.search(&query).unwrap();
@@ -6398,7 +6408,8 @@ mod tests {
                 text: "rust".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
 
@@ -6483,7 +6494,8 @@ mod tests {
                 text: "rust".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
 
@@ -6529,7 +6541,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
 
@@ -6543,7 +6556,8 @@ mod tests {
                 text: "敏感".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert!(sensitive.items.is_empty());
@@ -6604,73 +6618,85 @@ mod tests {
                 text: "rust guide".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rust guide".into(),
                 offset: 0,
                 limit: 1,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rust guide".into(),
                 offset: 1,
                 limit: 1,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rsg".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "代码编辑".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "example.com".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "report-final.txt".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "browser".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rust missing".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "alpha".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: false,
+                kind: None,
+                pinned_filter: PinnedFilter::UnpinnedOnly,
             },
             SearchQuery {
                 text: "alpha".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "   ".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
         ];
         assert_search_matches_reference(&mut history, &queries);
@@ -6804,73 +6830,85 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rust".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rsg".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: false,
+                kind: None,
+                pinned_filter: PinnedFilter::UnpinnedOnly,
             },
             SearchQuery {
                 text: "代码编辑".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "example.com".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "report-final.txt".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "OldEditor".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "NewEditor".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "新编辑器".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rust guide".into(),
                 offset: 0,
                 limit: 1,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "rust guide".into(),
                 offset: 1,
                 limit: 1,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "nonexistent".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
         ];
         assert_search_matches_reference(&mut history, &queries);
@@ -6951,13 +6989,15 @@ mod tests {
             text: "rust".into(),
             offset: 0,
             limit: 10,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         };
         let alpha_query = SearchQuery {
             text: "alpha".into(),
             offset: 0,
             limit: 10,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         };
 
         // 连续多次搜索必须每次都执行 FTS5 MATCH，且缓存命中时语义保持不变
@@ -7127,7 +7167,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -7159,7 +7200,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
 
@@ -7766,7 +7808,8 @@ mod tests {
                 text: "migrated".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -7854,25 +7897,29 @@ mod tests {
                 text: "rsg".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "代码编辑".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "report-final.txt".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             SearchQuery {
                 text: "OldEditor".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
         ];
         assert_search_matches_reference(&mut reopened, &queries);
@@ -7911,7 +7958,8 @@ mod tests {
                     text: markup.into(),
                     offset: 0,
                     limit: 10,
-                    include_pinned: true,
+                    kind: None,
+                    pinned_filter: PinnedFilter::All,
                 })
                 .unwrap();
             assert!(
@@ -7925,7 +7973,8 @@ mod tests {
                 text: "Visible HTML".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -7941,7 +7990,8 @@ mod tests {
                 text: "Visible RTF".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -8055,7 +8105,8 @@ mod tests {
                     text: markup.into(),
                     offset: 0,
                     limit: 10,
-                    include_pinned: true,
+                    kind: None,
+                    pinned_filter: PinnedFilter::All,
                 })
                 .unwrap();
             assert!(page.items.is_empty(), "搜索 {markup} 不应返回误命中");
@@ -8065,7 +8116,8 @@ mod tests {
                 text: "Visible HTML".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -8081,7 +8133,8 @@ mod tests {
                 text: "Visible RTF".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -8258,7 +8311,8 @@ mod tests {
                 text: "first".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(
@@ -8610,7 +8664,8 @@ mod tests {
             text: "rust".into(),
             offset: 0,
             limit: 10,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         };
         {
             let connection = Connection::open(&sqlite_path).unwrap();
@@ -8628,7 +8683,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(empty.total, 1);
@@ -8692,7 +8748,8 @@ mod tests {
             text: "rust".into(),
             offset: 0,
             limit: 10,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         };
         let error = history.search(&query).unwrap_err();
         assert_eq!(error.code, "history_search_failed");
@@ -10442,7 +10499,8 @@ mod tests {
                 text: "UndoEditor".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(page.total, 1);
@@ -10893,6 +10951,211 @@ mod tests {
             "重启后打开历史必须重建摘要索引并继续去重"
         );
         assert_eq!(reopened.records().len(), 1);
+        cleanup_test_history(&path);
+    }
+
+    /// 验证内容类型与固定状态筛选在空查询和 FTS 查询下均与参考实现一致，并保持排序与分页
+    #[test]
+    fn search_combines_kind_and_pinned_filters_with_fts_ranking_and_pagination() {
+        let path = test_path();
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(10_000)).unwrap();
+
+        let text_unpinned_old = history
+            .capture_with_representations(&ClipboardObservation::new(
+                "alpha note body",
+                None,
+                1_000,
+            ))
+            .unwrap();
+        let text_pinned_exact = history
+            .capture_with_representations(&ClipboardObservation::new("alpha", None, 2_000))
+            .unwrap();
+        let text_unpinned_new = history
+            .capture_with_representations(&ClipboardObservation::new(
+                "alpha later body",
+                None,
+                3_000,
+            ))
+            .unwrap();
+        let html_pinned = history
+            .capture_with_representations(&ClipboardObservation::with_representations(
+                ClipboardRepresentations::new([ClipboardRepresentation::Html(
+                    "<p>alpha rich</p>".into(),
+                )]),
+                None,
+                4_000,
+            ))
+            .unwrap();
+        let html_unpinned = history
+            .capture_with_representations(&ClipboardObservation::with_representations(
+                ClipboardRepresentations::new([ClipboardRepresentation::Html(
+                    "<p>alpha second rich</p>".into(),
+                )]),
+                None,
+                5_000,
+            ))
+            .unwrap();
+        let image_pinned = history
+            .capture_with_representations(&ClipboardObservation::with_representations(
+                ClipboardRepresentations::new([ClipboardRepresentation::Image {
+                    mime_type: "image/png".into(),
+                    data: b"alpha-png".to_vec(),
+                }]),
+                None,
+                6_000,
+            ))
+            .unwrap();
+        let file_unpinned = history
+            .capture_with_representations(&ClipboardObservation::with_representations(
+                ClipboardRepresentations::new([ClipboardRepresentation::File {
+                    name: "alpha-doc.txt".into(),
+                    mime_type: Some("text/plain".into()),
+                    uri: "file:///tmp/alpha-doc.txt".into(),
+                }]),
+                None,
+                7_000,
+            ))
+            .unwrap();
+
+        let id_of = |res| match res {
+            CaptureResult::Added(record) => record.id,
+            other => panic!("expected added record, got {other:?}"),
+        };
+        let text_unpinned_old_id = id_of(text_unpinned_old);
+        let text_pinned_exact_id = id_of(text_pinned_exact);
+        let text_unpinned_new_id = id_of(text_unpinned_new);
+        let html_pinned_id = id_of(html_pinned);
+        let html_unpinned_id = id_of(html_unpinned);
+        let image_pinned_id = id_of(image_pinned);
+        let file_unpinned_id = id_of(file_unpinned);
+
+        history.toggle_pinned(text_pinned_exact_id).unwrap();
+        history.toggle_pinned(html_pinned_id).unwrap();
+        history.toggle_pinned(image_pinned_id).unwrap();
+
+        let all_pinned = history
+            .search(&SearchQuery {
+                text: String::new(),
+                offset: 0,
+                limit: 20,
+                kind: None,
+                pinned_filter: PinnedFilter::PinnedOnly,
+            })
+            .unwrap();
+        assert_eq!(
+            all_pinned
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![image_pinned_id, html_pinned_id, text_pinned_exact_id]
+        );
+        assert_eq!(all_pinned.total, 3);
+        assert_eq!(all_pinned.next_offset, None);
+
+        let paged_text = history
+            .search(&SearchQuery {
+                text: "alpha".into(),
+                offset: 0,
+                limit: 2,
+                kind: Some(ClipKind::Text),
+                pinned_filter: PinnedFilter::All,
+            })
+            .unwrap();
+        assert_eq!(
+            paged_text
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![text_pinned_exact_id, text_unpinned_new_id]
+        );
+        assert_eq!(paged_text.total, 3);
+        assert_eq!(paged_text.next_offset, Some(2));
+
+        let paged_text_page2 = history
+            .search(&SearchQuery {
+                text: "alpha".into(),
+                offset: 2,
+                limit: 2,
+                kind: Some(ClipKind::Text),
+                pinned_filter: PinnedFilter::All,
+            })
+            .unwrap();
+        assert_eq!(
+            paged_text_page2
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![text_unpinned_old_id]
+        );
+        assert_eq!(paged_text_page2.total, 3);
+        assert_eq!(paged_text_page2.next_offset, None);
+
+        let unpinned_html = history
+            .search(&SearchQuery {
+                text: "alpha".into(),
+                offset: 0,
+                limit: 10,
+                kind: Some(ClipKind::Html),
+                pinned_filter: PinnedFilter::UnpinnedOnly,
+            })
+            .unwrap();
+        assert_eq!(
+            unpinned_html
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![html_unpinned_id]
+        );
+
+        let file_only = history
+            .search(&SearchQuery {
+                text: "alpha".into(),
+                offset: 0,
+                limit: 10,
+                kind: Some(ClipKind::FileUri),
+                pinned_filter: PinnedFilter::UnpinnedOnly,
+            })
+            .unwrap();
+        assert_eq!(
+            file_only
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            vec![file_unpinned_id]
+        );
+
+        let mut matrix = Vec::new();
+        for text in ["", "alpha", "rich"] {
+            for kind in [
+                None,
+                Some(ClipKind::Text),
+                Some(ClipKind::Html),
+                Some(ClipKind::Image),
+                Some(ClipKind::FileUri),
+            ] {
+                for pinned_filter in [
+                    PinnedFilter::All,
+                    PinnedFilter::PinnedOnly,
+                    PinnedFilter::UnpinnedOnly,
+                ] {
+                    for offset in [0, 1] {
+                        matrix.push(SearchQuery {
+                            text: text.into(),
+                            offset,
+                            limit: 2,
+                            kind,
+                            pinned_filter,
+                        });
+                    }
+                }
+            }
+        }
+        assert_search_matches_reference(&mut history, &matrix);
         cleanup_test_history(&path);
     }
 }

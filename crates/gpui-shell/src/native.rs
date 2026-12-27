@@ -5,7 +5,7 @@ use crate::{
     RuntimeForegroundRestoreDrive, SettingsAction, ShellInput, ShellView, StringKey, ThemeMode,
     TrayCommand, VisualTokens, SETTINGS_ACTIONS,
 };
-use clipboard_domain::{ClipRecord, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, PinnedFilter, UiEvent};
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgb, size, uniform_list, Animation, AnimationExt,
     AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, ElementInputHandler,
@@ -1455,6 +1455,8 @@ impl QuickPickerRoot {
 pub struct LibraryRoot {
     visible: bool,
     search_text: String,
+    kind_filter: Option<ClipKind>,
+    pinned_filter: PinnedFilter,
     results: Vec<ClipRecord>,
     thumbnails: HashMap<i64, ThumbnailArtifact>,
     preview_representations: Option<ClipboardRepresentations>,
@@ -1478,6 +1480,8 @@ impl LibraryRoot {
         Self {
             visible: view.library_visible,
             search_text: view.library.search_text.clone(),
+            kind_filter: view.library.kind_filter,
+            pinned_filter: view.library.pinned_filter,
             results: view.library.results.clone(),
             thumbnails: shell.thumbnail_artifacts(),
             preview_representations: None,
@@ -1503,6 +1507,16 @@ impl LibraryRoot {
     /// 返回 Library 的结果数。
     pub fn result_count(&self) -> usize {
         self.result_count
+    }
+
+    /// 返回当前 Library 内容类型筛选。
+    pub fn kind_filter(&self) -> Option<ClipKind> {
+        self.kind_filter
+    }
+
+    /// 返回当前 Library 固定状态筛选。
+    pub fn pinned_filter(&self) -> PinnedFilter {
+        self.pinned_filter
     }
 
     /// 返回当前键盘焦点落到的历史条目
@@ -1547,6 +1561,25 @@ impl LibraryRoot {
             .p_2()
             .bg(rgb(color_value(tokens.panel_background)))
             .child(search_value);
+        let filters = div()
+            .id("library-filters-seam")
+            .flex()
+            .gap_2()
+            .child(localizer.text(StringKey::FilterKindLabel))
+            .child(match self.kind_filter {
+                None => localizer.text(StringKey::FilterAll),
+                Some(ClipKind::Text) => localizer.text(StringKey::TextItem),
+                Some(ClipKind::Html) => localizer.text(StringKey::HtmlItem),
+                Some(ClipKind::Image) => localizer.text(StringKey::ImageItem),
+                Some(ClipKind::FileUri) => localizer.text(StringKey::FileItem),
+            })
+            .child(localizer.text(StringKey::FilterPinnedLabel))
+            .child(match self.pinned_filter {
+                PinnedFilter::All => localizer.text(StringKey::FilterAll),
+                PinnedFilter::PinnedOnly => localizer.text(StringKey::FilterPinnedOnly),
+                PinnedFilter::UnpinnedOnly => localizer.text(StringKey::FilterUnpinnedOnly),
+            })
+            .child(localizer.text(StringKey::ResetFilters));
         div()
             .size_full()
             .when(self.visible, |root| {
@@ -1558,6 +1591,7 @@ impl LibraryRoot {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::HistoryList))
                     .child(search)
+                    .child(filters)
                     .child(count_label)
                     .child(if self.clear_all_confirmation_pending {
                         localizer.text(StringKey::ClearAllConfirmation)
@@ -1823,6 +1857,8 @@ impl ResidentRoot {
             library: LibraryRoot {
                 visible: view.library_visible,
                 search_text: view.library.search_text.clone(),
+                kind_filter: view.library.kind_filter,
+                pinned_filter: view.library.pinned_filter,
                 results: view.library.results.clone(),
                 thumbnails,
                 preview_representations,
@@ -2030,6 +2066,41 @@ struct PickerActivationGuard {
     suppress_restore_deactivation: bool,
 }
 
+/// 单次扫描归类失焦保护关心的选择与恢复事件结果
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RestoreEventSummary {
+    /// 本批事件是否包含剪切板写回完成
+    clipboard_written: bool,
+    /// 本批事件是否包含前台窗口恢复失败
+    restore_failed: bool,
+    /// 本批事件是否包含自动粘贴失败
+    paste_failed: bool,
+}
+
+impl RestoreEventSummary {
+    /// 统计本批界面事件中的写回、恢复失败与粘贴失败信号
+    ///
+    /// @param events 待归类的界面事件列表
+    /// @return 单次扫描得到的事件分类结果
+    fn from_events(events: &[UiEvent]) -> Self {
+        let mut summary = Self::default();
+        for event in events {
+            match event {
+                UiEvent::ClipboardWriteCompleted { .. } => summary.clipboard_written = true,
+                UiEvent::Error {
+                    code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
+                } => summary.restore_failed = true,
+                UiEvent::PasteFailed { .. } => summary.paste_failed = true,
+                _ => {}
+            }
+        }
+        summary
+    }
+}
+
 impl PickerActivationGuard {
     /// 标记即将执行可能恢复原前台的选择流程
     fn arm_restore_deactivation(&mut self) {
@@ -2052,23 +2123,12 @@ impl PickerActivationGuard {
         if !may_restore_foreground {
             return;
         }
-        let clipboard_written = events
-            .iter()
-            .any(|event| matches!(event, UiEvent::ClipboardWriteCompleted { .. }));
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
-            )
-        });
-        if !clipboard_written || restore_failed {
+        let summary = RestoreEventSummary::from_events(events);
+        if !summary.clipboard_written || summary.restore_failed {
             self.clear_restore_deactivation();
             return;
         }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        if summary.paste_failed {
             self.arm_restore_deactivation();
         }
     }
@@ -2080,20 +2140,8 @@ impl PickerActivationGuard {
     ///
     /// @param events 挂起恢复完成时产生的最终应用事件
     fn track_pending_restore_resolution(&mut self, events: &[UiEvent]) {
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
-            )
-        });
-        if restore_failed {
-            self.clear_restore_deactivation();
-            return;
-        }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        let summary = RestoreEventSummary::from_events(events);
+        if !summary.restore_failed && summary.paste_failed {
             self.arm_restore_deactivation();
         } else {
             self.clear_restore_deactivation();
@@ -2116,24 +2164,12 @@ impl PickerActivationGuard {
         flow_resolved: bool,
         has_pending_flow: bool,
     ) {
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
-            )
-        });
-        if restore_failed {
+        let summary = RestoreEventSummary::from_events(events);
+        if summary.restore_failed {
             self.clear_restore_deactivation();
-            return;
-        }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        } else if summary.paste_failed {
             self.arm_restore_deactivation();
-            return;
-        }
-        if flow_resolved && !has_pending_flow {
+        } else if flow_resolved && !has_pending_flow {
             self.clear_restore_deactivation();
         }
     }
@@ -4082,6 +4118,56 @@ impl NativeResidentView {
         button
     }
 
+    /// 构造 Library 的筛选切换按钮，并用视觉与无障碍状态表达当前激活项
+    ///
+    /// @param id 按钮稳定标识
+    /// @param label 本地化按钮标签
+    /// @param active 当前筛选项是否激活
+    /// @param pointer 点击后投递的指针输入
+    /// @param tokens 当前主题视觉令牌
+    /// @param cx 当前视图上下文
+    /// @return 绑定了点击行为的筛选按钮
+    fn library_filter_button(
+        &self,
+        id: &'static str,
+        label: String,
+        active: bool,
+        pointer: crate::PointerInput,
+        tokens: VisualTokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let background = if active {
+            tokens.accent
+        } else {
+            tokens.panel_background
+        };
+        let border = if active { tokens.accent } else { tokens.border };
+        div()
+            .id(id)
+            .role(Role::Button)
+            .tab_index(0)
+            .aria_label(label.clone())
+            .aria_toggled(if active {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .border_1()
+            .border_color(rgb(color_value(border)))
+            .bg(rgb(color_value(background)))
+            .text_color(rgb(color_value(tokens.text_primary)))
+            .child(label)
+            .on_click(cx.listener(move |this, event, _window, cx| {
+                if click_activates_control(event) {
+                    this.dispatch_input(ShellInput::Pointer(pointer));
+                    cx.notify();
+                }
+            }))
+    }
+
     /// 构造 Library 的单行历史条目
     ///
     /// 虚拟列表按可视范围逐行调用该构造函数，避免上万条历史一次性全部建树
@@ -4574,6 +4660,94 @@ impl NativeResidentView {
                 .border_1()
                 .border_color(rgb(color_value(tokens.focus_ring)));
         }
+        let kind_filters = [
+            (
+                "library-filter-kind-all",
+                None,
+                localizer.text(StringKey::FilterAll),
+            ),
+            (
+                "library-filter-kind-text",
+                Some(ClipKind::Text),
+                localizer.text(StringKey::TextItem),
+            ),
+            (
+                "library-filter-kind-html",
+                Some(ClipKind::Html),
+                localizer.text(StringKey::HtmlItem),
+            ),
+            (
+                "library-filter-kind-image",
+                Some(ClipKind::Image),
+                localizer.text(StringKey::ImageItem),
+            ),
+            (
+                "library-filter-kind-file",
+                Some(ClipKind::FileUri),
+                localizer.text(StringKey::FileItem),
+            ),
+        ];
+        let pinned_filters = [
+            (
+                "library-filter-pinned-all",
+                PinnedFilter::All,
+                localizer.text(StringKey::FilterAll),
+            ),
+            (
+                "library-filter-pinned-only",
+                PinnedFilter::PinnedOnly,
+                localizer.text(StringKey::FilterPinnedOnly),
+            ),
+            (
+                "library-filter-pinned-unpinned",
+                PinnedFilter::UnpinnedOnly,
+                localizer.text(StringKey::FilterUnpinnedOnly),
+            ),
+        ];
+        let filter_row = div()
+            .id("library-filters")
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_color(rgb(color_value(tokens.text_secondary)))
+                    .child(localizer.text(StringKey::FilterKindLabel)),
+            )
+            .children(kind_filters.into_iter().map(|(id, kind, label)| {
+                self.library_filter_button(
+                    id,
+                    label.to_owned(),
+                    library.kind_filter == kind,
+                    crate::PointerInput::SetLibraryKindFilter(kind),
+                    tokens,
+                    cx,
+                )
+            }))
+            .child(
+                div()
+                    .text_color(rgb(color_value(tokens.text_secondary)))
+                    .child(localizer.text(StringKey::FilterPinnedLabel)),
+            )
+            .children(pinned_filters.into_iter().map(|(id, filter, label)| {
+                self.library_filter_button(
+                    id,
+                    label.to_owned(),
+                    library.pinned_filter == filter,
+                    crate::PointerInput::SetLibraryPinnedFilter(filter),
+                    tokens,
+                    cx,
+                )
+            }))
+            .child(self.library_pointer_button(
+                "library-reset-filters".into(),
+                localizer.text(StringKey::ResetFilters).into(),
+                crate::PointerInput::ResetLibraryFilters,
+                false,
+                None,
+                cx,
+            ));
         let selected_count = format!(
             "{}: {}",
             localizer.text(StringKey::SelectedCount),
@@ -4759,6 +4933,7 @@ impl NativeResidentView {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::HistoryList))
                     .child(search)
+                    .child(filter_row)
                     .child(count_label)
                     .child(selected_count)
                     .children(undo_delete)
@@ -6077,6 +6252,26 @@ mod tests {
             failed_guard.route_activation_change(false, true, false),
             WindowDeactivationRoute::CloseQuickPicker
         );
+
+        let mut restore_and_paste_failed_guard = PickerActivationGuard::default();
+        restore_and_paste_failed_guard.arm_restore_deactivation();
+        restore_and_paste_failed_guard.track_projection_outcome_events(
+            &[
+                UiEvent::Error {
+                    code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
+                },
+                UiEvent::PasteFailed {
+                    id: 1,
+                    reason: clipboard_domain::PasteFailureReason::ForegroundRestoreFailed,
+                },
+            ],
+            false,
+            true,
+        );
+        assert_eq!(
+            restore_and_paste_failed_guard.route_activation_change(false, true, false),
+            WindowDeactivationRoute::CloseQuickPicker
+        );
     }
 
     /// 验证可激活控件只响应标准指针点击，并把键盘点击留给根节点统一处理
@@ -7259,6 +7454,36 @@ mod tests {
         assert!(!unavailable.quick_picker.delete_undo_available);
         assert!(!unavailable.library.delete_undo_available);
         assert_eq!(unavailable.library.delete_undo_count, 0);
+    }
+
+    /// 验证 Library 筛选状态完整传播到 LibraryRoot 视图快照
+    #[test]
+    fn library_root_propagates_kind_and_pinned_filters() {
+        let records = clipboard_domain::fixtures::generate_records(4);
+        let service = ApplicationService::new(
+            FakeHistory::with_records(records),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(ClipKind::Html),
+        )));
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryPinnedFilter(
+            PinnedFilter::PinnedOnly,
+        )));
+
+        let root = ResidentRoot::from_shell(&shell);
+        assert_eq!(root.library.kind_filter(), Some(ClipKind::Html));
+        assert_eq!(root.library.pinned_filter(), PinnedFilter::PinnedOnly);
+
+        shell.handle_input(ShellInput::Pointer(PointerInput::ResetLibraryFilters));
+        let reset = ResidentRoot::from_shell(&shell);
+        assert_eq!(reset.library.kind_filter(), None);
+        assert_eq!(reset.library.pinned_filter(), PinnedFilter::All);
     }
 
     /// 验证窗口激活守卫只关闭真实失焦且未锁定的可见 Quick Picker
