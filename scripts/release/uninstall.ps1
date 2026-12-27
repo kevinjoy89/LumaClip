@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$InstallDir,
     [switch]$PurgeData
@@ -280,8 +280,7 @@ try {
             $knownFiles = @(
                 'bin/lumaclip-native.exe',
                 'README.md',
-                'LICENSE-MIT',
-                'LICENSE-APACHE',
+                'LICENSE',
                 'docs/release.md',
                 'docs/platform-capabilities.md',
                 'docs/performance-benchmark.md',
