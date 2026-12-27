@@ -193,6 +193,27 @@ fn paste_failure_refreshes_order_status_and_requests_host_wake() {
     assert!(!runtime.take_host_wake_request());
 }
 
+/// 自动粘贴失败时必须保持 Quick Picker 打开且保留原有的锁定状态
+#[test]
+fn auto_paste_failure_preserves_quick_picker_lock() {
+    let mut runtime = failing_runtime();
+    runtime.dispatch(ResidentEvent::Tray(TrayCommand::OpenHistory));
+    runtime.dispatch(ResidentEvent::Input(ShellInput::ToggleQuickPickerLock));
+    assert!(runtime.view().ui.picker.is_locked());
+
+    runtime.dispatch(ResidentEvent::Input(ShellInput::Key(KeyInput::ArrowDown)));
+    let events = runtime.dispatch(ResidentEvent::Input(ShellInput::Key(KeyInput::Enter)));
+
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, UiEvent::PasteFailed { .. })));
+    assert!(runtime.view().quick_picker_visible);
+    assert!(runtime.view().ui.picker.is_locked());
+    // 失败后仍锁定，失焦不得自动隐藏
+    runtime.dispatch(ResidentEvent::Input(ShellInput::WindowDeactivated));
+    assert!(runtime.view().quick_picker_visible);
+}
+
 /// 自动粘贴失败后 Esc 仍能关闭保留的 Quick Picker 且不会请求窗口唤醒
 #[test]
 fn escape_closes_picker_kept_visible_by_paste_failure() {

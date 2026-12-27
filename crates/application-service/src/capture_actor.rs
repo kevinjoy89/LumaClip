@@ -2457,7 +2457,7 @@ mod tests {
         ClipboardRepresentations, DeletedHistorySnapshot, ThumbnailCache,
     };
     use clipboard_domain::{
-        ClipKind, ClipRecord, PasteMode, SearchQuery, SensitiveState, SourceApp,
+        ClipKind, ClipRecord, PasteMode, PinnedFilter, SearchQuery, SensitiveState, SourceApp,
     };
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
@@ -2748,7 +2748,8 @@ mod tests {
             text: text.to_owned(),
             offset: 0,
             limit: 20,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         }
     }
 

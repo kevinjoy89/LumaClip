@@ -33,7 +33,7 @@ pub use ui::{
     StringKey, ThemeMode, UiState, VisualTokens,
 };
 
-use clipboard_domain::{PasteMode, SearchQuery, UiCommand, UiEvent};
+use clipboard_domain::{ClipKind, PasteMode, PinnedFilter, SearchQuery, UiCommand, UiEvent};
 use lumaclip_application::settings::{Locale as SettingsLocale, ThemeMode as SettingsThemeMode};
 use lumaclip_application::CapabilitiesPort;
 use lumaclip_application::{
@@ -88,21 +88,40 @@ const MAX_DISPATCH_PENDING_BYTES_PER_TICK: usize = 4 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 const MAC_CAPABILITIES_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 构造包含固定条目的检索命令
+/// 构造指定过滤条件的检索命令
 ///
-/// 快速选择器、Library 与刷新路径共用该构造，避免各调用点漏掉固定条目开关
+/// @param text 检索文本
+/// @param offset 分页偏移
+/// @param limit 单页上限
+/// @param kind 可选内容类型筛选
+/// @param pinned_filter 固定状态筛选
+/// @return 检索命令
+fn search_command_with_filters(
+    text: impl Into<String>,
+    offset: u32,
+    limit: u32,
+    kind: Option<ClipKind>,
+    pinned_filter: PinnedFilter,
+) -> UiCommand {
+    UiCommand::Search(SearchQuery {
+        text: text.into(),
+        offset,
+        limit,
+        kind,
+        pinned_filter,
+    })
+}
+
+/// 构造包含固定条目的默认检索命令
+///
+/// 快速选择器与默认刷新路径共用该构造，保持类型与固定状态不过滤
 ///
 /// @param text 检索文本
 /// @param offset 分页偏移
 /// @param limit 单页上限
 /// @return 检索命令
 fn search_command(text: impl Into<String>, offset: u32, limit: u32) -> UiCommand {
-    UiCommand::Search(SearchQuery {
-        text: text.into(),
-        offset,
-        limit,
-        include_pinned: true,
-    })
+    search_command_with_filters(text, offset, limit, None, PinnedFilter::All)
 }
 
 /// 将界面主题模式转换为应用设置主题模式
@@ -2210,16 +2229,27 @@ impl GpuiResidentShell {
             .invalidate_suppressed_writeback_for_event_revision(sequence, revision);
     }
 
+    /// 构造当前 Library 搜索与筛选条件的检索命令
+    fn library_search_command(&self) -> UiCommand {
+        search_command_with_filters(
+            self.view.library.search_text.clone(),
+            0,
+            u32::MAX,
+            self.view.library.kind_filter,
+            self.view.library.pinned_filter,
+        )
+    }
+
     /// 在采集或保留清理改变历史后刷新当前页面，避免界面残留已删除的旧条目
     fn refresh_current_search(&mut self) {
-        let (text, limit) = if self.view.library_visible {
-            (self.view.library.search_text.clone(), u32::MAX)
+        let command = if self.view.library_visible {
+            self.library_search_command()
         } else {
             // 保留选择器已加载的窗口大小，避免后台采集把已翻过的结果页缩回首页
             let loaded = self.view.ui.picker.results.len().max(100) as u32;
-            (self.view.ui.picker.search_text.clone(), loaded)
+            search_command(self.view.ui.picker.search_text.clone(), 0, loaded)
         };
-        let events = self.service.handle(search_command(text, 0, limit));
+        let events = self.service.handle(command);
         self.apply_events(&events);
     }
 
@@ -2367,12 +2397,12 @@ impl GpuiResidentShell {
                 }
                 self.view.ui.set_search_text(text.clone());
                 self.view.library.set_search_text(text.clone());
-                let limit = if self.view.library_visible {
-                    u32::MAX
+                let command = if self.view.library_visible {
+                    self.library_search_command()
                 } else {
-                    100
+                    search_command(text, 0, 100)
                 };
-                let events = self.service.handle(search_command(text, 0, limit));
+                let events = self.service.handle(command);
                 self.apply_events(&events);
                 events
             }
@@ -2720,6 +2750,28 @@ impl GpuiResidentShell {
                     self.apply_events(&events);
                     return events;
                 }
+                PointerInput::SetLibraryKindFilter(kind) => {
+                    self.view.library.set_kind_filter(kind);
+                    let events = self.service.handle(self.library_search_command());
+                    self.apply_events(&events);
+                    self.reconcile_library_focus();
+                    return events;
+                }
+                PointerInput::SetLibraryPinnedFilter(filter) => {
+                    self.view.library.set_pinned_filter(filter);
+                    let events = self.service.handle(self.library_search_command());
+                    self.apply_events(&events);
+                    self.reconcile_library_focus();
+                    return events;
+                }
+                PointerInput::ResetLibraryFilters => {
+                    self.view.library.reset_filters();
+                    self.view.ui.set_search_text(String::new());
+                    let events = self.service.handle(self.library_search_command());
+                    self.apply_events(&events);
+                    self.reconcile_library_focus();
+                    return events;
+                }
                 PointerInput::CloseClicked => {
                     let events = self.cancel_clear_all_confirmation();
                     self.service.cancel_pending_foreground_restore();
@@ -2986,11 +3038,7 @@ impl GpuiResidentShell {
                 self.view.ui.set_picker_locked(false);
                 self.view.ui.reset_library_focus();
                 self.view.library.clear_selection();
-                events.extend(self.service.handle(search_command(
-                    self.view.library.search_text.clone(),
-                    0,
-                    u32::MAX,
-                )));
+                events.extend(self.service.handle(self.library_search_command()));
                 self.apply_events(&events);
                 self.refresh_capabilities();
                 events
@@ -3125,9 +3173,13 @@ impl GpuiResidentShell {
             if let UiEvent::SearchPage(page) = event {
                 self.view.quick_picker_empty = page.items.is_empty();
                 // 无过滤且结果页已覆盖全部历史时，可以安全移除已清理条目的缩略图映射
-                if self.view.ui.picker.search_text.is_empty()
-                    && page.total as usize <= page.items.len()
-                {
+                let unfiltered = if self.view.library_visible {
+                    self.view.library.search_text.is_empty()
+                        && !self.view.library.has_active_filters()
+                } else {
+                    self.view.ui.picker.search_text.is_empty()
+                };
+                if unfiltered && page.total as usize <= page.items.len() {
                     let live_ids = page
                         .items
                         .iter()
@@ -6458,6 +6510,149 @@ mod tests {
                 "全局快捷键暂时不可用（unknown_error），其他功能仍可使用"
             ),
             "Global shortcuts are temporarily unavailable (unknown_error). Other features remain available"
+        );
+    }
+
+    /// 验证 Library 内容类型与固定筛选在会话内跨切页与开关窗保留，重启重置且不影响 Quick Picker
+    #[test]
+    fn library_filters_combine_with_search_persist_in_session_and_reset_on_restart() {
+        let mut text_item = test_ui_record(1, "alpha text");
+        text_item.kind = ClipKind::Text;
+        let mut html_pinned = test_ui_record(2, "alpha html");
+        html_pinned.kind = ClipKind::Html;
+        html_pinned.pinned = true;
+        let mut html_unpinned = test_ui_record(3, "beta html");
+        html_unpinned.kind = ClipKind::Html;
+        let mut image_pinned = test_ui_record(4, "image");
+        image_pinned.kind = ClipKind::Image;
+        image_pinned.pinned = true;
+
+        let service = ApplicationService::new(
+            FakeHistory::with_records([
+                text_item.clone(),
+                html_pinned.clone(),
+                html_unpinned.clone(),
+                image_pinned.clone(),
+            ]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        assert_eq!(shell.view().library.results.len(), 4);
+
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(ClipKind::Html),
+        )));
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryPinnedFilter(
+            PinnedFilter::PinnedOnly,
+        )));
+        assert_eq!(shell.view().library.kind_filter, Some(ClipKind::Html));
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![2]);
+
+        shell.handle_input(ShellInput::TextInput("alpha".into()));
+        assert_eq!(shell.view().library.search_text, "alpha");
+
+        // 切换到 Settings 与 Quick Picker 不得影响 Quick Picker 查询，也不得清空 Library 筛选
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::OpenHistory);
+        assert_eq!(shell.ui_state().picker.results.len(), 4);
+        assert_eq!(shell.view().library.kind_filter, Some(ClipKind::Html));
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert_eq!(shell.view().library.search_text, "alpha");
+
+        // 关闭并重开 Library 后会话内筛选与搜索词仍保留
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::CloseClicked));
+        assert!(!shell.view().library_visible);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        assert_eq!(shell.view().library.kind_filter, Some(ClipKind::Html));
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert_eq!(shell.view().library.search_text, "alpha");
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![2]);
+
+        // 一键重置清空搜索文本与全部筛选并恢复全量结果
+        shell.handle_input(ShellInput::Pointer(PointerInput::ResetLibraryFilters));
+        assert_eq!(shell.view().library.search_text, "");
+        assert_eq!(shell.view().library.kind_filter, None);
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::All);
+        assert_eq!(shell.view().library.results.len(), 4);
+
+        // 模拟应用重启：新建壳实例必须回到默认无筛选状态（不落盘）
+        let restarted = GpuiResidentShell::new(ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        ));
+        assert_eq!(restarted.view().library.search_text, "");
+        assert_eq!(restarted.view().library.kind_filter, None);
+        assert_eq!(restarted.view().library.pinned_filter, PinnedFilter::All);
+    }
+
+    /// 验证删除撤销在 10 秒窗口内可跨关闭与重开窗口保留并成功恢复
+    #[test]
+    fn delete_undo_survives_window_close_and_reopen_within_window() {
+        let first = test_ui_record(1, "undo across reopen");
+        let second = test_ui_record(2, "remaining");
+        let service = ApplicationService::new(
+            FakeHistory::with_records([first.clone(), second]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::DeleteResult { index: 0 }));
+        assert!(shell.ui_state().picker.delete_undo_available);
+
+        // 关闭并重新打开 Library，删除撤销槽仍可用
+        shell.handle_input(ShellInput::Pointer(PointerInput::CloseClicked));
+        assert!(!shell.view().library_visible);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        assert!(shell.ui_state().picker.delete_undo_available);
+
+        let restored = shell.handle_input(ShellInput::Pointer(PointerInput::UndoDelete));
+        assert_eq!(
+            restored,
+            vec![
+                UiEvent::ClipboardRestored(first),
+                UiEvent::DeleteUndoCompleted { count: 1 },
+            ]
+        );
+        assert!(!shell.ui_state().picker.delete_undo_available);
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![1, 2]);
+    }
+
+    /// 验证 Library 启用筛选时不会误删被筛选隐藏条目的缩略图映射
+    #[test]
+    fn library_filtered_search_does_not_prune_unmatched_thumbnail_keys() {
+        let mut image_record = test_ui_record(1, "img");
+        image_record.kind = ClipKind::Image;
+        let text_record = test_ui_record(2, "txt");
+        let cache = ThumbnailCache::new();
+        let service = ApplicationService::new(
+            FakeHistory::with_records([image_record, text_record]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service).with_thumbnail_cache(cache);
+        shell.thumbnail_keys.insert(1, "thumb-image-1".to_owned());
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(ClipKind::Text),
+        )));
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![2]);
+        assert_eq!(
+            shell.thumbnail_keys.get(&1).map(String::as_str),
+            Some("thumb-image-1")
         );
     }
 

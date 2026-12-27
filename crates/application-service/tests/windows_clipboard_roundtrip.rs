@@ -12,7 +12,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use clipboard_domain::{PasteMode, SearchQuery, SensitiveState, UiCommand, UiEvent};
+use clipboard_domain::{PasteMode, PinnedFilter, SearchQuery, SensitiveState, UiCommand, UiEvent};
 use lumaclip_application::fakes::{FakeAutoPaste, FakeForeground};
 use lumaclip_application::history::PersistentHistory;
 use lumaclip_application::windows::native::WindowsCommandClipboard;
@@ -341,7 +341,8 @@ fn marker_search_query(marker_token: &str) -> SearchQuery {
         text: marker_token.to_owned(),
         offset: 0,
         limit: 10,
-        include_pinned: true,
+        kind: None,
+        pinned_filter: PinnedFilter::All,
     }
 }
 

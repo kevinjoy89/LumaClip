@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
 use clipboard_domain::{
-    ClipKind, ClipRecord, PasteMode, SearchPage, SearchQuery, SensitiveState, SourceApp, UiCommand,
-    UiEvent,
+    ClipKind, ClipRecord, PasteMode, PinnedFilter, SearchPage, SearchQuery, SensitiveState,
+    SourceApp, UiCommand, UiEvent,
 };
 use history_core::HistoryCore;
 use settings::{AppSettings, Locale, SettingsDegradation, SettingsStore, ThemeMode};
@@ -2563,7 +2563,8 @@ pub trait HistoryPort: Send {
             text: String::new(),
             offset: 0,
             limit: u32::MAX,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         })?;
         let ids = page
             .items
@@ -6424,7 +6425,13 @@ pub mod fakes {
             if let Some(page) = &self.page {
                 return Ok(page.clone());
             }
-            let mut records = self.records.clone();
+            let mut records = self
+                .records
+                .iter()
+                .filter(|record| query.kind.is_none_or(|kind| record.kind == kind))
+                .filter(|record| query.pinned_filter.matches(record.pinned))
+                .cloned()
+                .collect::<Vec<_>>();
             records.sort_by_key(|record| std::cmp::Reverse(activity_time(record)));
             let start = query.offset as usize;
             let end = (start + query.limit as usize).min(records.len());
@@ -8007,7 +8014,8 @@ mod tests {
             text: "hel".into(),
             offset: 0,
             limit: 10,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         }));
 
         assert_eq!(
@@ -8956,7 +8964,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap()
             .items
@@ -8999,7 +9008,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap()
             .items
@@ -9055,7 +9065,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(page.items.len(), 1);
@@ -11009,7 +11020,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap()
             .items
@@ -11538,7 +11550,8 @@ mod tests {
                 text: "x".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: false,
+                kind: None,
+                pinned_filter: PinnedFilter::UnpinnedOnly,
             })),
             vec![UiEvent::Error {
                 code: "history_unavailable".into(),
@@ -11805,7 +11818,8 @@ mod tests {
                     text: String::new(),
                     offset: 0,
                     limit: 10,
-                    include_pinned: true,
+                    kind: None,
+                    pinned_filter: PinnedFilter::All,
                 })
                 .unwrap()
                 .items;
@@ -11916,7 +11930,8 @@ mod tests {
                     text: String::new(),
                     offset: 0,
                     limit: 10,
-                    include_pinned: true,
+                    kind: None,
+                    pinned_filter: PinnedFilter::All,
                 })
                 .unwrap()
                 .items;
@@ -12045,7 +12060,8 @@ mod tests {
                     text: String::new(),
                     offset: 0,
                     limit: 10,
-                    include_pinned: true,
+                    kind: None,
+                    pinned_filter: PinnedFilter::All,
                 })
                 .unwrap()
                 .total,
@@ -12153,7 +12169,8 @@ mod tests {
                 text: "password".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(page.total, 0);
@@ -12279,7 +12296,8 @@ mod tests {
                 text: String::new(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap()
             .items
@@ -12715,7 +12733,8 @@ mod tests {
                 text: "chrome".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(page.total, 1);
@@ -13092,7 +13111,8 @@ mod tests {
                 text: "terminal".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(page.total, 1);
@@ -13139,7 +13159,8 @@ mod tests {
                 text: "Safe RTF preview".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(page.total, 1);
@@ -13153,7 +13174,8 @@ mod tests {
                 text: "Safe RTF preview".into(),
                 offset: 0,
                 limit: 10,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             })
             .unwrap();
         assert_eq!(page.total, 1);
@@ -14125,6 +14147,91 @@ mod tests {
             vec![UiEvent::DeleteUndoUnavailable]
         );
         assert!(service.history_service().get(41).unwrap().is_none());
+    }
+
+    /// 明确锁定删除撤销窗口为 10 秒，且清空全部会立即作废撤销槽
+    #[test]
+    fn delete_undo_window_is_ten_seconds_and_clear_all_invalidates_slot() {
+        assert_eq!(DELETE_UNDO_WINDOW, Duration::from_secs(10));
+
+        // 清空全部（ConfirmClearAll）也会立即作废单条删除后的撤销槽
+        let mut clear_all = ApplicationService::new(
+            FakeHistory::with_records([test_record(10), test_record(11)]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        clear_all.handle(UiCommand::TogglePinned { id: 11 });
+        clear_all.handle(UiCommand::Delete { id: 10 });
+        assert_eq!(
+            clear_all.handle(UiCommand::ClearAll),
+            vec![UiEvent::ClearAllConfirmationRequired]
+        );
+        assert_eq!(
+            clear_all.handle(UiCommand::ConfirmClearAll),
+            vec![
+                UiEvent::ClipboardDeleted { id: 11 },
+                UiEvent::DeleteUndoUnavailable,
+            ]
+        );
+        assert_eq!(
+            clear_all.handle(UiCommand::UndoDelete),
+            vec![UiEvent::DeleteUndoUnavailable]
+        );
+        assert!(clear_all.history_service().get(10).unwrap().is_none());
+        assert!(clear_all.history_service().get(11).unwrap().is_none());
+    }
+
+    /// 验证 ApplicationService 搜索命令转发类型与固定状态筛选
+    #[test]
+    fn service_search_command_filters_by_kind_and_pinned_state() {
+        let mut html_pinned = test_record(1);
+        html_pinned.kind = ClipKind::Html;
+        html_pinned.pinned = true;
+        let mut html_unpinned = test_record(2);
+        html_unpinned.kind = ClipKind::Html;
+        let mut text_pinned = test_record(3);
+        text_pinned.pinned = true;
+        let mut service = ApplicationService::new(
+            FakeHistory::with_records([html_pinned.clone(), html_unpinned.clone(), text_pinned]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+
+        let events = service.handle(UiCommand::Search(SearchQuery {
+            text: String::new(),
+            offset: 0,
+            limit: 10,
+            kind: Some(ClipKind::Html),
+            pinned_filter: PinnedFilter::PinnedOnly,
+        }));
+        assert_eq!(
+            events,
+            vec![UiEvent::SearchPage(SearchPage {
+                items: vec![html_pinned],
+                total: 1,
+                next_offset: None,
+            })]
+        );
+
+        let events = service.handle(UiCommand::Search(SearchQuery {
+            text: String::new(),
+            offset: 0,
+            limit: 10,
+            kind: Some(ClipKind::Html),
+            pinned_filter: PinnedFilter::UnpinnedOnly,
+        }));
+        assert_eq!(
+            events,
+            vec![UiEvent::SearchPage(SearchPage {
+                items: vec![html_unpinned],
+                total: 1,
+                next_offset: None,
+            })]
+        );
     }
 
     /// 创建测试用的普通文本条目

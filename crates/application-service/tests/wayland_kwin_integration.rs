@@ -8,7 +8,9 @@
 //! @author LumaClip Contributors
 //! @since 2026-12-26
 
-use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SearchQuery, SensitiveState};
+use clipboard_domain::{
+    ClipKind, ClipRecord, PasteMode, PinnedFilter, SearchQuery, SensitiveState,
+};
 use lumaclip_application::fakes::{FakeAutoPaste, FakeClipboard, FakeForeground};
 use lumaclip_application::history::PersistentHistory;
 use lumaclip_application::wayland::native::WaylandCommandClipboard;
@@ -612,7 +614,8 @@ fn kwin_virtual_data_control_roundtrip() {
             text: secret_text.clone(),
             offset: 0,
             limit: 10,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         })
         .expect("搜索临时持久历史失败");
     assert_eq!(page.total, 0, "敏感提示内容不应进入持久历史");

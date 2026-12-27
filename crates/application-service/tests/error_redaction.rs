@@ -5,7 +5,7 @@
 //! @author LumaClip Contributors
 //! @since 2026-12-26
 
-use clipboard_domain::{SearchQuery, UiCommand, UiEvent};
+use clipboard_domain::{PinnedFilter, SearchQuery, UiCommand, UiEvent};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeDiagnostics, FakeForeground, FakeHistory,
     FakeNotifications, FakeThumbnail,
@@ -94,7 +94,8 @@ fn port_error_diagnostics_keep_only_stable_code_and_fixed_message() {
         text: String::new(),
         offset: 0,
         limit: 10,
-        include_pinned: true,
+        kind: None,
+        pinned_filter: PinnedFilter::All,
     }));
 
     let recorded = diagnostic_events.lock().expect("诊断记录锁不应中毒");
