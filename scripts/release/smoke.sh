@@ -4,9 +4,14 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 archive="${1:-}"
 expected_os="${2:-$(uname -s | tr '[:upper:]' '[:lower:]')}"
+paired_app_archive="${3:-}"
 stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/lumaclip-smoke.XXXXXX")"
+smoke_mount_dir=""
 
 cleanup() {
+  if [[ -n "$smoke_mount_dir" && -d "$smoke_mount_dir" ]]; then
+    hdiutil detach "$smoke_mount_dir" -quiet 2>/dev/null || hdiutil detach "$smoke_mount_dir" -force -quiet 2>/dev/null || true
+  fi
   rm -rf "$stage_dir"
 }
 trap cleanup EXIT
@@ -17,7 +22,7 @@ trap cleanup EXIT
 #  * @return 不返回
 #  */
 usage() {
-  echo "用法：scripts/release/smoke.sh [tar.gz] [linux|darwin|macos]" >&2
+  echo "用法：scripts/release/smoke.sh [tar.gz|dmg] [linux|darwin|macos] [app.tar.gz]" >&2
   exit 2
 }
 
@@ -1426,6 +1431,191 @@ verify_rejects_legacy_license_files() {
     fi
   done
 }
+
+# /**
+#  * 构建最小的 macOS LumaClip.app、.dmg 与 -app.tar.gz 测试夹具
+#  *
+#  * @return 输出 dmg 与 app_archive 路径（以换行分隔）
+#  */
+create_macos_fixtures() {
+  local repo_root
+  repo_root="$(cd "$script_dir/../.." && pwd)"
+  local fixture_root="$stage_dir/macos-fixture"
+  local fixture_app="$fixture_root/LumaClip.app"
+  local dmg_stage="$stage_dir/macos-dmg-stage"
+  local fixture_dmg="$stage_dir/lumaclip-0.1.0-darwin-fixture.dmg"
+  local fixture_app_archive="$stage_dir/lumaclip-0.1.0-darwin-fixture-app.tar.gz"
+
+  mkdir -p "$fixture_app/Contents/MacOS" "$fixture_app/Contents/Resources"
+  cat > "$fixture_app/Contents/MacOS/lumaclip-native" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" || "${1:-}" == "-V" ]]; then
+  echo "lumaclip-native 0.1.0"
+  exit 0
+fi
+exit 0
+EOF
+  cat > "$fixture_app/Contents/MacOS/lumaclip-macos-pasteboard-helper" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  chmod +x "$fixture_app/Contents/MacOS/lumaclip-native" \
+    "$fixture_app/Contents/MacOS/lumaclip-macos-pasteboard-helper"
+  bash "$repo_root/packaging/macos/generate-icon.sh" "$fixture_app/Contents/Resources/AppIcon.icns"
+  sed "s/@VERSION@/0.1.0/g" "$repo_root/packaging/macos/Info.plist.in" > "$fixture_app/Contents/Info.plist"
+  codesign --force --deep --sign - "$fixture_app" >/dev/null 2>&1
+
+  tar -C "$fixture_root" -czf "$fixture_app_archive" LumaClip.app
+  write_checksum "$fixture_app_archive"
+
+  mkdir -p "$dmg_stage"
+  ditto "$fixture_app" "$dmg_stage/LumaClip.app"
+  ln -s /Applications "$dmg_stage/Applications"
+  cp "$repo_root/LICENSE" "$repo_root/README.md" "$dmg_stage/"
+  hdiutil create -volname "LumaClip" -srcfolder "$dmg_stage" -ov -format UDZO "$fixture_dmg" >/dev/null
+  write_checksum "$fixture_dmg"
+
+  printf '%s\n%s\n' "$fixture_dmg" "$fixture_app_archive"
+}
+
+# /**
+#  * 执行 macOS .dmg 与 -app.tar.gz 校验、负例拒绝、挂载复制与启动冒烟
+#  *
+#  * @param dmg_path .dmg 分发包路径
+#  * @param app_archive_path 配对的 -app.tar.gz 更新包路径
+#  * @return 全部断言通过时返回零
+#  */
+run_macos_smoke() {
+  local dmg_path="$1"
+  local app_archive_path="$2"
+  local verify_error bad_dir bad_archive dmg_version app_version
+  local copied_app="$stage_dir/Applications/LumaClip.app"
+  local extracted_dir="$stage_dir/macos-extracted"
+  local legacy_file
+
+  [[ -f "$dmg_path" ]] || { echo "找不到 macOS DMG：$dmg_path" >&2; return 1; }
+  [[ -f "$app_archive_path" ]] || { echo "找不到 macOS 更新归档：$app_archive_path" >&2; return 1; }
+
+  # 1. 正向校验双方产物
+  bash "$script_dir/verify.sh" "$dmg_path" darwin
+  bash "$script_dir/verify.sh" "$app_archive_path" darwin
+
+  # 2. 拒绝旧式便携 CLI .tar.gz
+  bad_archive="$stage_dir/lumaclip-0.1.0-darwin-cli.tar.gz"
+  bad_dir="$stage_dir/macos-cli-bad"
+  mkdir -p "$bad_dir"
+  printf 'legacy\n' > "$bad_dir/README.md"
+  tar -C "$bad_dir" -czf "$bad_archive" .
+  write_checksum "$bad_archive"
+  if verify_error="$(bash "$script_dir/verify.sh" "$bad_archive" darwin 2>&1)"; then
+    echo "verify.sh 不应接受 macOS 旧式便携 CLI .tar.gz" >&2
+    return 1
+  fi
+
+  # 3. 拒绝损坏的 SHA256
+  bad_archive="$stage_dir/bad-checksum-app.tar.gz"
+  cp "$app_archive_path" "$bad_archive"
+  printf '%064d  %s\n' 0 "$(basename "$bad_archive")" > "$bad_archive.sha256"
+  if verify_error="$(bash "$script_dir/verify.sh" "$bad_archive" darwin 2>&1)"; then
+    echo "verify.sh 接受了 SHA256 不匹配的 macOS 更新归档" >&2
+    return 1
+  fi
+
+  # 4. 拒绝残余旧许可文件
+  for legacy_file in LICENSE-APACHE LICENSE-MIT; do
+    bad_dir="$stage_dir/macos-legacy-$legacy_file"
+    bad_archive="$stage_dir/macos-legacy-$legacy_file-app.tar.gz"
+    mkdir -p "$bad_dir"
+    tar -xzf "$app_archive_path" -C "$bad_dir"
+    printf 'residual legacy license\n' > "$bad_dir/$legacy_file"
+    tar -C "$bad_dir" -czf "$bad_archive" .
+    write_checksum "$bad_archive"
+    if verify_error="$(bash "$script_dir/verify.sh" "$bad_archive" darwin 2>&1)"; then
+      echo "verify.sh 接受了包含旧许可文件 $legacy_file 的 macOS 更新归档" >&2
+      return 1
+    fi
+    if ! grep -Fq "旧许可文件 $legacy_file" <<<"$verify_error"; then
+      echo "verify.sh 不是因旧许可文件 $legacy_file 拒绝：$verify_error" >&2
+      return 1
+    fi
+  done
+
+  # 5. 拒绝缺少 helper 的 LumaClip.app
+  bad_dir="$stage_dir/macos-no-helper"
+  bad_archive="$stage_dir/macos-no-helper-app.tar.gz"
+  mkdir -p "$bad_dir"
+  tar -xzf "$app_archive_path" -C "$bad_dir"
+  rm -f "$bad_dir/LumaClip.app/Contents/MacOS/lumaclip-macos-pasteboard-helper"
+  codesign --force --deep --sign - "$bad_dir/LumaClip.app" >/dev/null 2>&1
+  tar -C "$bad_dir" -czf "$bad_archive" LumaClip.app
+  write_checksum "$bad_archive"
+  if verify_error="$(bash "$script_dir/verify.sh" "$bad_archive" darwin 2>&1)"; then
+    echo "verify.sh 接受了缺少 helper 的 LumaClip.app" >&2
+    return 1
+  fi
+
+  # 6. 拒绝 LSUIElement != true 的 LumaClip.app
+  bad_dir="$stage_dir/macos-lsui-false"
+  bad_archive="$stage_dir/macos-lsui-false-app.tar.gz"
+  mkdir -p "$bad_dir"
+  tar -xzf "$app_archive_path" -C "$bad_dir"
+  plutil -replace LSUIElement -bool false "$bad_dir/LumaClip.app/Contents/Info.plist"
+  codesign --force --deep --sign - "$bad_dir/LumaClip.app" >/dev/null 2>&1
+  tar -C "$bad_dir" -czf "$bad_archive" LumaClip.app
+  write_checksum "$bad_archive"
+  if verify_error="$(bash "$script_dir/verify.sh" "$bad_archive" darwin 2>&1)"; then
+    echo "verify.sh 接受了 LSUIElement=false 的 LumaClip.app" >&2
+    return 1
+  fi
+
+  # 7. 模拟从 DMG 拖入 Applications、卸载 DMG、验签并启动版本检查
+  mkdir -p "$(dirname "$copied_app")"
+  smoke_mount_dir="$stage_dir/macos-dmg-mount"
+  mkdir -p "$smoke_mount_dir"
+  hdiutil attach -nobrowse -readonly -mountpoint "$smoke_mount_dir" "$dmg_path" >/dev/null
+  ditto "$smoke_mount_dir/LumaClip.app" "$copied_app"
+  hdiutil detach "$smoke_mount_dir" -quiet 2>/dev/null || hdiutil detach "$smoke_mount_dir" -force -quiet
+  smoke_mount_dir=""
+
+  codesign --verify --deep --strict "$copied_app" >/dev/null
+  [[ -x "$copied_app/Contents/MacOS/lumaclip-macos-pasteboard-helper" ]] || {
+    echo "从 DMG 复制后的 LumaClip.app 缺少可执行 helper" >&2
+    return 1
+  }
+  dmg_version="$("$copied_app/Contents/MacOS/lumaclip-native" --version)"
+  [[ "$dmg_version" == lumaclip-native\ * ]] || {
+    echo "从 DMG 复制后的版本输出不符合约定：$dmg_version" >&2
+    return 1
+  }
+  rm -rf "$copied_app"
+
+  # 8. 解压 -app.tar.gz 并核对签名及与 DMG 版本一致
+  mkdir -p "$extracted_dir"
+  tar -xzf "$app_archive_path" -C "$extracted_dir"
+  codesign --verify --deep --strict "$extracted_dir/LumaClip.app" >/dev/null
+  [[ -x "$extracted_dir/LumaClip.app/Contents/MacOS/lumaclip-macos-pasteboard-helper" ]] || {
+    echo "更新归档中的 LumaClip.app 缺少可执行 helper" >&2
+    return 1
+  }
+  app_version="$("$extracted_dir/LumaClip.app/Contents/MacOS/lumaclip-native" --version)"
+  [[ "$app_version" == "$dmg_version" ]] || {
+    echo "DMG ($dmg_version) 与 -app.tar.gz ($app_version) 版本不一致" >&2
+    return 1
+  }
+  echo "macOS DMG 与更新归档冒烟通过：$dmg_path ($dmg_version)"
+}
+
+if [[ "$expected_os" == "darwin" || "$expected_os" == "macos" ]]; then
+  if [[ -z "$archive" ]]; then
+    macos_fixture_output="$(create_macos_fixtures)"
+    archive="$(printf '%s\n' "$macos_fixture_output" | sed -n '1p')"
+    paired_app_archive="$(printf '%s\n' "$macos_fixture_output" | sed -n '2p')"
+  elif [[ -z "$paired_app_archive" && "$archive" == *.dmg ]]; then
+    paired_app_archive="${archive%.dmg}-app.tar.gz"
+  fi
+  run_macos_smoke "$archive" "$paired_app_archive"
+  exit 0
+fi
 
 if [[ -z "$archive" ]]; then
   archive="$(create_fixture_archive)"
