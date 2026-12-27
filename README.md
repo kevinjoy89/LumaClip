@@ -5,7 +5,7 @@
 **A fast, local-first clipboard manager built with Rust and GPUI.**
 
 [![CI](https://github.com/kevinjoy89/LumaClip/actions/workflows/ci.yml/badge.svg)](https://github.com/kevinjoy89/LumaClip/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
 [![Rust](https://img.shields.io/badge/rust-1.100.1-orange.svg)](rust-toolchain.toml)
 [![GPUI](https://img.shields.io/badge/GPUI-0.3.0-5B6CFF.svg)](crates/gpui-shell/Cargo.toml)
 
@@ -175,9 +175,4 @@ Before opening a pull request, run the checks in the Development section.
 
 ## License
 
-Licensed under either of these licenses, at your option.
-
-- [Apache License, Version 2.0](LICENSE-APACHE)
-- [MIT License](LICENSE-MIT)
-
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in LumaClip by you, as defined in the Apache-2.0 license, shall be dual licensed under the terms above, without any additional terms or conditions.
+Licensed under the [MIT License](LICENSE).

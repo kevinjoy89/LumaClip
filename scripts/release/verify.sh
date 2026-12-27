@@ -89,12 +89,18 @@ binary="$stage_dir/bin/lumaclip-native"
   echo "归档缺少可执行的 bin/lumaclip-native：$archive" >&2
   exit 1
 }
-for required_file in README.md LICENSE-MIT LICENSE-APACHE docs/release.md docs/platform-capabilities.md \
+for required_file in README.md LICENSE docs/release.md docs/platform-capabilities.md \
   docs/performance-benchmark.md install.sh start.sh uninstall.sh; do
   [[ -f "$stage_dir/$required_file" ]] || {
     echo "归档缺少文件 $required_file：$archive" >&2
     exit 1
   }
+done
+for forbidden_file in LICENSE-APACHE LICENSE-MIT; do
+  if [[ -e "$stage_dir/$forbidden_file" || -L "$stage_dir/$forbidden_file" ]]; then
+    echo "归档不应包含旧许可文件 $forbidden_file：$archive" >&2
+    exit 1
+  fi
 done
 for executable_file in bin/lumaclip-native install.sh start.sh uninstall.sh; do
   [[ -x "$stage_dir/$executable_file" ]] || {
