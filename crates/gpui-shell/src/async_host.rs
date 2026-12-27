@@ -1674,6 +1674,9 @@ impl AsyncResidentHost {
             TrayCommand::DownloadAndUpdate => {
                 self.update_service.download_and_apply();
                 self.sync_update_state();
+                if matches!(self.update_service.state(), UpdateState::Applying { .. }) {
+                    self.begin_graceful_exit();
+                }
                 Ok(())
             }
             TrayCommand::SetAutoCheckUpdates { enabled } => {
@@ -1683,16 +1686,7 @@ impl AsyncResidentHost {
                 Ok(())
             }
             TrayCommand::Quit => {
-                let _ = self.cancel_clear_all_confirmation();
-                if self.projection.view.ui.picker.delete_undo_available {
-                    self.record_ui_event(UiEvent::DeleteUndoUnavailable);
-                }
-                self.projection.view.running = false;
-                self.projection.view.quick_picker_visible = false;
-                self.projection.view.settings_visible = false;
-                self.projection.view.library_visible = false;
-                self.projection.view.ui.set_picker_locked(false);
-                self.request_shutdown();
+                self.begin_graceful_exit();
                 Ok(())
             }
         };
@@ -1956,6 +1950,20 @@ impl AsyncResidentHost {
         let mut processed = 0;
         self.poll_pending_foreground_restore_once(&mut processed);
         processed > 0
+    }
+
+    /// 清理瞬态会话状态并请求后台 actor 与 worker 优雅退出
+    fn begin_graceful_exit(&mut self) {
+        let _ = self.cancel_clear_all_confirmation();
+        if self.projection.view.ui.picker.delete_undo_available {
+            self.record_ui_event(UiEvent::DeleteUndoUnavailable);
+        }
+        self.projection.view.running = false;
+        self.projection.view.quick_picker_visible = false;
+        self.projection.view.settings_visible = false;
+        self.projection.view.library_visible = false;
+        self.projection.view.ui.set_picker_locked(false);
+        self.request_shutdown();
     }
 
     /// 请求后台 actor 与 worker 进入关闭流程

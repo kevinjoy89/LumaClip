@@ -7833,6 +7833,8 @@ pub mod macos_helper;
 pub mod settings;
 /// 在线更新核心契约、策略与状态机
 pub mod update;
+/// 跨平台 GitHub Releases 下载与原子替换重启适配器
+pub mod update_platform;
 /// Linux X11 文本剪切板平台边界
 pub mod x11;
 

@@ -3219,24 +3219,30 @@ impl GpuiResidentShell {
             TrayCommand::DownloadAndUpdate => {
                 self.update_service.download_and_apply();
                 self.sync_update_state();
+                if matches!(self.update_service.state(), UpdateState::Applying { .. }) {
+                    return self.begin_graceful_exit();
+                }
                 Vec::new()
             }
             TrayCommand::SetAutoCheckUpdates { enabled } => self.set_auto_check_updates(enabled),
-            TrayCommand::Quit => {
-                let mut events = self.cancel_clear_all_confirmation();
-                self.service.cancel_pending_foreground_restore();
-                self.view.running = false;
-                self.view.quick_picker_visible = false;
-                self.view.settings_visible = false;
-                self.view.library_visible = false;
-                self.view.ui.set_picker_locked(false);
-                if self.service.discard_delete_undo() {
-                    events.push(UiEvent::DeleteUndoUnavailable);
-                }
-                self.apply_events(&events);
-                events
-            }
+            TrayCommand::Quit => self.begin_graceful_exit(),
         }
+    }
+
+    /// 清理瞬态会话状态并标记壳准备优雅退出
+    fn begin_graceful_exit(&mut self) -> Vec<UiEvent> {
+        let mut events = self.cancel_clear_all_confirmation();
+        self.service.cancel_pending_foreground_restore();
+        self.view.running = false;
+        self.view.quick_picker_visible = false;
+        self.view.settings_visible = false;
+        self.view.library_visible = false;
+        self.view.ui.set_picker_locked(false);
+        if self.service.discard_delete_undo() {
+            events.push(UiEvent::DeleteUndoUnavailable);
+        }
+        self.apply_events(&events);
+        events
     }
 
     /// 将应用服务事件同步到壳视图状态
