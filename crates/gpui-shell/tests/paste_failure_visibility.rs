@@ -3,7 +3,7 @@
 //! 验证自动粘贴失败后 Quick Picker 保持可见并刷新最近使用排序与状态，
 //! 同时请求原生宿主显式唤醒窗口，成功选择与 Esc 关闭语义保持不变
 
-use clipboard_domain::{ClipKind, ClipRecord, SensitiveState, SourceApp, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, ErrorCode, SensitiveState, SourceApp, UiEvent};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeDeferredForeground, FakeForeground,
     FakeGlobalHotkey, FakeHistory,
@@ -266,8 +266,7 @@ fn quick_picker_writeback_failure_keeps_surface_and_skips_restore() {
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "clipboard_write_failed".into(),
-            message: "系统剪切板不可用".into(),
+            code: ErrorCode::ClipboardWriteFailed,
         }]
     );
     assert!(!events.iter().any(|event| matches!(
@@ -333,8 +332,7 @@ fn library_writeback_failure_keeps_surface_and_skips_restore() {
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "plain_text_unavailable".into(),
-            message: "该条目没有可用的纯文本回退".into(),
+            code: ErrorCode::PlainTextUnavailable,
         }]
     );
     assert!(!events.iter().any(|event| matches!(

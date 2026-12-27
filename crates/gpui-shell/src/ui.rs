@@ -1,4 +1,7 @@
-use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SearchPage, SensitiveState, UiEvent};
+use clipboard_domain::{
+    ClipKind, ClipRecord, ErrorCode, PasteFailureReason, PasteMode, SearchPage, SensitiveState,
+    UiEvent,
+};
 use lumaclip_application::{ClipboardRepresentation, ClipboardRepresentations};
 use std::cmp::Ordering;
 
@@ -817,6 +820,144 @@ pub enum StringKey {
     DeleteUndoCompletedStatus,
     /// 没有可撤销删除状态
     DeleteUndoUnavailableStatus,
+    /// 设置降级默认提示
+    SettingsDegradationFallback,
+    /// 缩略图降级提示
+    ThumbnailDegradedNotice,
+    /// 错误提示：自动粘贴失败
+    ErrorAutoPasteFailed,
+    /// 错误提示：自动粘贴后端不可用
+    ErrorAutoPasteUnavailable,
+    /// 错误提示：禁止阻塞平台调用
+    ErrorBlockingPathForbidden,
+    /// 错误提示：采集存储队列已满
+    ErrorCaptureActorCaptureQueueFull,
+    /// 错误提示：采集存储输入通道已关闭
+    ErrorCaptureActorInputChannelClosed,
+    /// 错误提示：不支持剪切板采集
+    ErrorCaptureUnsupported,
+    /// 错误提示：清空全部历史需要确认
+    ErrorClearAllConfirmationRequired,
+    /// 错误提示：未找到剪切板条目
+    ErrorClipNotFound,
+    /// 错误提示：剪切板监听不可用
+    ErrorClipboardChangeMonitorUnavailable,
+    /// 错误提示：读取期间剪切板变化
+    ErrorClipboardChangedDuringRead,
+    /// 错误提示：剪切板无可读内容
+    ErrorClipboardIdle,
+    /// 错误提示：读取剪切板失败
+    ErrorClipboardReadFailed,
+    /// 错误提示：剪切板对象超过大小限制
+    ErrorClipboardSizeLimitExceeded,
+    /// 错误提示：剪切板能力不可用
+    ErrorClipboardUnavailable,
+    /// 错误提示：剪切板写入失败
+    ErrorClipboardWriteFailed,
+    /// 错误提示：剪切板写入协议违例
+    ErrorClipboardWriteProtocolViolation,
+    /// 错误提示：无法写入剪切板
+    ErrorClipboardWriteUnavailable,
+    /// 错误提示：无法记录原前台窗口
+    ErrorForegroundCaptureFailed,
+    /// 错误提示：无法恢复原前台窗口
+    ErrorForegroundRestoreFailed,
+    /// 错误提示：前台窗口后端不可用
+    ErrorForegroundUnavailable,
+    /// 错误提示：历史无法解析
+    ErrorHistoryDecodeFailed,
+    /// 错误提示：删除历史失败
+    ErrorHistoryDeleteFailed,
+    /// 错误提示：历史镜像写入取消
+    ErrorHistoryMirrorAborted,
+    /// 错误提示：打开历史失败
+    ErrorHistoryOpenFailed,
+    /// 错误提示：读取历史失败
+    ErrorHistoryReadFailed,
+    /// 错误提示：历史已从恢复副本加载
+    ErrorHistoryRecovered,
+    /// 错误提示：搜索历史失败
+    ErrorHistorySearchFailed,
+    /// 错误提示：历史不可用
+    ErrorHistoryUnavailable,
+    /// 错误提示：保存历史失败
+    ErrorHistoryWriteFailed,
+    /// 错误提示：全局快捷键冲突
+    ErrorHotkeyConflict,
+    /// 错误提示：全局快捷键无效
+    ErrorHotkeyInvalid,
+    /// 错误提示：全局快捷键注册失败
+    ErrorHotkeyRegistrationFailed,
+    /// 错误提示：全局快捷键不可用
+    ErrorHotkeyUnavailable,
+    /// 错误提示：无法读取 macOS 剪切板
+    ErrorMacosClipboardReadFailed,
+    /// 错误提示：更新最近使用时间失败
+    ErrorMarkUsedFailed,
+    /// 错误提示：原生剪切板不可用
+    ErrorNativeClipboardUnavailable,
+    /// 错误提示：原生粘贴板不可用
+    ErrorNativePasteboardUnavailable,
+    /// 错误提示：平台命令失败
+    ErrorPlatformCommandFailed,
+    /// 错误提示：平台命令超时
+    ErrorPlatformCommandTimeout,
+    /// 错误提示：无纯文本回退
+    ErrorPlainTextUnavailable,
+    /// 错误提示：富文本被拒绝
+    ErrorRichRejected,
+    /// 错误提示：设置文件损坏
+    ErrorSettingsCorrupt,
+    /// 错误提示：设置文件读取失败
+    ErrorSettingsReadFailed,
+    /// 错误提示：设置文件版本不受支持
+    ErrorSettingsVersionUnsupported,
+    /// 错误提示：设置文件保存失败
+    ErrorSettingsWriteFailed,
+    /// 错误提示：来源应用标识无效
+    ErrorSourceAppInvalid,
+    /// 错误提示：不支持忽略来源应用
+    ErrorSourceIgnoreUnsupported,
+    /// 错误提示：启动期降级
+    ErrorStartupDegraded,
+    /// 错误提示：缩略图降级
+    ErrorThumbnailDegraded,
+    /// 错误提示：缩略图生成不可用
+    ErrorThumbnailGenerationUnavailable,
+    /// 错误提示：缩略图队列已满
+    ErrorThumbnailQueueFull,
+    /// 错误提示：无法调度缩略图
+    ErrorThumbnailScheduleFailed,
+    /// 错误提示：平台不支持操作
+    ErrorUnsupported,
+    /// 错误提示：Wayland 快捷键事件流不可用
+    ErrorWaylandPortalEventStream,
+    /// 错误提示：原前台窗口已不存在
+    ErrorWindowGone,
+    /// 错误提示：未知操作失败
+    ErrorUnknown,
+    /// 自动粘贴失败原因：需要辅助功能权限
+    PasteFailureAccessibilityRequired,
+    /// 自动粘贴失败原因：权限不足
+    PasteFailurePermissionDenied,
+    /// 自动粘贴失败原因：自动化能力不可用
+    PasteFailureAutomationUnavailable,
+    /// 自动粘贴失败原因：无原前台目标
+    PasteFailureForegroundTargetMissing,
+    /// 自动粘贴失败原因：原前台窗口已关闭
+    PasteFailureForegroundWindowGone,
+    /// 自动粘贴失败原因：无法恢复原前台窗口
+    PasteFailureForegroundRestoreFailed,
+    /// 自动粘贴失败原因：前台窗口恢复不可用
+    PasteFailureForegroundUnavailable,
+    /// 自动粘贴失败原因：Wayland 不保证自动粘贴
+    PasteFailureWaylandUnsupported,
+    /// 自动粘贴失败原因：自动粘贴后端不可用
+    PasteFailureAutoPasteUnavailable,
+    /// 自动粘贴失败原因：自动粘贴命令失败
+    PasteFailureAutoPasteFailed,
+    /// 自动粘贴失败原因：未知原因
+    PasteFailureUnknown,
 }
 
 /// 本地化文本访问器
@@ -1076,6 +1217,350 @@ impl Localizer {
             (Locale::EnUs, StringKey::DeleteUndoUnavailableStatus) => {
                 "No deletion to undo"
             }
+            (Locale::ZhCn, StringKey::SettingsDegradationFallback) => {
+                "设置加载发生降级，自动粘贴已关闭并采用安全默认值"
+            }
+            (Locale::EnUs, StringKey::SettingsDegradationFallback) => {
+                "Settings loading degraded; automatic paste is disabled and safe defaults are in use"
+            }
+            (Locale::ZhCn, StringKey::ThumbnailDegradedNotice) => {
+                "图片缩略图暂时不可用，剪切板历史仍已保存"
+            }
+            (Locale::EnUs, StringKey::ThumbnailDegradedNotice) => {
+                "Image thumbnails are temporarily unavailable; clipboard history was still saved"
+            }
+            (Locale::ZhCn, StringKey::ErrorAutoPasteFailed) => "自动粘贴失败",
+            (Locale::EnUs, StringKey::ErrorAutoPasteFailed) => "Automatic paste failed",
+            (Locale::ZhCn, StringKey::ErrorAutoPasteUnavailable) => {
+                "当前平台未接入自动粘贴后端"
+            }
+            (Locale::EnUs, StringKey::ErrorAutoPasteUnavailable) => {
+                "The automatic paste backend is not connected on this platform"
+            }
+            (Locale::ZhCn, StringKey::ErrorBlockingPathForbidden) => {
+                "当前路径不允许阻塞平台调用"
+            }
+            (Locale::EnUs, StringKey::ErrorBlockingPathForbidden) => {
+                "A blocking platform call is not allowed on this path"
+            }
+            (Locale::ZhCn, StringKey::ErrorCaptureActorCaptureQueueFull) => {
+                "历史写入队列已满，请稍后重试"
+            }
+            (Locale::EnUs, StringKey::ErrorCaptureActorCaptureQueueFull) => {
+                "The history write queue is full. Try again shortly"
+            }
+            (Locale::ZhCn, StringKey::ErrorCaptureActorInputChannelClosed) => {
+                "历史服务通道已关闭"
+            }
+            (Locale::EnUs, StringKey::ErrorCaptureActorInputChannelClosed) => {
+                "The history service channel is closed"
+            }
+            (Locale::ZhCn, StringKey::ErrorCaptureUnsupported) => {
+                "当前平台不支持剪切板采集"
+            }
+            (Locale::EnUs, StringKey::ErrorCaptureUnsupported) => {
+                "Clipboard capture is not supported on this platform"
+            }
+            (Locale::ZhCn, StringKey::ErrorClearAllConfirmationRequired) => {
+                "清空全部历史前需要二次确认"
+            }
+            (Locale::EnUs, StringKey::ErrorClearAllConfirmationRequired) => {
+                "Clearing all history requires confirmation"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipNotFound) => "未找到剪切板条目",
+            (Locale::EnUs, StringKey::ErrorClipNotFound) => "Clipboard item not found",
+            (Locale::ZhCn, StringKey::ErrorClipboardChangeMonitorUnavailable) => {
+                "剪切板变化监听不可用"
+            }
+            (Locale::EnUs, StringKey::ErrorClipboardChangeMonitorUnavailable) => {
+                "Clipboard change monitoring is unavailable"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardChangedDuringRead) => {
+                "剪切板在读取期间持续变化"
+            }
+            (Locale::EnUs, StringKey::ErrorClipboardChangedDuringRead) => {
+                "The clipboard kept changing during the read"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardIdle) => "剪切板当前没有可读取内容",
+            (Locale::EnUs, StringKey::ErrorClipboardIdle) => {
+                "The clipboard has no readable content"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardReadFailed) => "无法读取剪切板",
+            (Locale::EnUs, StringKey::ErrorClipboardReadFailed) => {
+                "Unable to read the clipboard"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardSizeLimitExceeded) => {
+                "剪切板对象超过单项大小限制"
+            }
+            (Locale::EnUs, StringKey::ErrorClipboardSizeLimitExceeded) => {
+                "The clipboard item exceeds the size limit"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardUnavailable) => "剪切板能力不可用",
+            (Locale::EnUs, StringKey::ErrorClipboardUnavailable) => {
+                "Clipboard access is unavailable"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardWriteFailed) => "剪切板写入失败",
+            (Locale::EnUs, StringKey::ErrorClipboardWriteFailed) => {
+                "Failed to write to the clipboard"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardWriteProtocolViolation) => {
+                "剪切板写入协议状态异常"
+            }
+            (Locale::EnUs, StringKey::ErrorClipboardWriteProtocolViolation) => {
+                "Clipboard write protocol violation"
+            }
+            (Locale::ZhCn, StringKey::ErrorClipboardWriteUnavailable) => "无法写入剪切板",
+            (Locale::EnUs, StringKey::ErrorClipboardWriteUnavailable) => {
+                "Unable to write to the clipboard"
+            }
+            (Locale::ZhCn, StringKey::ErrorForegroundCaptureFailed) => "无法记录原前台窗口",
+            (Locale::EnUs, StringKey::ErrorForegroundCaptureFailed) => {
+                "Unable to record the previous foreground window"
+            }
+            (Locale::ZhCn, StringKey::ErrorForegroundRestoreFailed) => "无法恢复原前台窗口",
+            (Locale::EnUs, StringKey::ErrorForegroundRestoreFailed) => {
+                "Unable to restore the previous foreground window"
+            }
+            (Locale::ZhCn, StringKey::ErrorForegroundUnavailable) => {
+                "当前平台未接入前台窗口后端"
+            }
+            (Locale::EnUs, StringKey::ErrorForegroundUnavailable) => {
+                "The foreground window backend is not connected on this platform"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryDecodeFailed) => "剪切板历史无法解析",
+            (Locale::EnUs, StringKey::ErrorHistoryDecodeFailed) => {
+                "Clipboard history could not be decoded"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryDeleteFailed) => "无法删除剪切板历史",
+            (Locale::EnUs, StringKey::ErrorHistoryDeleteFailed) => {
+                "Unable to delete clipboard history"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryMirrorAborted) => "历史镜像写入已取消",
+            (Locale::EnUs, StringKey::ErrorHistoryMirrorAborted) => {
+                "History mirror write was cancelled"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryOpenFailed) => "无法打开剪切板历史",
+            (Locale::EnUs, StringKey::ErrorHistoryOpenFailed) => {
+                "Unable to open clipboard history"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryReadFailed) => "无法读取剪切板历史",
+            (Locale::EnUs, StringKey::ErrorHistoryReadFailed) => {
+                "Unable to read clipboard history"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryRecovered) => {
+                "剪切板历史已从恢复副本加载"
+            }
+            (Locale::EnUs, StringKey::ErrorHistoryRecovered) => {
+                "Clipboard history was loaded from a recovery copy"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistorySearchFailed) => "无法搜索剪切板历史",
+            (Locale::EnUs, StringKey::ErrorHistorySearchFailed) => {
+                "Unable to search clipboard history"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryUnavailable) => "剪切板历史不可用",
+            (Locale::EnUs, StringKey::ErrorHistoryUnavailable) => {
+                "Clipboard history is unavailable"
+            }
+            (Locale::ZhCn, StringKey::ErrorHistoryWriteFailed) => "无法保存剪切板历史",
+            (Locale::EnUs, StringKey::ErrorHistoryWriteFailed) => {
+                "Unable to save clipboard history"
+            }
+            (Locale::ZhCn, StringKey::ErrorHotkeyConflict) => {
+                "全局快捷键已被占用，请在设置中重新配置"
+            }
+            (Locale::EnUs, StringKey::ErrorHotkeyConflict) => {
+                "The global shortcut is already in use. Choose another shortcut in Settings"
+            }
+            (Locale::ZhCn, StringKey::ErrorHotkeyInvalid) => "全局快捷键格式无效",
+            (Locale::EnUs, StringKey::ErrorHotkeyInvalid) => {
+                "The global shortcut is not valid"
+            }
+            (Locale::ZhCn, StringKey::ErrorHotkeyRegistrationFailed) => {
+                "全局快捷键注册失败，请在设置中重试"
+            }
+            (Locale::EnUs, StringKey::ErrorHotkeyRegistrationFailed) => {
+                "Global shortcut registration failed. Try again in Settings"
+            }
+            (Locale::ZhCn, StringKey::ErrorHotkeyUnavailable) => "全局快捷键不可用",
+            (Locale::EnUs, StringKey::ErrorHotkeyUnavailable) => {
+                "Global shortcuts are unavailable"
+            }
+            (Locale::ZhCn, StringKey::ErrorMacosClipboardReadFailed) => {
+                "无法读取 macOS 剪切板"
+            }
+            (Locale::EnUs, StringKey::ErrorMacosClipboardReadFailed) => {
+                "Unable to read the macOS clipboard"
+            }
+            (Locale::ZhCn, StringKey::ErrorMarkUsedFailed) => "无法更新最近使用时间",
+            (Locale::EnUs, StringKey::ErrorMarkUsedFailed) => {
+                "Unable to update the recent use time"
+            }
+            (Locale::ZhCn, StringKey::ErrorNativeClipboardUnavailable) => {
+                "原生剪切板在当前桌面会话不可用"
+            }
+            (Locale::EnUs, StringKey::ErrorNativeClipboardUnavailable) => {
+                "The native clipboard is unavailable in the current desktop session"
+            }
+            (Locale::ZhCn, StringKey::ErrorNativePasteboardUnavailable) => {
+                "原生粘贴板不可用"
+            }
+            (Locale::EnUs, StringKey::ErrorNativePasteboardUnavailable) => {
+                "The native pasteboard is unavailable"
+            }
+            (Locale::ZhCn, StringKey::ErrorPlatformCommandFailed) => "平台命令执行失败",
+            (Locale::EnUs, StringKey::ErrorPlatformCommandFailed) => {
+                "A platform command failed"
+            }
+            (Locale::ZhCn, StringKey::ErrorPlatformCommandTimeout) => "平台命令执行超时",
+            (Locale::EnUs, StringKey::ErrorPlatformCommandTimeout) => {
+                "A platform command timed out"
+            }
+            (Locale::ZhCn, StringKey::ErrorPlainTextUnavailable) => {
+                "该条目没有可用的纯文本回退"
+            }
+            (Locale::EnUs, StringKey::ErrorPlainTextUnavailable) => {
+                "This item has no plain text fallback"
+            }
+            (Locale::ZhCn, StringKey::ErrorRichRejected) => "目标应用拒绝了富文本内容",
+            (Locale::EnUs, StringKey::ErrorRichRejected) => {
+                "The target application rejected rich content"
+            }
+            (Locale::ZhCn, StringKey::ErrorSettingsCorrupt) => {
+                "设置文件损坏或不完整，自动粘贴已关闭并采用安全默认值（settings_corrupt）"
+            }
+            (Locale::EnUs, StringKey::ErrorSettingsCorrupt) => {
+                "The settings file is corrupted or incomplete; automatic paste is disabled and safe defaults are in use (settings_corrupt)"
+            }
+            (Locale::ZhCn, StringKey::ErrorSettingsReadFailed) => {
+                "设置文件无法读取，自动粘贴已关闭并采用安全默认值（settings_read_failed）"
+            }
+            (Locale::EnUs, StringKey::ErrorSettingsReadFailed) => {
+                "Unable to read the settings file; automatic paste is disabled and safe defaults are in use (settings_read_failed)"
+            }
+            (Locale::ZhCn, StringKey::ErrorSettingsVersionUnsupported) => {
+                "设置文件版本不受支持，自动粘贴已关闭并采用安全默认值（settings_version_unsupported）"
+            }
+            (Locale::EnUs, StringKey::ErrorSettingsVersionUnsupported) => {
+                "The settings version is not supported; automatic paste is disabled and safe defaults are in use (settings_version_unsupported)"
+            }
+            (Locale::ZhCn, StringKey::ErrorSettingsWriteFailed) => {
+                "设置文件无法保存，本次运行继续使用内存中的设置（settings_write_failed）"
+            }
+            (Locale::EnUs, StringKey::ErrorSettingsWriteFailed) => {
+                "Unable to save settings; current in-memory settings will continue (settings_write_failed)"
+            }
+            (Locale::ZhCn, StringKey::ErrorSourceAppInvalid) => "来源应用标识无效",
+            (Locale::EnUs, StringKey::ErrorSourceAppInvalid) => {
+                "The source application identifier is invalid"
+            }
+            (Locale::ZhCn, StringKey::ErrorSourceIgnoreUnsupported) => {
+                "当前平台不支持忽略来源应用"
+            }
+            (Locale::EnUs, StringKey::ErrorSourceIgnoreUnsupported) => {
+                "Ignoring source applications is not supported on this platform"
+            }
+            (Locale::ZhCn, StringKey::ErrorStartupDegraded) => {
+                "启动期服务发生降级，部分能力暂时受限"
+            }
+            (Locale::EnUs, StringKey::ErrorStartupDegraded) => {
+                "Startup degraded; some capabilities are temporarily limited"
+            }
+            (Locale::ZhCn, StringKey::ErrorThumbnailDegraded) => {
+                "图片缩略图暂时不可用，剪切板历史仍已保存"
+            }
+            (Locale::EnUs, StringKey::ErrorThumbnailDegraded) => {
+                "Image thumbnails are temporarily unavailable; clipboard history was still saved"
+            }
+            (Locale::ZhCn, StringKey::ErrorThumbnailGenerationUnavailable) => {
+                "缩略图生成能力不可用"
+            }
+            (Locale::EnUs, StringKey::ErrorThumbnailGenerationUnavailable) => {
+                "Thumbnail generation is unavailable"
+            }
+            (Locale::ZhCn, StringKey::ErrorThumbnailQueueFull) => "缩略图队列已满",
+            (Locale::EnUs, StringKey::ErrorThumbnailQueueFull) => {
+                "The thumbnail queue is full"
+            }
+            (Locale::ZhCn, StringKey::ErrorThumbnailScheduleFailed) => "无法调度缩略图生成",
+            (Locale::EnUs, StringKey::ErrorThumbnailScheduleFailed) => {
+                "Unable to schedule thumbnail generation"
+            }
+            (Locale::ZhCn, StringKey::ErrorUnsupported) => "当前平台不支持该操作",
+            (Locale::EnUs, StringKey::ErrorUnsupported) => {
+                "This operation is not supported on the current platform"
+            }
+            (Locale::ZhCn, StringKey::ErrorWaylandPortalEventStream) => {
+                "Wayland 快捷键事件流暂时不可用，请从托盘手动打开历史"
+            }
+            (Locale::EnUs, StringKey::ErrorWaylandPortalEventStream) => {
+                "Wayland shortcut events are temporarily unavailable. Open history from the tray instead"
+            }
+            (Locale::ZhCn, StringKey::ErrorWindowGone) => "原前台窗口已不存在",
+            (Locale::EnUs, StringKey::ErrorWindowGone) => {
+                "The previous foreground window no longer exists"
+            }
+            (Locale::ZhCn, StringKey::ErrorUnknown) => "操作失败",
+            (Locale::EnUs, StringKey::ErrorUnknown) => "Operation failed",
+            (Locale::ZhCn, StringKey::PasteFailureAccessibilityRequired) => {
+                "未获得 macOS Accessibility 辅助功能权限"
+            }
+            (Locale::EnUs, StringKey::PasteFailureAccessibilityRequired) => {
+                "Accessibility permission is required"
+            }
+            (Locale::ZhCn, StringKey::PasteFailurePermissionDenied) => "权限不足",
+            (Locale::EnUs, StringKey::PasteFailurePermissionDenied) => {
+                "Permission is insufficient"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureAutomationUnavailable) => {
+                "自动化粘贴辅助能力不可用"
+            }
+            (Locale::EnUs, StringKey::PasteFailureAutomationUnavailable) => {
+                "Automation paste helper is unavailable"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureForegroundTargetMissing) => {
+                "没有可恢复的原前台目标"
+            }
+            (Locale::EnUs, StringKey::PasteFailureForegroundTargetMissing) => {
+                "There is no previous foreground target to restore"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureForegroundWindowGone) => {
+                "原前台窗口或应用已关闭"
+            }
+            (Locale::EnUs, StringKey::PasteFailureForegroundWindowGone) => {
+                "The previous foreground window or app has closed"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureForegroundRestoreFailed) => {
+                "无法恢复原前台窗口"
+            }
+            (Locale::EnUs, StringKey::PasteFailureForegroundRestoreFailed) => {
+                "Unable to restore the previous foreground window"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureForegroundUnavailable) => {
+                "当前平台不提供可靠的前台窗口恢复"
+            }
+            (Locale::EnUs, StringKey::PasteFailureForegroundUnavailable) => {
+                "Reliable foreground window restoration is unavailable on this platform"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureWaylandUnsupported) => {
+                "Wayland 安全策略不保证自动粘贴，请手动粘贴"
+            }
+            (Locale::EnUs, StringKey::PasteFailureWaylandUnsupported) => {
+                "The Wayland compositor does not guarantee automatic paste. Paste manually"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureAutoPasteUnavailable) => {
+                "当前平台未接入自动粘贴后端"
+            }
+            (Locale::EnUs, StringKey::PasteFailureAutoPasteUnavailable) => {
+                "The automatic paste backend is unavailable on this platform"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureAutoPasteFailed) => {
+                "自动粘贴失败，请手动粘贴"
+            }
+            (Locale::EnUs, StringKey::PasteFailureAutoPasteFailed) => {
+                "Automatic paste failed. Paste manually"
+            }
+            (Locale::ZhCn, StringKey::PasteFailureUnknown) => "原因不可用",
+            (Locale::EnUs, StringKey::PasteFailureUnknown) => "reason unavailable",
         }
     }
 
@@ -1100,6 +1585,16 @@ impl Localizer {
     /// @return 替换错误码后的本地化文本
     pub fn format_code(self, key: StringKey, code: &str) -> String {
         self.template(key, &[("code", code)])
+    }
+
+    /// 返回指定领域错误码的本地化消息
+    pub fn error_message(self, code: ErrorCode) -> &'static str {
+        self.text(error_code_key(code))
+    }
+
+    /// 返回指定自动粘贴失败原因的本地化文案
+    pub fn paste_failure_message(self, reason: PasteFailureReason) -> &'static str {
+        self.text(paste_failure_reason_key(reason))
     }
 
     /// 使用数量填充本地化模板
@@ -2376,41 +2871,104 @@ impl UiState {
                 );
             }
             UiEvent::PasteFailed { reason, .. } => {
-                let reason = localized_unavailable_reason(self.locale, reason);
+                let reason = self.localizer().paste_failure_message(*reason);
                 self.status_message = Some(
                     self.localizer()
-                        .template(StringKey::PasteFailedStatus, &[("reason", reason.as_str())]),
+                        .template(StringKey::PasteFailedStatus, &[("reason", reason)]),
                 );
             }
-            UiEvent::Error { code, .. } => {
-                self.status_message = Some(localized_error_message(self.locale, code))
+            UiEvent::Error { code } => {
+                self.status_message = Some(self.localizer().error_message(*code).to_owned())
             }
             _ => {}
         }
     }
 }
 
-/// 将稳定错误代码映射为当前界面语言的提示
-///
-/// 平台适配器返回的原始说明可能包含路径、剪切板正文或另一种语言，界面只使用稳定错误码
-/// 生成文案，不直接展示原始说明；未知代码仅在符合有界稳定标识时附带错误码
-///
-/// @param locale 当前界面语言
-/// @param code 稳定错误代码
-/// @return 面向用户的本地化提示，可信错误码或通用失败文案
-fn localized_error_message(locale: Locale, code: &str) -> String {
-    if let Some(message) = localized_error_code(locale, code) {
-        return message.to_owned();
+/// 将领域错误码映射为可翻译字符串键
+pub const fn error_code_key(code: ErrorCode) -> StringKey {
+    match code {
+        ErrorCode::AutoPasteFailed => StringKey::ErrorAutoPasteFailed,
+        ErrorCode::AutoPasteUnavailable => StringKey::ErrorAutoPasteUnavailable,
+        ErrorCode::BlockingPathForbidden => StringKey::ErrorBlockingPathForbidden,
+        ErrorCode::CaptureActorCaptureQueueFull => StringKey::ErrorCaptureActorCaptureQueueFull,
+        ErrorCode::CaptureActorInputChannelClosed => StringKey::ErrorCaptureActorInputChannelClosed,
+        ErrorCode::CaptureUnsupported => StringKey::ErrorCaptureUnsupported,
+        ErrorCode::ClearAllConfirmationRequired => StringKey::ErrorClearAllConfirmationRequired,
+        ErrorCode::ClipNotFound => StringKey::ErrorClipNotFound,
+        ErrorCode::ClipboardChangeMonitorUnavailable => {
+            StringKey::ErrorClipboardChangeMonitorUnavailable
+        }
+        ErrorCode::ClipboardChangedDuringRead => StringKey::ErrorClipboardChangedDuringRead,
+        ErrorCode::ClipboardIdle => StringKey::ErrorClipboardIdle,
+        ErrorCode::ClipboardReadFailed => StringKey::ErrorClipboardReadFailed,
+        ErrorCode::ClipboardSizeLimitExceeded => StringKey::ErrorClipboardSizeLimitExceeded,
+        ErrorCode::ClipboardUnavailable => StringKey::ErrorClipboardUnavailable,
+        ErrorCode::ClipboardWriteFailed => StringKey::ErrorClipboardWriteFailed,
+        ErrorCode::ClipboardWriteProtocolViolation => {
+            StringKey::ErrorClipboardWriteProtocolViolation
+        }
+        ErrorCode::ClipboardWriteUnavailable => StringKey::ErrorClipboardWriteUnavailable,
+        ErrorCode::ForegroundCaptureFailed => StringKey::ErrorForegroundCaptureFailed,
+        ErrorCode::ForegroundRestoreFailed => StringKey::ErrorForegroundRestoreFailed,
+        ErrorCode::ForegroundUnavailable => StringKey::ErrorForegroundUnavailable,
+        ErrorCode::HistoryDecodeFailed => StringKey::ErrorHistoryDecodeFailed,
+        ErrorCode::HistoryDeleteFailed => StringKey::ErrorHistoryDeleteFailed,
+        ErrorCode::HistoryMirrorAborted => StringKey::ErrorHistoryMirrorAborted,
+        ErrorCode::HistoryOpenFailed => StringKey::ErrorHistoryOpenFailed,
+        ErrorCode::HistoryReadFailed => StringKey::ErrorHistoryReadFailed,
+        ErrorCode::HistoryRecovered => StringKey::ErrorHistoryRecovered,
+        ErrorCode::HistorySearchFailed => StringKey::ErrorHistorySearchFailed,
+        ErrorCode::HistoryUnavailable => StringKey::ErrorHistoryUnavailable,
+        ErrorCode::HistoryWriteFailed => StringKey::ErrorHistoryWriteFailed,
+        ErrorCode::HotkeyConflict => StringKey::ErrorHotkeyConflict,
+        ErrorCode::HotkeyInvalid => StringKey::ErrorHotkeyInvalid,
+        ErrorCode::HotkeyRegistrationFailed => StringKey::ErrorHotkeyRegistrationFailed,
+        ErrorCode::HotkeyUnavailable => StringKey::ErrorHotkeyUnavailable,
+        ErrorCode::MacosClipboardReadFailed => StringKey::ErrorMacosClipboardReadFailed,
+        ErrorCode::MarkUsedFailed => StringKey::ErrorMarkUsedFailed,
+        ErrorCode::NativeClipboardUnavailable => StringKey::ErrorNativeClipboardUnavailable,
+        ErrorCode::NativePasteboardUnavailable => StringKey::ErrorNativePasteboardUnavailable,
+        ErrorCode::PlatformCommandFailed => StringKey::ErrorPlatformCommandFailed,
+        ErrorCode::PlatformCommandTimeout => StringKey::ErrorPlatformCommandTimeout,
+        ErrorCode::PlainTextUnavailable => StringKey::ErrorPlainTextUnavailable,
+        ErrorCode::RichRejected => StringKey::ErrorRichRejected,
+        ErrorCode::SettingsCorrupt => StringKey::ErrorSettingsCorrupt,
+        ErrorCode::SettingsReadFailed => StringKey::ErrorSettingsReadFailed,
+        ErrorCode::SettingsVersionUnsupported => StringKey::ErrorSettingsVersionUnsupported,
+        ErrorCode::SettingsWriteFailed => StringKey::ErrorSettingsWriteFailed,
+        ErrorCode::SourceAppInvalid => StringKey::ErrorSourceAppInvalid,
+        ErrorCode::SourceIgnoreUnsupported => StringKey::ErrorSourceIgnoreUnsupported,
+        ErrorCode::StartupDegraded => StringKey::ErrorStartupDegraded,
+        ErrorCode::ThumbnailDegraded => StringKey::ErrorThumbnailDegraded,
+        ErrorCode::ThumbnailGenerationUnavailable => StringKey::ErrorThumbnailGenerationUnavailable,
+        ErrorCode::ThumbnailQueueFull => StringKey::ErrorThumbnailQueueFull,
+        ErrorCode::ThumbnailScheduleFailed => StringKey::ErrorThumbnailScheduleFailed,
+        ErrorCode::Unsupported => StringKey::ErrorUnsupported,
+        ErrorCode::WaylandPortalEventStream => StringKey::ErrorWaylandPortalEventStream,
+        ErrorCode::WindowGone => StringKey::ErrorWindowGone,
+        ErrorCode::Unknown => StringKey::ErrorUnknown,
     }
-    match stable_error_code(code) {
-        Some(code) => match locale {
-            Locale::ZhCn => format!("操作失败（错误码：{code}）"),
-            Locale::EnUs => format!("Operation failed (error code: {code})"),
-        },
-        None => match locale {
-            Locale::ZhCn => "操作失败".to_owned(),
-            Locale::EnUs => "Operation failed".to_owned(),
-        },
+}
+
+/// 将自动粘贴失败原因映射为可翻译字符串键
+pub const fn paste_failure_reason_key(reason: PasteFailureReason) -> StringKey {
+    match reason {
+        PasteFailureReason::AccessibilityRequired => StringKey::PasteFailureAccessibilityRequired,
+        PasteFailureReason::PermissionDenied => StringKey::PasteFailurePermissionDenied,
+        PasteFailureReason::AutomationUnavailable => StringKey::PasteFailureAutomationUnavailable,
+        PasteFailureReason::ForegroundTargetMissing => {
+            StringKey::PasteFailureForegroundTargetMissing
+        }
+        PasteFailureReason::ForegroundWindowGone => StringKey::PasteFailureForegroundWindowGone,
+        PasteFailureReason::ForegroundRestoreFailed => {
+            StringKey::PasteFailureForegroundRestoreFailed
+        }
+        PasteFailureReason::ForegroundUnavailable => StringKey::PasteFailureForegroundUnavailable,
+        PasteFailureReason::WaylandUnsupported => StringKey::PasteFailureWaylandUnsupported,
+        PasteFailureReason::AutoPasteUnavailable => StringKey::PasteFailureAutoPasteUnavailable,
+        PasteFailureReason::AutoPasteFailed => StringKey::PasteFailureAutoPasteFailed,
+        PasteFailureReason::Unknown => StringKey::PasteFailureUnknown,
     }
 }
 
@@ -2435,195 +2993,20 @@ pub(crate) fn stable_error_code(code: &str) -> Option<&str> {
         .then_some(trimmed)
 }
 
-/// 将稳定错误代码映射为当前界面语言文案
+/// 将平台返回的能力不可用原因转换为当前界面语言文案
 ///
-/// @param locale 当前界面语言
-/// @param code 稳定错误代码
-/// @return 已知代码返回本地化文案，未识别代码返回 `None`
-fn localized_error_code(locale: Locale, code: &str) -> Option<&'static str> {
-    let code = code.trim();
-    let message = match (locale, code) {
-        (Locale::ZhCn, "auto_paste_failed") => "自动粘贴失败",
-        (Locale::ZhCn, "auto_paste_unavailable") => "当前平台未接入自动粘贴后端",
-        (Locale::ZhCn, "blocking_path_forbidden") => "当前路径不允许阻塞平台调用",
-        (Locale::ZhCn, "capture_unsupported") => "当前平台不支持剪切板采集",
-        (Locale::ZhCn, "clear_all_confirmation_required") => "清空全部历史前需要二次确认",
-        (Locale::ZhCn, "clip_not_found") => "未找到剪切板条目",
-        (Locale::ZhCn, "clipboard_change_monitor_unavailable") => "剪切板变化监听不可用",
-        (Locale::ZhCn, "clipboard_changed_during_read") => "剪切板在读取期间持续变化",
-        (Locale::ZhCn, "clipboard_idle") => "剪切板当前没有可读取内容",
-        (Locale::ZhCn, "clipboard_read_failed") => "无法读取剪切板",
-        (Locale::ZhCn, "clipboard_size_limit_exceeded") => "剪切板对象超过单项大小限制",
-        (Locale::ZhCn, "clipboard_unavailable") => "剪切板能力不可用",
-        (Locale::ZhCn, "clipboard_write_failed") => "剪切板写入失败",
-        (Locale::ZhCn, "clipboard_write_unavailable") => "无法写入剪切板",
-        (Locale::ZhCn, "foreground_capture_failed") => "无法记录原前台窗口",
-        (Locale::ZhCn, "foreground_restore_failed") => "无法恢复原前台窗口",
-        (Locale::ZhCn, "foreground_unavailable") => "当前平台未接入前台窗口后端",
-        (Locale::ZhCn, "history_decode_failed") => "剪切板历史无法解析",
-        (Locale::ZhCn, "history_mirror_aborted") => "历史镜像写入已取消",
-        (Locale::ZhCn, "history_read_failed") => "无法读取剪切板历史",
-        (Locale::ZhCn, "history_recovered") => "剪切板历史已从恢复副本加载",
-        (Locale::ZhCn, "history_unavailable") => "剪切板历史不可用",
-        (Locale::ZhCn, "history_write_failed") => "无法保存剪切板历史",
-        (Locale::ZhCn, "hotkey_conflict") => "全局快捷键已被占用，请在设置中重新配置",
-        (Locale::ZhCn, "hotkey_invalid") => "全局快捷键格式无效",
-        (Locale::ZhCn, "hotkey_unavailable") => "全局快捷键不可用",
-        (Locale::ZhCn, "macos_clipboard_read_failed") => "无法读取 macOS 剪切板",
-        (Locale::ZhCn, "mark_used_failed") => "无法更新最近使用时间",
-        (Locale::ZhCn, "native_clipboard_unavailable") => "原生剪切板在当前桌面会话不可用",
-        (Locale::ZhCn, "native_pasteboard_unavailable") => "原生粘贴板不可用",
-        (Locale::ZhCn, "platform_command_failed") => "平台命令执行失败",
-        (Locale::ZhCn, "plain_text_unavailable") => "该条目没有可用的纯文本回退",
-        (Locale::ZhCn, "rich_rejected") => "目标应用拒绝了富文本内容",
-        (Locale::ZhCn, "settings_corrupt") => {
-            "设置文件损坏或不完整，已使用安全默认值（settings_corrupt）"
-        }
-        (Locale::ZhCn, "settings_read_failed") => {
-            "无法读取设置文件，已使用安全默认值（settings_read_failed）"
-        }
-        (Locale::ZhCn, "settings_version_unsupported") => {
-            "设置文件版本不受支持，已使用安全默认值（settings_version_unsupported）"
-        }
-        (Locale::ZhCn, "settings_write_failed") => {
-            "无法保存设置，本次运行继续使用当前设置（settings_write_failed）"
-        }
-        (Locale::ZhCn, "source_app_invalid") => "来源应用标识无效",
-        (Locale::ZhCn, "source_ignore_unsupported") => "当前平台不支持忽略来源应用",
-        (Locale::ZhCn, "thumbnail_degraded") => "缩略图生成失败",
-        (Locale::ZhCn, "thumbnail_generation_unavailable") => "缩略图生成能力不可用",
-        (Locale::ZhCn, "thumbnail_queue_full") => "缩略图队列已满",
-        (Locale::ZhCn, "thumbnail_schedule_failed") => "无法调度缩略图生成",
-        (Locale::ZhCn, "unsupported") => "当前平台不支持该操作",
-        (Locale::ZhCn, "wayland_portal_event_stream") => {
-            "Wayland 快捷键事件流暂时不可用，请从托盘手动打开历史"
-        }
-        (Locale::ZhCn, "window_gone") => "原前台窗口已不存在",
-        (Locale::EnUs, "auto_paste_failed") => "Automatic paste failed",
-        (Locale::EnUs, "auto_paste_unavailable") => {
-            "The automatic paste backend is not connected on this platform"
-        }
-        (Locale::EnUs, "blocking_path_forbidden") => {
-            "A blocking platform call is not allowed on this path"
-        }
-        (Locale::EnUs, "capture_unsupported") => {
-            "Clipboard capture is not supported on this platform"
-        }
-        (Locale::EnUs, "clear_all_confirmation_required") => {
-            "Clearing all history requires confirmation"
-        }
-        (Locale::EnUs, "clip_not_found") => "Clipboard item not found",
-        (Locale::EnUs, "clipboard_change_monitor_unavailable") => {
-            "Clipboard change monitoring is unavailable"
-        }
-        (Locale::EnUs, "clipboard_changed_during_read") => {
-            "The clipboard kept changing during the read"
-        }
-        (Locale::EnUs, "clipboard_idle") => "The clipboard has no readable content",
-        (Locale::EnUs, "clipboard_read_failed") => "Unable to read the clipboard",
-        (Locale::EnUs, "clipboard_size_limit_exceeded") => {
-            "The clipboard item exceeds the size limit"
-        }
-        (Locale::EnUs, "clipboard_unavailable") => "Clipboard access is unavailable",
-        (Locale::EnUs, "clipboard_write_failed") => "Failed to write to the clipboard",
-        (Locale::EnUs, "clipboard_write_unavailable") => "Unable to write to the clipboard",
-        (Locale::EnUs, "foreground_capture_failed") => {
-            "Unable to record the previous foreground window"
-        }
-        (Locale::EnUs, "foreground_restore_failed") => {
-            "Unable to restore the previous foreground window"
-        }
-        (Locale::EnUs, "foreground_unavailable") => {
-            "The foreground window backend is not connected on this platform"
-        }
-        (Locale::EnUs, "history_decode_failed") => "Clipboard history could not be decoded",
-        (Locale::EnUs, "history_mirror_aborted") => "History mirror write was cancelled",
-        (Locale::EnUs, "history_read_failed") => "Unable to read clipboard history",
-        (Locale::EnUs, "history_recovered") => {
-            "Clipboard history was loaded from a recovery copy"
-        }
-        (Locale::EnUs, "history_unavailable") => "Clipboard history is unavailable",
-        (Locale::EnUs, "history_write_failed") => "Unable to save clipboard history",
-        (Locale::EnUs, "hotkey_conflict") => {
-            "The global shortcut is already in use. Choose another shortcut in Settings"
-        }
-        (Locale::EnUs, "hotkey_invalid") => "The global shortcut is not valid",
-        (Locale::EnUs, "hotkey_unavailable") => "Global shortcuts are unavailable",
-        (Locale::EnUs, "macos_clipboard_read_failed") => {
-            "Unable to read the macOS clipboard"
-        }
-        (Locale::EnUs, "mark_used_failed") => "Unable to update the recent use time",
-        (Locale::EnUs, "native_clipboard_unavailable") => {
-            "The native clipboard is unavailable in the current desktop session"
-        }
-        (Locale::EnUs, "native_pasteboard_unavailable") => {
-            "The native pasteboard is unavailable"
-        }
-        (Locale::EnUs, "platform_command_failed") => "A platform command failed",
-        (Locale::EnUs, "plain_text_unavailable") => {
-            "This item has no plain text fallback"
-        }
-        (Locale::EnUs, "rich_rejected") => {
-            "The target application rejected rich content"
-        }
-        (Locale::EnUs, "settings_corrupt") => {
-            "The settings file is corrupted or incomplete; safe defaults are in use (settings_corrupt)"
-        }
-        (Locale::EnUs, "settings_read_failed") => {
-            "Unable to read the settings file; safe defaults are in use (settings_read_failed)"
-        }
-        (Locale::EnUs, "settings_version_unsupported") => {
-            "The settings version is not supported; safe defaults are in use (settings_version_unsupported)"
-        }
-        (Locale::EnUs, "settings_write_failed") => {
-            "Unable to save settings; current in-memory settings will continue (settings_write_failed)"
-        }
-        (Locale::EnUs, "source_app_invalid") => {
-            "The source application identifier is invalid"
-        }
-        (Locale::EnUs, "source_ignore_unsupported") => {
-            "Ignoring source applications is not supported on this platform"
-        }
-        (Locale::EnUs, "thumbnail_degraded") => "Thumbnail generation failed",
-        (Locale::EnUs, "thumbnail_generation_unavailable") => {
-            "Thumbnail generation is unavailable"
-        }
-        (Locale::EnUs, "thumbnail_queue_full") => "The thumbnail queue is full",
-        (Locale::EnUs, "thumbnail_schedule_failed") => {
-            "Unable to schedule thumbnail generation"
-        }
-        (Locale::EnUs, "unsupported") => {
-            "This operation is not supported on the current platform"
-        }
-        (Locale::EnUs, "wayland_portal_event_stream") => {
-            "Wayland shortcut events are temporarily unavailable. Open history from the tray instead"
-        }
-        (Locale::EnUs, "window_gone") => "The previous foreground window no longer exists",
-        _ => return None,
-    };
-    Some(message)
-}
-
-/// 将平台返回的能力不可用或粘贴失败原因转换为当前界面语言文案
-///
-/// 已知的平台中文原因、稳定错误代码与本地化提示模板会映射为当前语言的可读文案；
-/// 未知或不可信原因只返回有界且本地化的通用说明，不会回显原文
+/// 已知的平台中文原因与稳定错误代码会映射为当前语言的可读文案；
+/// 未知或不可信原因只返回有界且本地化的通用说明，不会回显原文或反解析已格式化模板
 ///
 /// @param locale 当前界面语言
 /// @param reason 平台返回的原始原因
 /// @return 面向用户的本地化原因
 pub fn localized_unavailable_reason(locale: Locale, reason: &str) -> String {
     let trimmed = reason.trim();
-    if let Some((key, code)) = localized_template_code(trimmed) {
-        if let Some(code) = stable_error_code(code) {
-            return Localizer::new(locale).format_code(key, code);
-        }
-        return unavailable_reason_fallback(locale).to_owned();
-    }
     match locale {
         Locale::ZhCn => {
-            if let Some(message) = localized_error_code(Locale::ZhCn, trimmed) {
-                return message.to_owned();
+            if let Some(code) = ErrorCode::from_known_code(trimmed) {
+                return Localizer::new(Locale::ZhCn).error_message(code).to_owned();
             }
             if !trimmed.is_ascii() && known_unavailable_reason_en(trimmed).is_some() {
                 return trimmed.to_owned();
@@ -2634,8 +3017,8 @@ pub fn localized_unavailable_reason(locale: Locale, reason: &str) -> String {
             if let Some(message) = known_unavailable_reason_en(trimmed) {
                 return message.to_owned();
             }
-            if let Some(message) = localized_error_code(Locale::EnUs, trimmed) {
-                return message.to_owned();
+            if let Some(code) = ErrorCode::from_known_code(trimmed) {
+                return Localizer::new(Locale::EnUs).error_message(code).to_owned();
             }
             unavailable_reason_fallback(locale).to_owned()
         }
@@ -2837,67 +3220,6 @@ fn known_unavailable_reason_en(reason: &str) -> Option<&'static str> {
         "auto_paste_failed" => Some("Automatic paste failed. Paste manually"),
         _ => None,
     }
-}
-
-/// 从本地化提示模板中提取稳定错误码
-///
-/// 平台能力原因可能保存为已格式化的历史、快捷键等提示文案，这里按模板识别后重新
-/// 使用目标语言渲染，避免跨语言回退时丢失错误码或混入另一种语言
-///
-/// @param reason 平台返回或启动期生成的提示文本
-/// @return 匹配模板时返回模板键与提取出的稳定错误码
-fn localized_template_code(reason: &str) -> Option<(StringKey, &str)> {
-    let template_keys = [
-        StringKey::HistoryRecoveryNotice,
-        StringKey::HistoryUnavailableNotice,
-        StringKey::RetentionCleanupNotice,
-        StringKey::StartupHistoryRecoveredNotice,
-        StringKey::StartupHistoryReadFailedNotice,
-        StringKey::HotkeyConflictNotice,
-        StringKey::HotkeyUnavailableNotice,
-    ];
-    for key in template_keys {
-        for locale in [Locale::ZhCn, Locale::EnUs] {
-            let template = Localizer::new(locale).text(key);
-            let Some((prefix, suffix)) = template.split_once("{code}") else {
-                continue;
-            };
-            let Some(remainder) = reason.strip_prefix(prefix) else {
-                continue;
-            };
-            let Some(code) = remainder.strip_suffix(suffix) else {
-                continue;
-            };
-            if let Some(code) = stable_error_code(code) {
-                if template_code_allowed(code) {
-                    return Some((key, code));
-                }
-            }
-        }
-    }
-    None
-}
-
-/// 判断提示模板中的错误码是否属于已知稳定代码集合
-///
-/// 只允许项目自身生成的历史与快捷键提示代码进入模板，避免伪造模板夹带任意文本
-///
-/// @param code 从提示模板提取出的稳定错误码
-/// @return 属于已知模板错误码集合时返回 `true`
-fn template_code_allowed(code: &str) -> bool {
-    matches!(
-        code,
-        "history_decode_failed"
-            | "history_read_failed"
-            | "history_write_failed"
-            | "history_unavailable"
-            | "history_recovered"
-            | "history_mirror_aborted"
-            | "hotkey_conflict"
-            | "hotkey_invalid"
-            | "hotkey_unavailable"
-            | "unknown_error"
-    )
 }
 
 /// 判断文本是否包含中日韩字符或全角标点
@@ -3624,10 +3946,84 @@ mod localization_and_preview_tests {
 
         let zh_notice = zh.format_code(StringKey::HotkeyUnavailableNotice, "hotkey_unavailable");
         assert!(zh_notice.contains("全局快捷键"));
-        let translated = localized_unavailable_reason(Locale::EnUs, &zh_notice);
-        assert!(translated.contains("hotkey_unavailable"));
-        assert!(translated.contains("Global shortcuts"));
-        assert!(!contains_cjk(&translated));
+        // 界面层不再反解析已格式化的提示模板
+        assert_eq!(
+            localized_unavailable_reason(Locale::EnUs, &zh_notice),
+            "reason unavailable"
+        );
+    }
+
+    /// 穷举验证每个 ErrorCode 与 PasteFailureReason 变体在中英文下均映射为有效非回退文案
+    #[test]
+    fn all_error_codes_and_paste_failure_reasons_localize_without_fallback() {
+        let zh = Localizer::new(Locale::ZhCn);
+        let en = Localizer::new(Locale::EnUs);
+
+        for &code in ErrorCode::ALL {
+            let zh_text = zh.error_message(code);
+            let en_text = en.error_message(code);
+            assert!(
+                !zh_text.trim().is_empty(),
+                "empty zh-CN message for ErrorCode::{code:?}"
+            );
+            assert!(
+                !en_text.trim().is_empty(),
+                "empty en-US message for ErrorCode::{code:?}"
+            );
+            assert!(
+                !contains_cjk(en_text),
+                "unexpected CJK in en-US message for ErrorCode::{code:?}: {en_text}"
+            );
+            if code != ErrorCode::Unknown {
+                assert_ne!(
+                    zh_text,
+                    zh.text(StringKey::ErrorUnknown),
+                    "zh-CN fell back to Unknown for ErrorCode::{code:?}"
+                );
+                assert_ne!(
+                    en_text,
+                    en.text(StringKey::ErrorUnknown),
+                    "en-US fell back to Unknown for ErrorCode::{code:?}"
+                );
+            }
+        }
+
+        for &reason in PasteFailureReason::ALL {
+            let zh_text = zh.paste_failure_message(reason);
+            let en_text = en.paste_failure_message(reason);
+            assert!(
+                !zh_text.trim().is_empty(),
+                "empty zh-CN message for PasteFailureReason::{reason:?}"
+            );
+            assert!(
+                !en_text.trim().is_empty(),
+                "empty en-US message for PasteFailureReason::{reason:?}"
+            );
+            assert!(
+                !contains_cjk(en_text),
+                "unexpected CJK in en-US message for PasteFailureReason::{reason:?}: {en_text}"
+            );
+            if reason != PasteFailureReason::Unknown {
+                assert_ne!(
+                    zh_text,
+                    zh.text(StringKey::PasteFailureUnknown),
+                    "zh-CN fell back to Unknown for PasteFailureReason::{reason:?}"
+                );
+                assert_ne!(
+                    en_text,
+                    en.text(StringKey::PasteFailureUnknown),
+                    "en-US fell back to Unknown for PasteFailureReason::{reason:?}"
+                );
+            }
+        }
+
+        // 缩略图与设置降级默认提示均通过 StringKey 覆盖中英文
+        assert!(!zh.text(StringKey::ThumbnailDegradedNotice).is_empty());
+        assert!(!contains_cjk(en.text(StringKey::ThumbnailDegradedNotice)));
+        assert!(!zh.text(StringKey::SettingsDegradationFallback).is_empty());
+        assert!(!contains_cjk(
+            en.text(StringKey::SettingsDegradationFallback)
+        ));
     }
 
     /// 自动粘贴命令发送状态只确认命令已发送，不得宣称目标应用已完成插入

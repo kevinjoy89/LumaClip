@@ -6,10 +6,8 @@
 use crate::ui::stable_error_code;
 use crate::{Locale, Localizer, StringKey};
 use lumaclip_application::settings::{
-    SETTINGS_CORRUPT_ERROR_CODE, SETTINGS_CORRUPT_MESSAGE, SETTINGS_READ_FAILED_ERROR_CODE,
-    SETTINGS_READ_FAILED_MESSAGE, SETTINGS_VERSION_UNSUPPORTED_ERROR_CODE,
-    SETTINGS_VERSION_UNSUPPORTED_MESSAGE, SETTINGS_WRITE_FAILED_ERROR_CODE,
-    SETTINGS_WRITE_FAILED_MESSAGE,
+    SETTINGS_CORRUPT_ERROR_CODE, SETTINGS_READ_FAILED_ERROR_CODE,
+    SETTINGS_VERSION_UNSUPPORTED_ERROR_CODE, SETTINGS_WRITE_FAILED_ERROR_CODE,
 };
 use lumaclip_application::PortError;
 #[cfg(target_os = "macos")]
@@ -201,23 +199,25 @@ pub fn preferred_startup_hotkey(persisted: Option<&str>, default_hotkey: &str) -
 /// @param code 设置加载降级的稳定错误码
 /// @return 面向用户的脱敏设置降级说明
 pub fn settings_degradation_notice(code: &str) -> String {
-    match code {
-        SETTINGS_CORRUPT_ERROR_CODE => {
-            format!("{SETTINGS_CORRUPT_MESSAGE}（{SETTINGS_CORRUPT_ERROR_CODE}）")
-        }
-        SETTINGS_VERSION_UNSUPPORTED_ERROR_CODE => {
-            format!(
-                "{SETTINGS_VERSION_UNSUPPORTED_MESSAGE}（{SETTINGS_VERSION_UNSUPPORTED_ERROR_CODE}）"
-            )
-        }
-        SETTINGS_READ_FAILED_ERROR_CODE => {
-            format!("{SETTINGS_READ_FAILED_MESSAGE}（{SETTINGS_READ_FAILED_ERROR_CODE}）")
-        }
-        SETTINGS_WRITE_FAILED_ERROR_CODE => {
-            format!("{SETTINGS_WRITE_FAILED_MESSAGE}（{SETTINGS_WRITE_FAILED_ERROR_CODE}）")
-        }
-        _ => "设置加载发生降级，自动粘贴已关闭并采用安全默认值".to_owned(),
-    }
+    settings_degradation_notice_for(Locale::ZhCn, code)
+}
+
+/// 生成指定语言的设置加载降级脱敏提示
+///
+/// 通过 `StringKey` 可翻译资源渲染，不包含设置文件路径或原始内容
+///
+/// @param locale 目标界面语言
+/// @param code 设置加载降级的稳定错误码
+/// @return 本地化且脱敏的设置降级说明
+pub fn settings_degradation_notice_for(locale: Locale, code: &str) -> String {
+    let key = match code {
+        SETTINGS_CORRUPT_ERROR_CODE => StringKey::ErrorSettingsCorrupt,
+        SETTINGS_VERSION_UNSUPPORTED_ERROR_CODE => StringKey::ErrorSettingsVersionUnsupported,
+        SETTINGS_READ_FAILED_ERROR_CODE => StringKey::ErrorSettingsReadFailed,
+        SETTINGS_WRITE_FAILED_ERROR_CODE => StringKey::ErrorSettingsWriteFailed,
+        _ => StringKey::SettingsDegradationFallback,
+    };
+    Localizer::new(locale).text(key).to_owned()
 }
 
 /// 生成剪贴板观察器不可用时的脱敏日志

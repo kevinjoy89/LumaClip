@@ -5,7 +5,9 @@
 //! @author LumaClip Contributors
 //! @since 2026-12-24
 
-use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SensitiveState, UiCommand, UiEvent};
+use clipboard_domain::{
+    ClipKind, ClipRecord, ErrorCode, PasteMode, SensitiveState, UiCommand, UiEvent,
+};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeDiagnostics, FakeForeground,
     FakeGlobalHotkey, FakeHistory,
@@ -453,8 +455,7 @@ fn unwritable_settings_directory_reports_error_and_keeps_in_memory_change() {
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "settings_write_failed".into(),
-            message: "设置文件无法保存，本次运行继续使用内存中的设置".into(),
+            code: ErrorCode::SettingsWriteFailed,
         }]
     );
     assert!(!service.auto_paste_enabled());
@@ -524,8 +525,7 @@ fn hotkey_conflict_does_not_replace_persisted_shortcut() {
     assert_eq!(
         service.replace_global_hotkey("Ctrl+Alt+L"),
         vec![UiEvent::Error {
-            code: "hotkey_conflict".into(),
-            message: "快捷键已被占用".into(),
+            code: ErrorCode::HotkeyConflict,
         }]
     );
     assert_eq!(service.registered_hotkey(), Some("Ctrl+Shift+V"));
