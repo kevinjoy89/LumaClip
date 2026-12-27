@@ -502,6 +502,10 @@ pub enum UiEvent {
         process_name: String,
         ignored: bool,
     },
+    /// 已忽略来源应用的完整规范化列表已更新（确定性升序）
+    IgnoredSourceAppsChanged {
+        apps: Vec<String>,
+    },
     Error {
         code: ErrorCode,
     },

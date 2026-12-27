@@ -274,6 +274,8 @@ pub enum CaptureStorageOutput {
         paused: bool,
         /// 构建完成时的自动粘贴开关
         auto_paste_enabled: bool,
+        /// 构建完成时已持久化的规范化已忽略来源应用列表（升序）
+        ignored_source_apps: Vec<String>,
     },
     /// actor 工作线程无法构建核心时的启动错误
     StartupFailed {
@@ -630,6 +632,13 @@ impl CaptureStorageCore {
     /// @return `true` 表示后续选择将尝试自动粘贴
     pub fn auto_paste_enabled(&self) -> bool {
         self.auto_paste_enabled
+    }
+
+    /// 返回当前已忽略来源应用的确定性升序规范化列表
+    ///
+    /// @return 按字典序升序排列的规范化来源应用标识
+    pub fn ignored_source_apps(&self) -> Vec<String> {
+        self.history.ignored_source_apps()
     }
 
     /// 判断历史核心是否仍有待推进的缩略图恢复任务
@@ -2424,6 +2433,7 @@ fn run_capture_storage_actor_with_builder<F>(
                 revision: core.history_revision(),
                 paused: core.capture_paused(),
                 auto_paste_enabled: core.auto_paste_enabled(),
+                ignored_source_apps: core.ignored_source_apps(),
             };
             if outputs.send(ready).is_err() {
                 return;
@@ -3908,10 +3918,15 @@ mod tests {
             outputs.as_slice(),
             [CaptureStorageOutput::Committed(batch)]
                 if batch.revision == 6
-                    && batch.events == vec![UiEvent::SourceAppIgnoreChanged {
-                        process_name: "secret.app".into(),
-                        ignored: true,
-                    }]
+                    && batch.events == vec![
+                        UiEvent::SourceAppIgnoreChanged {
+                            process_name: "secret.app".into(),
+                            ignored: true,
+                        },
+                        UiEvent::IgnoredSourceAppsChanged {
+                            apps: vec!["secret.app".into()],
+                        },
+                    ]
         ));
     }
 
@@ -5298,6 +5313,7 @@ mod tests {
                 revision: 1,
                 paused: true,
                 auto_paste_enabled: false,
+                ignored_source_apps: Vec::new(),
             }
         );
         let actual_thread = builder_thread
@@ -5337,5 +5353,38 @@ mod tests {
                 if error.code == CAPTURE_STORAGE_ACTOR_ERROR_OUTPUT_CHANNEL_CLOSED
         ));
         actor.join().expect("失败后线程应正常退出");
+    }
+
+    /// 验证 actor 启动 Ready 快照携带规范化升序的已忽略来源应用列表
+    #[test]
+    fn spawn_with_builder_reports_initial_ignored_source_apps_sorted() {
+        let actor = CaptureStorageActor::spawn_with_output_capacity_and_builder(
+            || {
+                let history = FakeHistory::with_ignored_source_apps([
+                    "\"/Applications/Zoom.app\" --flag",
+                    "1Password",
+                    "1password",
+                    "   ",
+                ]);
+                Ok(CaptureStorageCore::new(history))
+            },
+            4,
+        )
+        .expect("actor 应启动");
+
+        let output = actor
+            .recv_output_timeout(TEST_TIMEOUT)
+            .expect("输出通道不应关闭")
+            .expect("应收到核心就绪输出");
+        assert_eq!(
+            output,
+            CaptureStorageOutput::Ready {
+                revision: 0,
+                paused: false,
+                auto_paste_enabled: true,
+                ignored_source_apps: vec!["1password".into(), "zoom.app".into()],
+            }
+        );
+        actor.join().expect("actor 应正常关闭");
     }
 }

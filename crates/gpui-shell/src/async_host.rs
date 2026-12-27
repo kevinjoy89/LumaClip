@@ -1165,6 +1165,8 @@ pub struct AsyncResidentHost {
     pending_confirm_clear_request_id: Option<u64>,
     /// 已提交但尚未收到输出的清空全部确认请求标识
     pending_request_clear_all_id: Option<u64>,
+    /// 已提交但尚未收到输出的添加忽略来源应用请求标识
+    pending_add_ignored_source_app_request_id: Option<u64>,
     /// 是否已经请求关闭
     shutdown_requested: bool,
     /// 关闭开始时执行一次的可选外部通知
@@ -1238,6 +1240,7 @@ impl AsyncResidentHost {
             pending_foreground_restore: None,
             pending_confirm_clear_request_id: None,
             pending_request_clear_all_id: None,
+            pending_add_ignored_source_app_request_id: None,
             shutdown_requested: false,
             shutdown_hook: None,
             actor_output_closed_reported: false,
@@ -1555,6 +1558,34 @@ impl AsyncResidentHost {
                 Ok(())
             }
             TrayCommand::ConfigureHotkey { shortcut } => self.configure_hotkey(shortcut),
+            TrayCommand::BeginIgnoredSourceAppInput => {
+                self.projection.view.settings_visible = true;
+                self.projection.view.ui.begin_ignored_source_app_input();
+                Ok(())
+            }
+            TrayCommand::SetSourceAppIgnored {
+                process_name,
+                ignored,
+            } => {
+                let request_id = self.allocate_request_id();
+                if ignored {
+                    self.pending_add_ignored_source_app_request_id = Some(request_id);
+                }
+                if let Err(error) = self.submit_command_with_id(
+                    request_id,
+                    CaptureStorageCommand::SetSourceAppIgnored {
+                        process_name,
+                        ignored,
+                    },
+                ) {
+                    if ignored && self.pending_add_ignored_source_app_request_id == Some(request_id)
+                    {
+                        self.pending_add_ignored_source_app_request_id = None;
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }
             TrayCommand::ClearHistory => {
                 self.submit_command(CaptureStorageCommand::ClearHistory)?;
                 Ok(())
@@ -1878,6 +1909,7 @@ impl AsyncResidentHost {
         self.pending_clipboard_event = None;
         self.pending_confirm_clear_request_id = None;
         self.pending_request_clear_all_id = None;
+        self.pending_add_ignored_source_app_request_id = None;
         self.cancel_pending_foreground_restore();
         if let Some(actor) = self.actor.as_ref() {
             let _ = actor.request_shutdown();
@@ -1932,6 +1964,10 @@ impl AsyncResidentHost {
             self.projection.view.ui.hotkey_draft = text;
             return Ok(());
         }
+        if self.projection.view.ui.ignored_source_app_input_active {
+            self.projection.view.ui.ignored_source_app_draft = text;
+            return Ok(());
+        }
         self.projection.view.ui.set_search_text(text.clone());
         self.projection.view.library.set_search_text(text.clone());
         let limit = if self.projection.view.library_visible {
@@ -1950,6 +1986,10 @@ impl AsyncResidentHost {
     fn handle_escape_input(&mut self) -> Result<(), PortError> {
         if self.projection.view.ui.hotkey_input_active {
             self.projection.view.ui.cancel_hotkey_input();
+            return Ok(());
+        }
+        if self.projection.view.ui.ignored_source_app_input_active {
+            self.projection.view.ui.cancel_ignored_source_app_input();
             return Ok(());
         }
         if self.projection.view.settings_visible {
@@ -2038,6 +2078,22 @@ impl AsyncResidentHost {
                 KeyInput::Enter => {
                     let shortcut = self.projection.view.ui.hotkey_draft.clone();
                     self.dispatch_tray(TrayCommand::ConfigureHotkey { shortcut })
+                }
+                _ => Ok(()),
+            };
+        }
+        if self.projection.view.ui.ignored_source_app_input_active {
+            return match key {
+                KeyInput::Escape => {
+                    self.projection.view.ui.cancel_ignored_source_app_input();
+                    Ok(())
+                }
+                KeyInput::Enter => {
+                    let process_name = self.projection.view.ui.ignored_source_app_draft.clone();
+                    self.dispatch_tray(TrayCommand::SetSourceAppIgnored {
+                        process_name,
+                        ignored: true,
+                    })
                 }
                 _ => Ok(()),
             };
@@ -3178,9 +3234,15 @@ impl AsyncResidentHost {
                 revision,
                 paused,
                 auto_paste_enabled,
+                ignored_source_apps,
             } => {
                 self.projection.view.capture_paused = paused;
                 self.projection.view.auto_paste_enabled = auto_paste_enabled;
+                self.projection
+                    .view
+                    .ui
+                    .set_ignored_source_apps(ignored_source_apps);
+                self.projection.touch();
                 self.pause_gate.set_paused(paused);
                 self.sync_actor_revision(revision);
                 if self
@@ -3212,6 +3274,12 @@ impl AsyncResidentHost {
                         self.projection.view.library.clear_all_confirmation_pending = false;
                     }
                     self.pending_confirm_clear_request_id = None;
+                }
+                if self.pending_add_ignored_source_app_request_id == Some(request_id) {
+                    if !has_error {
+                        self.projection.view.ui.finish_ignored_source_app_input();
+                    }
+                    self.pending_add_ignored_source_app_request_id = None;
                 }
                 let revision_advanced = self.projection.advance_history_revision(revision);
                 if revision_advanced {
@@ -3258,6 +3326,11 @@ impl AsyncResidentHost {
                 }
                 if request_id.is_some() && self.pending_confirm_clear_request_id == request_id {
                     self.pending_confirm_clear_request_id = None;
+                }
+                if request_id.is_some()
+                    && self.pending_add_ignored_source_app_request_id == request_id
+                {
+                    self.pending_add_ignored_source_app_request_id = None;
                 }
                 self.report_error(error);
                 self.sync_actor_revision(revision);
@@ -3380,6 +3453,13 @@ impl AsyncResidentHost {
                 self.projection.view.library.clear_all_confirmation_pending = false;
             }
             self.pending_confirm_clear_request_id = None;
+        }
+        if request_id.is_some() && self.pending_add_ignored_source_app_request_id == request_id {
+            if !has_error {
+                self.projection.view.ui.finish_ignored_source_app_input();
+                self.projection.touch();
+            }
+            self.pending_add_ignored_source_app_request_id = None;
         }
         if outcome.search_refresh_required {
             self.latest_detail_request = None;
@@ -5485,7 +5565,8 @@ mod tests {
         capabilities.set_status(
             "foreground_window",
             CapabilityStatus::Unavailable {
-                reason: "未授予前台恢复权限".into(),
+                reason:
+                    lumaclip_application::CapabilityUnavailableReason::ForegroundRestoreUnavailable,
             },
         );
         let TestHost {
@@ -5959,26 +6040,28 @@ mod tests {
             .with_capabilities(capabilities.clone());
 
         let auto_paste_unavailable = CapabilityStatus::Unavailable {
-            reason: "自动粘贴不可用".into(),
+            reason:
+                lumaclip_application::CapabilityUnavailableReason::AutoPastePermissionUnavailable,
         };
-        capabilities.set_status("auto_paste", auto_paste_unavailable.clone());
+        capabilities.set_status("auto_paste", auto_paste_unavailable);
         host.request_open_quick_picker()
             .expect("打开快速选择器应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
         assert_eq!(host.view().capabilities.auto_paste, auto_paste_unavailable);
 
         let clipboard_unavailable = CapabilityStatus::Unavailable {
-            reason: "剪切板不可用".into(),
+            reason:
+                lumaclip_application::CapabilityUnavailableReason::ClipboardPermissionUnavailable,
         };
-        capabilities.set_status("clipboard", clipboard_unavailable.clone());
+        capabilities.set_status("clipboard", clipboard_unavailable);
         host.request_open_library().expect("打开 Library 应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
         assert_eq!(host.view().capabilities.clipboard, clipboard_unavailable);
 
         let foreground_unavailable = CapabilityStatus::Unavailable {
-            reason: "前台恢复不可用".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::ForegroundRestoreUnavailable,
         };
-        capabilities.set_status("foreground_window", foreground_unavailable.clone());
+        capabilities.set_status("foreground_window", foreground_unavailable);
         host.dispatch_tray(TrayCommand::OpenSettings)
             .expect("打开设置应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
@@ -5988,9 +6071,9 @@ mod tests {
         );
 
         let hotkey_unavailable = CapabilityStatus::Unavailable {
-            reason: "全局快捷键不可用".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::HotkeyUnavailable,
         };
-        capabilities.set_status("global_hotkey", hotkey_unavailable.clone());
+        capabilities.set_status("global_hotkey", hotkey_unavailable);
         host.dispatch_tray(TrayCommand::ConfigureHotkey {
             shortcut: "Ctrl+Alt+K".into(),
         })
@@ -6742,6 +6825,79 @@ mod tests {
         assert_eq!(host.view().library.search_text, "");
         assert!(pump_until(&mut host, |host| {
             host.view().library.results.len() == 3
+        }));
+    }
+
+    #[test]
+    fn async_host_syncs_ignored_source_apps_on_ready_and_manages_rules() {
+        let pause_gate = ClipboardPauseGate::new();
+        let (clipboard, _) = RecordingClipboard::succeeding();
+        let clipboard_worker =
+            ClipboardIoWorker::spawn(IdleObserver, clipboard, pause_gate.clone())
+                .expect("测试剪贴板 worker 应可启动");
+        let actor_pause_gate = pause_gate.clone();
+        let actor = CaptureStorageActor::spawn_with(move || {
+            Ok(
+                CaptureStorageCore::new(FakeHistory::with_ignored_source_apps([
+                    "Zoom",
+                    "1Password",
+                ]))
+                .with_pause_gate(actor_pause_gate),
+            )
+        })
+        .expect("测试 actor 应可启动");
+        let mut host = AsyncResidentHost::new(
+            actor,
+            clipboard_worker,
+            None,
+            Box::new(FakeDeferredForeground::new("editor")),
+            ThumbnailCache::new(),
+            ShellProjection::new(initial_view()),
+        );
+
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.ignored_source_apps == vec!["1password", "zoom"]
+        }));
+
+        host.dispatch_tray(TrayCommand::BeginIgnoredSourceAppInput)
+            .expect("进入忽略应用录入应成功");
+        host.dispatch_input(ShellInput::TextInput("   ".into()))
+            .expect("更新草案应成功");
+        host.dispatch_input(ShellInput::Key(KeyInput::Enter))
+            .expect("提交空值应入队");
+        assert!(pump_until(&mut host, |host| {
+            host.ui_events.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::Error { code } if *code == ErrorCode::SourceAppInvalid
+                )
+            })
+        }));
+        assert!(host.view().ui.ignored_source_app_input_active);
+        assert_eq!(
+            host.view().ui.status_message.as_deref(),
+            Some("来源应用标识无效")
+        );
+
+        host.dispatch_input(ShellInput::TextInput(
+            "\"/Applications/Bitwarden.app\" --hidden".into(),
+        ))
+        .expect("更新草案应成功");
+        host.dispatch_input(ShellInput::Key(KeyInput::Enter))
+            .expect("提交有效来源应用应入队");
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.ignored_source_apps == vec!["1password", "bitwarden.app", "zoom"]
+                && !host.view().ui.ignored_source_app_input_active
+                && host.view().ui.ignored_source_app_draft.is_empty()
+        }));
+
+        host.dispatch_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "bitwarden.app".into(),
+            ignored: false,
+        })
+        .expect("取消忽略应入队");
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.ignored_source_apps == vec!["1password", "zoom"]
         }));
     }
 }

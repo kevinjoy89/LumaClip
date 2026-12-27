@@ -39,11 +39,18 @@ pub struct SourceApp {
 ## 查询接口
 
 ```rust
+pub enum PinnedFilter {
+    All,
+    PinnedOnly,
+    UnpinnedOnly,
+}
+
 pub struct SearchQuery {
     pub text: String,
     pub offset: u32,
     pub limit: u32,
-    pub include_pinned: bool,
+    pub kind: Option<ClipKind>,
+    pub pinned_filter: PinnedFilter,
 }
 
 pub struct SearchPage {
@@ -198,6 +205,10 @@ pub enum UiEvent {
         process_name: String,
         ignored: bool,
     },
+    /// 已忽略来源应用的完整规范化列表已更新（确定性升序）
+    IgnoredSourceAppsChanged {
+        apps: Vec<String>,
+    },
     Error { code: ErrorCode },
 }
 ```
@@ -206,7 +217,7 @@ pub enum UiEvent {
 
 - **删除撤销（Delete Undo）**：单条（`Delete`）或批量（`DeleteMany`）删除后在内存中保留 10 秒单个撤销槽，可通过 `UndoDelete` 恢复；在窗口关闭后重开且未超时时仍可用。`ClearHistory`、已确认的 `ClearAll`、自动保留清理或应用退出会清空撤销槽并发送 `DeleteUndoUnavailable`。
 - **清空全部确认（Clear All Confirmation）**：`ClearAll` 仅触发 `ClearAllConfirmationRequired`；未确认前调用 `ConfirmClearAll` 会返回 `Error { code: ErrorCode::ClearAllConfirmationRequired }`；`CancelClearAll`、关闭窗口或切换视图会取消确认状态并发送 `ClearAllConfirmationCancelled`。
-- **来源应用忽略规则（Source App Ignore Rule）**：`SetSourceAppIgnored` 规范化进程名后持久化，仅阻止未来采集，不删除或隐藏已有或固定条目；空或非法标识返回 `Error { code: ErrorCode::SourceAppInvalid }`。
+- **来源应用忽略规则（Source App Ignore Rule）**：`SetSourceAppIgnored` 规范化进程名后持久化，仅阻止未来采集，不删除或隐藏已有或固定条目；空或非法标识返回 `Error { code: ErrorCode::SourceAppInvalid }`。应用服务与存储 actor 在启动时（`CaptureStorageOutput::Ready` 与同步壳初始化）及每次规则变更后（`UiEvent::IgnoredSourceAppsChanged`）向界面同步完整的确定性升序规范化列表。
 - **快速选择器锁定（Quick Picker Lock）**：锁定为界面会话级状态（壳层 `ToggleQuickPickerLock` / `QuickPickerState::toggle_lock`），不写入磁盘设置、不跨重启保留；锁定期间阻止失焦自动隐藏，并阻止全局快捷键重置当前选择器。按 `Escape`、成功完成选择、切换视图或退出时解除锁定；写回或自动粘贴失败时保持选择器打开与锁定状态。
 - **原生调用边界**：原生 GPUI 壳层直接通过 Rust 类型与 `ApplicationService` / `CaptureStorageActor` 交互，不经过 JSON 序列化 IPC。
 - **隐私与本地化**：错误与自动粘贴失败事件仅传递稳定枚举码；设置降级、缩略图降级及界面回退提示均由可翻译资源（`StringKey`）按当前语言渲染，界面层不反解析错误文本或提示模板。

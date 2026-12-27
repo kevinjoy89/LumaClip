@@ -307,6 +307,7 @@ impl HistoryCore {
             .unwrap_or_default()
             .into_iter()
             .map(|name| normalize_source_app_name(&name))
+            .filter(|name| !name.is_empty())
             .collect();
         Self {
             history: HistoryService::new(history),
@@ -386,6 +387,15 @@ impl HistoryCore {
     /// @return 历史服务的可变引用
     pub fn history_service(&mut self) -> &mut HistoryService {
         &mut self.history
+    }
+
+    /// 返回当前已忽略来源应用的确定性升序规范化列表
+    ///
+    /// @return 按字典序升序排列的规范化来源应用标识
+    pub fn ignored_source_apps(&self) -> Vec<String> {
+        let mut apps = self.ignored_source_apps.iter().cloned().collect::<Vec<_>>();
+        apps.sort();
+        apps
     }
 
     /// 读取当前是否处于暂停采集状态
@@ -1036,12 +1046,16 @@ impl HistoryCore {
         } else {
             self.ignored_source_apps.remove(&process_name);
         }
+        let apps = self.ignored_source_apps();
         let batch = self.committed(
             request_id,
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name,
-                ignored,
-            }],
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name,
+                    ignored,
+                },
+                UiEvent::IgnoredSourceAppsChanged { apps },
+            ],
             Vec::new(),
             Vec::new(),
             Vec::new(),
@@ -1810,10 +1824,15 @@ mod tests {
         assert_eq!(batch.revision, 1);
         assert_eq!(
             batch.events,
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "password.manager".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "password.manager".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["password.manager".into()],
+                },
+            ]
         );
 
         let failing = HistoryCore::new(

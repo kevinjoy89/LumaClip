@@ -20,7 +20,7 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          for script in scripts/release/*.sh scripts/benchmark/*.sh scripts/ci/*.sh; do
+          for script in scripts/release/*.sh scripts/benchmark/*.sh scripts/ci/*.sh packaging/macos/*.sh; do
             bash -n "$script"
           done
       - name: Test installed clipboard smoke clipboard handling

@@ -4,8 +4,9 @@ use crate::macos::{
 };
 use crate::native_command::{now_ms, plain_fallback_text};
 use crate::{
-    CapabilityStatus, ClipboardRepresentation, ClipboardRepresentations, PortError,
-    CLIPBOARD_SIZE_LIMIT_ERROR_CODE, MAX_CLIPBOARD_OBJECT_BYTES,
+    CapabilityStatus, CapabilityUnavailableReason, ClipboardRepresentation,
+    ClipboardRepresentations, PortError, CLIPBOARD_SIZE_LIMIT_ERROR_CODE,
+    MAX_CLIPBOARD_OBJECT_BYTES,
 };
 use clipboard_domain::{PasteMode, SensitiveState, SourceApp};
 use std::fmt;
@@ -4324,15 +4325,60 @@ fn helper_supervisor_port_error(error: &HelperSupervisorError) -> PortError {
     helper_port_error(error.code())
 }
 
+/// 将 helper 错误码映射为强类型能力不可用原因
+///
+/// @param code helper 稳定错误码
+/// @return 不包含原始系统错误或剪切板正文的强类型原因
+fn helper_unavailable_reason(code: HelperErrorCode) -> CapabilityUnavailableReason {
+    match code {
+        HelperErrorCode::ClipboardUnavailable => {
+            CapabilityUnavailableReason::MacosClipboardUnavailable
+        }
+        HelperErrorCode::ClipboardReadFailed => {
+            CapabilityUnavailableReason::MacosClipboardReadFailed
+        }
+        HelperErrorCode::ClipboardWriteFailed => {
+            CapabilityUnavailableReason::MacosClipboardWriteFailed
+        }
+        HelperErrorCode::ClipboardWriteOutcomeUnknown => {
+            CapabilityUnavailableReason::MacosClipboardWriteOutcomeUnknown
+        }
+        HelperErrorCode::ClipboardSizeLimitExceeded => {
+            CapabilityUnavailableReason::MacosClipboardSizeLimitExceeded
+        }
+        HelperErrorCode::ClipboardMetadataLimitExceeded => {
+            CapabilityUnavailableReason::MacosClipboardMetadataLimitExceeded
+        }
+        HelperErrorCode::ClipboardItemLimitExceeded => {
+            CapabilityUnavailableReason::MacosClipboardItemLimitExceeded
+        }
+        HelperErrorCode::ClipboardTypeLimitExceeded => {
+            CapabilityUnavailableReason::MacosClipboardTypeLimitExceeded
+        }
+        HelperErrorCode::HelperProtocolError => {
+            CapabilityUnavailableReason::MacosClipboardHelperProtocolError
+        }
+        HelperErrorCode::HelperTimedOut => {
+            CapabilityUnavailableReason::MacosClipboardHelperTimedOut
+        }
+        HelperErrorCode::HelperProcessFailed => {
+            CapabilityUnavailableReason::MacosClipboardHelperProcessFailed
+        }
+        HelperErrorCode::HelperQuarantined => {
+            CapabilityUnavailableReason::MacosClipboardHelperQuarantined
+        }
+    }
+}
+
 /// 把 helper 能力布尔值转换为平台能力状态
 ///
 /// @param available helper 是否声明能力可用
-/// @param fallback_reason helper 未提供具体错误码时的固定说明
+/// @param fallback_reason helper 未提供具体错误码时的强类型原因
 /// @param error_code helper 返回的降级错误码
 /// @return 平台能力状态
 fn helper_capability_status(
     available: bool,
-    fallback_reason: &str,
+    fallback_reason: CapabilityUnavailableReason,
     error_code: Option<HelperErrorCode>,
 ) -> CapabilityStatus {
     if available {
@@ -4340,9 +4386,8 @@ fn helper_capability_status(
     } else {
         CapabilityStatus::Unavailable {
             reason: error_code
-                .map(helper_error_message)
-                .unwrap_or(fallback_reason)
-                .to_owned(),
+                .map(helper_unavailable_reason)
+                .unwrap_or(fallback_reason),
         }
     }
 }
@@ -4731,22 +4776,22 @@ where
         MacClipboardCapabilities {
             clipboard: helper_capability_status(
                 capabilities.clipboard_available,
-                "macOS 剪切板当前不可用",
+                CapabilityUnavailableReason::MacosClipboardUnavailable,
                 capabilities.error_code,
             ),
             source_app: helper_capability_status(
                 capabilities.source_app_available,
-                "macOS 来源应用信息当前不可用",
+                CapabilityUnavailableReason::MacosSourceAppUnavailable,
                 None,
             ),
             accessibility: CapabilityStatus::Unavailable {
-                reason: "该能力由宿主应用单独探测".into(),
+                reason: CapabilityUnavailableReason::HostProbedSeparately,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "该能力由宿主应用单独探测".into(),
+                reason: CapabilityUnavailableReason::HostProbedSeparately,
             },
             foreground_window: CapabilityStatus::Unavailable {
-                reason: "该能力由宿主应用单独探测".into(),
+                reason: CapabilityUnavailableReason::HostProbedSeparately,
             },
         }
     }
@@ -6066,10 +6111,10 @@ mod tests {
 
         let mut unavailable = MacClipboardCapabilities::available();
         unavailable.clipboard = CapabilityStatus::Unavailable {
-            reason: "internal-secret-reason".into(),
+            reason: CapabilityUnavailableReason::Unknown,
         };
         unavailable.source_app = CapabilityStatus::Unavailable {
-            reason: "internal-secret-reason".into(),
+            reason: CapabilityUnavailableReason::Unknown,
         };
         let mapped = helper_capabilities_from_mac(&unavailable);
         assert_eq!(
@@ -6081,11 +6126,10 @@ mod tests {
                 error_code: Some(HelperErrorCode::ClipboardUnavailable),
             }
         );
-        assert!(!format!("{mapped:?}").contains("internal-secret-reason"));
 
         let mut source_app_unavailable = MacClipboardCapabilities::available();
         source_app_unavailable.source_app = CapabilityStatus::Unavailable {
-            reason: "internal-secret-reason".into(),
+            reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
         };
         assert_eq!(
             helper_capabilities_from_mac(&source_app_unavailable),
@@ -7702,7 +7746,7 @@ mod tests {
         assert_eq!(
             degraded.source_app,
             CapabilityStatus::Unavailable {
-                reason: "macOS 来源应用信息当前不可用".into(),
+                reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
             }
         );
     }

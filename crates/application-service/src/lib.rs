@@ -2408,16 +2408,304 @@ impl PortError {
     }
 }
 
+/// 平台能力不可用的强类型稳定原因
+///
+/// 原因枚举取代跨层传递的自由中文文本，界面层按该枚举映射到各语言的可翻译资源
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CapabilityUnavailableReason {
+    /// 全局快捷键尚未注册
+    HotkeyNotRegistered,
+    /// 全局快捷键已被其他应用占用
+    HotkeyConflict,
+    /// 全局快捷键后端暂时不可用
+    HotkeyUnavailable,
+    /// 当前平台未接入剪切板边界
+    ClipboardBoundaryNotConnected,
+    /// 当前平台未接入全局快捷键边界
+    GlobalHotkeyBoundaryNotConnected,
+    /// 当前平台未接入自动粘贴边界
+    AutoPasteBoundaryNotConnected,
+    /// 当前平台未接入前台窗口边界
+    ForegroundWindowBoundaryNotConnected,
+    /// 该能力由宿主应用单独探测
+    HostProbedSeparately,
+    /// macOS 剪切板能力正在后台探测
+    MacosClipboardProbing,
+    /// macOS Accessibility 授权状态正在后台探测
+    MacosAccessibilityProbing,
+    /// macOS 自动粘贴能力正在后台探测
+    MacosAutoPasteProbing,
+    /// macOS 来源应用能力正在后台探测
+    MacosSourceAppProbing,
+    /// macOS 原前台窗口能力正在后台探测
+    MacosForegroundWindowProbing,
+    /// 未获得 macOS Accessibility 辅助功能权限
+    MacosAccessibilityRequired,
+    /// 当前构建无法独立确认 macOS Accessibility 授权
+    MacosAccessibilityUnverifiable,
+    /// macOS Accessibility 授权状态当前不可用
+    MacosAccessibilityUnavailable,
+    /// 当前会话无法访问 NSPasteboard
+    MacosPasteboardUnavailable,
+    /// AppKit NSPasteboard 不可用，仅保留纯文本写回
+    MacosPasteboardFallbackPlainTextOnly,
+    /// AppKit NSPasteboard 不可用，外部命令能力由后台探测确认
+    MacosPasteboardProbingInBackground,
+    /// 未找到可用的 macOS 剪切板边界
+    MacosNoClipboardBoundary,
+    /// 自动粘贴需要可独立确认的 macOS Accessibility 授权
+    MacosAutoPasteRequiresAccessibility,
+    /// 未找到 osascript 自动粘贴边界
+    MacosAutoPasteOsascriptUnavailable,
+    /// System Events 自动化查询不可用
+    MacosAutoPasteSystemEventsUnavailable,
+    /// macOS 自动化能力由后台探测确认
+    MacosAutoPasteProbingInBackground,
+    /// macOS 自动粘贴能力当前不可用
+    MacosAutoPasteUnavailable,
+    /// macOS 来源应用信息当前不可用
+    MacosSourceAppUnavailable,
+    /// NSWorkspace 未返回当前前台应用
+    MacosForegroundAppUnavailable,
+    /// macOS 剪切板 helper 不可用
+    MacosClipboardHelperUnavailable,
+    /// macOS 剪切板 helper 请求超时
+    MacosClipboardHelperTimedOut,
+    /// macOS 剪切板 helper 响应无效
+    MacosClipboardHelperProtocolError,
+    /// macOS 剪切板 helper 进程不可用
+    MacosClipboardHelperProcessFailed,
+    /// 当前变化版本读取失败，等待下一次剪切板变化
+    MacosClipboardHelperQuarantined,
+    /// macOS 剪切板当前不可用
+    MacosClipboardUnavailable,
+    /// 无法读取 macOS 剪切板
+    MacosClipboardReadFailed,
+    /// 无法写入 macOS 剪切板
+    MacosClipboardWriteFailed,
+    /// 无法确认 macOS 剪切板写回结果
+    MacosClipboardWriteOutcomeUnknown,
+    /// 剪切板对象超过单项大小限制
+    MacosClipboardSizeLimitExceeded,
+    /// 剪切板元数据超过大小限制
+    MacosClipboardMetadataLimitExceeded,
+    /// 剪切板条目数量超过限制
+    MacosClipboardItemLimitExceeded,
+    /// 剪切板类型数量超过限制
+    MacosClipboardTypeLimitExceeded,
+    /// macOS 原生热键端口等待宿主消息循环接入
+    MacosHotkeyLoopNotConnected,
+    /// 未找到 powershell.exe 系统边界
+    WindowsPowerShellUnavailable,
+    /// Windows 原生热键端口等待宿主消息循环接入
+    WindowsHotkeyLoopNotConnected,
+    /// 当前进程没有可用的 X11 DISPLAY
+    X11DisplayUnavailable,
+    /// 仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip
+    X11XselOnlyMissingXclip,
+    /// 未找到 xclip 或 xsel 剪切板命令
+    X11ClipboardCommandUnavailable,
+    /// 未找到 xdotool，窗口恢复和自动粘贴不可用
+    X11XdotoolUnavailable,
+    /// X11 原生热键端口等待宿主消息循环接入
+    X11HotkeyLoopNotConnected,
+    /// 当前进程不是 Wayland 会话
+    WaylandNotWaylandSession,
+    /// 尚未探测 data-control 协议
+    WaylandDataControlNotProbed,
+    /// compositor 未发布 data-control 协议
+    WaylandDataControlProtocolUnavailable,
+    /// 未找到可用的 wl-paste/wl-copy data-control 边界
+    WaylandWlClipboardUnavailable,
+    /// 尚未探测 GlobalShortcuts portal
+    WaylandGlobalShortcutsNotProbed,
+    /// Wayland GlobalShortcuts portal 尚未接入
+    WaylandGlobalShortcutsNotIntegrated,
+    /// GlobalShortcuts portal 不可用
+    WaylandGlobalShortcutsUnavailable,
+    /// Wayland compositor 安全策略不保证自动粘贴
+    WaylandAutoPasteUnsupported,
+    /// Wayland 不提供可靠的原前台窗口恢复接口
+    WaylandForegroundRestoreUnsupported,
+    /// 剪切板权限或能力不可用
+    ClipboardPermissionUnavailable,
+    /// 自动粘贴权限不可用
+    AutoPastePermissionUnavailable,
+    /// 前台窗口恢复权限或能力不可用
+    ForegroundRestoreUnavailable,
+    /// 来源应用信息不可用
+    SourceAppUnavailable,
+    /// 窗口属性不可见
+    WindowPropertiesUnavailable,
+    /// 未知或未分类的能力不可用原因
+    Unknown,
+}
+
+impl CapabilityUnavailableReason {
+    /// 全部能力不可用原因变体列表，供穷举本地化与契约测试使用
+    pub const ALL: &'static [Self] = &[
+        Self::HotkeyNotRegistered,
+        Self::HotkeyConflict,
+        Self::HotkeyUnavailable,
+        Self::ClipboardBoundaryNotConnected,
+        Self::GlobalHotkeyBoundaryNotConnected,
+        Self::AutoPasteBoundaryNotConnected,
+        Self::ForegroundWindowBoundaryNotConnected,
+        Self::HostProbedSeparately,
+        Self::MacosClipboardProbing,
+        Self::MacosAccessibilityProbing,
+        Self::MacosAutoPasteProbing,
+        Self::MacosSourceAppProbing,
+        Self::MacosForegroundWindowProbing,
+        Self::MacosAccessibilityRequired,
+        Self::MacosAccessibilityUnverifiable,
+        Self::MacosAccessibilityUnavailable,
+        Self::MacosPasteboardUnavailable,
+        Self::MacosPasteboardFallbackPlainTextOnly,
+        Self::MacosPasteboardProbingInBackground,
+        Self::MacosNoClipboardBoundary,
+        Self::MacosAutoPasteRequiresAccessibility,
+        Self::MacosAutoPasteOsascriptUnavailable,
+        Self::MacosAutoPasteSystemEventsUnavailable,
+        Self::MacosAutoPasteProbingInBackground,
+        Self::MacosAutoPasteUnavailable,
+        Self::MacosSourceAppUnavailable,
+        Self::MacosForegroundAppUnavailable,
+        Self::MacosClipboardHelperUnavailable,
+        Self::MacosClipboardHelperTimedOut,
+        Self::MacosClipboardHelperProtocolError,
+        Self::MacosClipboardHelperProcessFailed,
+        Self::MacosClipboardHelperQuarantined,
+        Self::MacosClipboardUnavailable,
+        Self::MacosClipboardReadFailed,
+        Self::MacosClipboardWriteFailed,
+        Self::MacosClipboardWriteOutcomeUnknown,
+        Self::MacosClipboardSizeLimitExceeded,
+        Self::MacosClipboardMetadataLimitExceeded,
+        Self::MacosClipboardItemLimitExceeded,
+        Self::MacosClipboardTypeLimitExceeded,
+        Self::MacosHotkeyLoopNotConnected,
+        Self::WindowsPowerShellUnavailable,
+        Self::WindowsHotkeyLoopNotConnected,
+        Self::X11DisplayUnavailable,
+        Self::X11XselOnlyMissingXclip,
+        Self::X11ClipboardCommandUnavailable,
+        Self::X11XdotoolUnavailable,
+        Self::X11HotkeyLoopNotConnected,
+        Self::WaylandNotWaylandSession,
+        Self::WaylandDataControlNotProbed,
+        Self::WaylandDataControlProtocolUnavailable,
+        Self::WaylandWlClipboardUnavailable,
+        Self::WaylandGlobalShortcutsNotProbed,
+        Self::WaylandGlobalShortcutsNotIntegrated,
+        Self::WaylandGlobalShortcutsUnavailable,
+        Self::WaylandAutoPasteUnsupported,
+        Self::WaylandForegroundRestoreUnsupported,
+        Self::ClipboardPermissionUnavailable,
+        Self::AutoPastePermissionUnavailable,
+        Self::ForegroundRestoreUnavailable,
+        Self::SourceAppUnavailable,
+        Self::WindowPropertiesUnavailable,
+        Self::Unknown,
+    ];
+
+    /// 返回对应的稳定小写蛇形诊断码
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HotkeyNotRegistered => "hotkey_not_registered",
+            Self::HotkeyConflict => "hotkey_conflict",
+            Self::HotkeyUnavailable => "hotkey_unavailable",
+            Self::ClipboardBoundaryNotConnected => "clipboard_boundary_not_connected",
+            Self::GlobalHotkeyBoundaryNotConnected => "global_hotkey_boundary_not_connected",
+            Self::AutoPasteBoundaryNotConnected => "auto_paste_boundary_not_connected",
+            Self::ForegroundWindowBoundaryNotConnected => {
+                "foreground_window_boundary_not_connected"
+            }
+            Self::HostProbedSeparately => "host_probed_separately",
+            Self::MacosClipboardProbing => "macos_clipboard_probing",
+            Self::MacosAccessibilityProbing => "macos_accessibility_probing",
+            Self::MacosAutoPasteProbing => "macos_auto_paste_probing",
+            Self::MacosSourceAppProbing => "macos_source_app_probing",
+            Self::MacosForegroundWindowProbing => "macos_foreground_window_probing",
+            Self::MacosAccessibilityRequired => "macos_accessibility_required",
+            Self::MacosAccessibilityUnverifiable => "macos_accessibility_unverifiable",
+            Self::MacosAccessibilityUnavailable => "macos_accessibility_unavailable",
+            Self::MacosPasteboardUnavailable => "macos_pasteboard_unavailable",
+            Self::MacosPasteboardFallbackPlainTextOnly => {
+                "macos_pasteboard_fallback_plain_text_only"
+            }
+            Self::MacosPasteboardProbingInBackground => "macos_pasteboard_probing_in_background",
+            Self::MacosNoClipboardBoundary => "macos_no_clipboard_boundary",
+            Self::MacosAutoPasteRequiresAccessibility => "macos_auto_paste_requires_accessibility",
+            Self::MacosAutoPasteOsascriptUnavailable => "macos_auto_paste_osascript_unavailable",
+            Self::MacosAutoPasteSystemEventsUnavailable => {
+                "macos_auto_paste_system_events_unavailable"
+            }
+            Self::MacosAutoPasteProbingInBackground => "macos_auto_paste_probing_in_background",
+            Self::MacosAutoPasteUnavailable => "macos_auto_paste_unavailable",
+            Self::MacosSourceAppUnavailable => "macos_source_app_unavailable",
+            Self::MacosForegroundAppUnavailable => "macos_foreground_app_unavailable",
+            Self::MacosClipboardHelperUnavailable => "macos_clipboard_helper_unavailable",
+            Self::MacosClipboardHelperTimedOut => "macos_clipboard_helper_timed_out",
+            Self::MacosClipboardHelperProtocolError => "macos_clipboard_helper_protocol_error",
+            Self::MacosClipboardHelperProcessFailed => "macos_clipboard_helper_process_failed",
+            Self::MacosClipboardHelperQuarantined => "macos_clipboard_helper_quarantined",
+            Self::MacosClipboardUnavailable => "macos_clipboard_unavailable",
+            Self::MacosClipboardReadFailed => "macos_clipboard_read_failed",
+            Self::MacosClipboardWriteFailed => "macos_clipboard_write_failed",
+            Self::MacosClipboardWriteOutcomeUnknown => "macos_clipboard_write_outcome_unknown",
+            Self::MacosClipboardSizeLimitExceeded => "macos_clipboard_size_limit_exceeded",
+            Self::MacosClipboardMetadataLimitExceeded => "macos_clipboard_metadata_limit_exceeded",
+            Self::MacosClipboardItemLimitExceeded => "macos_clipboard_item_limit_exceeded",
+            Self::MacosClipboardTypeLimitExceeded => "macos_clipboard_type_limit_exceeded",
+            Self::MacosHotkeyLoopNotConnected => "macos_hotkey_loop_not_connected",
+            Self::WindowsPowerShellUnavailable => "windows_powershell_unavailable",
+            Self::WindowsHotkeyLoopNotConnected => "windows_hotkey_loop_not_connected",
+            Self::X11DisplayUnavailable => "x11_display_unavailable",
+            Self::X11XselOnlyMissingXclip => "x11_xsel_only_missing_xclip",
+            Self::X11ClipboardCommandUnavailable => "x11_clipboard_command_unavailable",
+            Self::X11XdotoolUnavailable => "x11_xdotool_unavailable",
+            Self::X11HotkeyLoopNotConnected => "x11_hotkey_loop_not_connected",
+            Self::WaylandNotWaylandSession => "wayland_not_wayland_session",
+            Self::WaylandDataControlNotProbed => "wayland_data_control_not_probed",
+            Self::WaylandDataControlProtocolUnavailable => {
+                "wayland_data_control_protocol_unavailable"
+            }
+            Self::WaylandWlClipboardUnavailable => "wayland_wl_clipboard_unavailable",
+            Self::WaylandGlobalShortcutsNotProbed => "wayland_global_shortcuts_not_probed",
+            Self::WaylandGlobalShortcutsNotIntegrated => "wayland_global_shortcuts_not_integrated",
+            Self::WaylandGlobalShortcutsUnavailable => "wayland_global_shortcuts_unavailable",
+            Self::WaylandAutoPasteUnsupported => "wayland_auto_paste_unsupported",
+            Self::WaylandForegroundRestoreUnsupported => "wayland_foreground_restore_unsupported",
+            Self::ClipboardPermissionUnavailable => "clipboard_permission_unavailable",
+            Self::AutoPastePermissionUnavailable => "auto_paste_permission_unavailable",
+            Self::ForegroundRestoreUnavailable => "foreground_restore_unavailable",
+            Self::SourceAppUnavailable => "source_app_unavailable",
+            Self::WindowPropertiesUnavailable => "window_properties_unavailable",
+            Self::Unknown => "unknown_reason",
+        }
+    }
+}
+
+impl std::fmt::Display for CapabilityUnavailableReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// 平台能力的单项状态
 ///
 /// @author LumaClip Contributors
 /// @since 2026-12-22
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CapabilityStatus {
     /// 能力可用
     Available,
-    /// 能力不可用并附带用户可读原因
-    Unavailable { reason: String },
+    /// 能力不可用并附带强类型稳定原因
+    Unavailable { reason: CapabilityUnavailableReason },
 }
 
 /// 当前平台对常驻壳所需能力的快照
@@ -4938,6 +5226,13 @@ impl ApplicationService {
         self.auto_paste_enabled
     }
 
+    /// 返回当前已忽略来源应用的确定性升序规范化列表
+    ///
+    /// @return 按字典序升序排列的规范化来源应用标识
+    pub fn ignored_source_apps(&self) -> Vec<String> {
+        self.core.ignored_source_apps()
+    }
+
     /// 设置界面主题并持久化
     ///
     /// @param mode 用户选择的主题模式
@@ -5232,7 +5527,10 @@ impl ApplicationService {
                 let action = self.pending_foreground_restore.take()?;
                 // 驱动失败后丢弃端口内部的等待状态，避免残留目标影响后续捕获
                 self.foreground.cancel_restore_previous();
-                Some(self.foreground_restore_failure_events(action, error.message))
+                Some(self.foreground_restore_failure_events(
+                    action,
+                    paste_failure_reason_from_error(&error),
+                ))
             }
         }
     }
@@ -5269,7 +5567,10 @@ impl ApplicationService {
                 self.foreground.cancel_restore_previous();
                 Some(PendingForegroundRestoreOutcome::Completed {
                     selected_id: action.selected_id(),
-                    events: self.foreground_restore_failure_events(action, error.message),
+                    events: self.foreground_restore_failure_events(
+                        action,
+                        paste_failure_reason_from_error(&error),
+                    ),
                 })
             }
         }
@@ -5494,7 +5795,10 @@ impl ApplicationService {
         };
         match self.capabilities().foreground_window {
             CapabilityStatus::Unavailable { reason } => {
-                events.extend(self.foreground_restore_failure_events(action, reason));
+                events.extend(self.foreground_restore_failure_events(
+                    action,
+                    paste_failure_reason_from_capability(reason),
+                ));
             }
             CapabilityStatus::Available => match self.foreground.begin_restore_previous() {
                 Ok(ForegroundRestoreProgress::Completed) => {
@@ -5504,7 +5808,10 @@ impl ApplicationService {
                     self.set_pending_foreground_restore(action);
                 }
                 Err(error) => {
-                    events.extend(self.foreground_restore_failure_events(action, error.message));
+                    events.extend(self.foreground_restore_failure_events(
+                        action,
+                        paste_failure_reason_from_error(&error),
+                    ));
                 }
             },
         }
@@ -5530,7 +5837,7 @@ impl ApplicationService {
         if let CapabilityStatus::Unavailable { reason } = self.capabilities().auto_paste {
             return vec![UiEvent::PasteFailed {
                 id,
-                reason: paste_failure_reason_from_capability(&reason),
+                reason: paste_failure_reason_from_capability(reason),
             }];
         }
 
@@ -5546,14 +5853,14 @@ impl ApplicationService {
     /// 将前台恢复失败转换为对当前挂起动作的最终事件
     ///
     /// @param action 正在恢复的选择或关闭动作
-    /// @param reason 前台恢复失败原因
+    /// @param reason 前台恢复失败的强类型原因
     /// @return 前台恢复错误；仅在选择流程仍请求自动粘贴时追加粘贴失败事件
     /// @author LumaClip Contributors
     /// @since 2026-12-26
     fn foreground_restore_failure_events(
         &self,
         action: PendingForegroundRestoreAction,
-        reason: String,
+        reason: PasteFailureReason,
     ) -> Vec<UiEvent> {
         let mut events = vec![UiEvent::Error {
             code: ErrorCode::ForegroundRestoreFailed,
@@ -5564,10 +5871,7 @@ impl ApplicationService {
         } = action
         {
             if auto_paste_requested && self.auto_paste_enabled {
-                events.push(UiEvent::PasteFailed {
-                    id,
-                    reason: paste_failure_reason_from_capability(&reason),
-                });
+                events.push(UiEvent::PasteFailed { id, reason });
             }
         }
         events
@@ -5672,7 +5976,7 @@ impl ApplicationService {
             }
             Err(error) => self.foreground_restore_failure_events(
                 PendingForegroundRestoreAction::ClosePicker,
-                error.message,
+                paste_failure_reason_from_error(&error),
             ),
         }
     }
@@ -5717,10 +6021,50 @@ impl ApplicationService {
     }
 }
 
-/// 将能力不可用原因文本映射为强类型自动粘贴失败原因
+/// 将强类型能力不可用原因映射为强类型自动粘贴失败原因
 ///
 /// 该映射收口于应用服务边界，避免界面层解析平台或适配器返回的中文文本
-pub fn paste_failure_reason_from_capability(reason: &str) -> PasteFailureReason {
+pub fn paste_failure_reason_from_capability(
+    reason: CapabilityUnavailableReason,
+) -> PasteFailureReason {
+    match reason {
+        CapabilityUnavailableReason::MacosAccessibilityRequired
+        | CapabilityUnavailableReason::MacosAccessibilityUnverifiable
+        | CapabilityUnavailableReason::MacosAccessibilityUnavailable
+        | CapabilityUnavailableReason::MacosAccessibilityProbing
+        | CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility => {
+            PasteFailureReason::AccessibilityRequired
+        }
+        CapabilityUnavailableReason::MacosAutoPasteOsascriptUnavailable
+        | CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable
+        | CapabilityUnavailableReason::MacosAutoPasteProbingInBackground
+        | CapabilityUnavailableReason::MacosAutoPasteProbing => {
+            PasteFailureReason::AutomationUnavailable
+        }
+        CapabilityUnavailableReason::WaylandForegroundRestoreUnsupported
+        | CapabilityUnavailableReason::ForegroundWindowBoundaryNotConnected
+        | CapabilityUnavailableReason::ForegroundRestoreUnavailable
+        | CapabilityUnavailableReason::MacosSourceAppUnavailable
+        | CapabilityUnavailableReason::MacosForegroundAppUnavailable
+        | CapabilityUnavailableReason::MacosSourceAppProbing
+        | CapabilityUnavailableReason::MacosForegroundWindowProbing
+        | CapabilityUnavailableReason::X11XdotoolUnavailable => {
+            PasteFailureReason::ForegroundUnavailable
+        }
+        CapabilityUnavailableReason::WaylandAutoPasteUnsupported => {
+            PasteFailureReason::WaylandUnsupported
+        }
+        CapabilityUnavailableReason::AutoPastePermissionUnavailable
+        | CapabilityUnavailableReason::AutoPasteBoundaryNotConnected
+        | CapabilityUnavailableReason::MacosAutoPasteUnavailable => {
+            PasteFailureReason::AutoPasteUnavailable
+        }
+        _ => PasteFailureReason::Unknown,
+    }
+}
+
+/// 将外部端口错误消息映射为强类型自动粘贴失败原因
+fn paste_failure_reason_from_error_message(reason: &str) -> PasteFailureReason {
     let trimmed = reason.trim();
     match trimmed {
         "未获得 macOS Accessibility 辅助功能权限"
@@ -5774,7 +6118,7 @@ pub fn paste_failure_reason_from_capability(reason: &str) -> PasteFailureReason 
 
 /// 将外部端口错误映射为强类型自动粘贴失败原因
 pub fn paste_failure_reason_from_error(error: &PortError) -> PasteFailureReason {
-    let from_message = paste_failure_reason_from_capability(&error.message);
+    let from_message = paste_failure_reason_from_error_message(&error.message);
     if from_message != PasteFailureReason::Unknown {
         return from_message;
     }
@@ -6199,6 +6543,26 @@ pub mod fakes {
         pub fn with_page(page: SearchPage) -> Self {
             Self {
                 page: Some(page),
+                ..Self::default()
+            }
+        }
+
+        /// 预置初始来源应用忽略规则
+        ///
+        /// @param apps 原始来源应用标识列表
+        /// @return 更新后的历史端口 fake
+        pub fn with_ignored_source_apps<I, S>(apps: I) -> Self
+        where
+            I: IntoIterator<Item = S>,
+            S: AsRef<str>,
+        {
+            let ignored_source_apps = apps
+                .into_iter()
+                .map(|name| normalize_source_app_name(name.as_ref()))
+                .filter(|name| !name.is_empty())
+                .collect();
+            Self {
+                ignored_source_apps,
                 ..Self::default()
             }
         }
@@ -7106,11 +7470,9 @@ pub mod fakes {
         /// @param capability 要标记为不可用的能力名称
         /// @param reason 能力不可用原因
         /// @return 平台能力端口 fake
-        pub fn degraded(capability: &str, reason: &str) -> Self {
+        pub fn degraded(capability: &str, reason: CapabilityUnavailableReason) -> Self {
             let mut state = PlatformCapabilities::available();
-            let value = CapabilityStatus::Unavailable {
-                reason: reason.into(),
-            };
+            let value = CapabilityStatus::Unavailable { reason };
             match capability {
                 "clipboard" => state.clipboard = value,
                 "global_hotkey" => state.global_hotkey = value,
@@ -8912,13 +9274,16 @@ mod tests {
             FakeClipboard::default(),
             FakeForeground::default(),
             FakeAutoPaste::default(),
-            FakeCapabilities::degraded("global_hotkey", "快捷键已被其他应用占用"),
+            FakeCapabilities::degraded(
+                "global_hotkey",
+                CapabilityUnavailableReason::HotkeyConflict,
+            ),
         );
 
         assert_eq!(
             service.capabilities().global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "快捷键已被其他应用占用".into(),
+                reason: CapabilityUnavailableReason::HotkeyConflict,
             }
         );
     }
@@ -11622,7 +11987,10 @@ mod tests {
             FakeClipboard::default(),
             FakeForeground::default(),
             FakeAutoPaste::default(),
-            FakeCapabilities::degraded("auto_paste", "自动粘贴权限不可用"),
+            FakeCapabilities::degraded(
+                "auto_paste",
+                CapabilityUnavailableReason::AutoPastePermissionUnavailable,
+            ),
         );
 
         assert_eq!(
@@ -11841,10 +12209,15 @@ mod tests {
             );
             assert_eq!(
                 service.set_source_app_ignored("Password Manager.app", true),
-                vec![UiEvent::SourceAppIgnoreChanged {
-                    process_name: "password manager.app".into(),
-                    ignored: true,
-                }]
+                vec![
+                    UiEvent::SourceAppIgnoreChanged {
+                        process_name: "password manager.app".into(),
+                        ignored: true,
+                    },
+                    UiEvent::IgnoredSourceAppsChanged {
+                        apps: vec!["password manager.app".into()],
+                    },
+                ]
             );
             let events = observations()
                 .into_iter()
@@ -12376,10 +12749,15 @@ mod tests {
             );
             assert_eq!(
                 service.set_source_app_ignored("password.manager", true),
-                vec![UiEvent::SourceAppIgnoreChanged {
-                    process_name: "password.manager".into(),
-                    ignored: true,
-                }]
+                vec![
+                    UiEvent::SourceAppIgnoreChanged {
+                        process_name: "password.manager".into(),
+                        ignored: true,
+                    },
+                    UiEvent::IgnoredSourceAppsChanged {
+                        apps: vec!["password.manager".into()],
+                    },
+                ]
             );
             assert!(service
                 .capture(ClipboardObservation::new(
@@ -12420,10 +12798,15 @@ mod tests {
                 process_name: "/Applications/Password.Manager --private".into(),
                 ignored: true,
             }),
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "password.manager".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "password.manager".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["password.manager".into()],
+                },
+            ]
         );
         assert!(service
             .capture(ClipboardObservation::new(
@@ -12485,10 +12868,15 @@ mod tests {
         }
         assert_eq!(
             service.set_source_app_ignored("Visual Studio Code", true),
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "visual studio code".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "visual studio code".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["visual studio code".into()],
+                },
+            ]
         );
         assert!(service
             .capture(ClipboardObservation::new("ignored", Some(source), 2))
@@ -12521,6 +12909,170 @@ mod tests {
         }
     }
 
+    /// 验证来源应用忽略规则支持启动同步、手动添加规范化、幂等重复、空值/非法校验、取消忽略与仅影响未来采集
+    #[test]
+    fn source_app_ignore_rules_sync_on_startup_and_support_full_lifecycle() {
+        let history = FakeHistory::with_ignored_source_apps([
+            "/Applications/Bitwarden.app --flag",
+            "1Password",
+            "1password",
+            "   ",
+        ]);
+        let mut service = ApplicationService::new(
+            history,
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        assert_eq!(
+            service.ignored_source_apps(),
+            vec!["1password".to_owned(), "bitwarden.app".to_owned()]
+        );
+
+        let keepass = SourceApp {
+            process_name: "KeePassXC".into(),
+            display_name: Some("KeePassXC".into()),
+        };
+        let added_normal = service.capture(ClipboardObservation::new(
+            "existing normal",
+            Some(keepass.clone()),
+            1,
+        ));
+        let normal_id = match added_normal.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        let added_pinned = service.capture(ClipboardObservation::new(
+            "existing pinned",
+            Some(keepass.clone()),
+            2,
+        ));
+        let pinned_id = match added_pinned.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        service.handle(UiCommand::TogglePinned { id: pinned_id });
+
+        // 手动添加（带路径、引号、参数和大小写差异）
+        let events = service.handle(UiCommand::SetSourceAppIgnored {
+            process_name: "\"/Applications/KeePassXC\" --minimized".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            events,
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "keepassxc".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec![
+                        "1password".into(),
+                        "bitwarden.app".into(),
+                        "keepassxc".into(),
+                    ],
+                },
+            ]
+        );
+        assert_eq!(
+            service.ignored_source_apps(),
+            vec!["1password", "bitwarden.app", "keepassxc"]
+        );
+
+        // 重复添加保持幂等
+        let duplicate = service.handle(UiCommand::SetSourceAppIgnored {
+            process_name: "  KEEPASSXC  ".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            duplicate,
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "keepassxc".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec![
+                        "1password".into(),
+                        "bitwarden.app".into(),
+                        "keepassxc".into(),
+                    ],
+                },
+            ]
+        );
+
+        // 空值与非法标识返回强类型 SourceAppInvalid，且不改动规则列表
+        for invalid in ["", "   ", "\"\"", "--only-flag", "///", "\\\\\\"] {
+            assert_eq!(
+                service.handle(UiCommand::SetSourceAppIgnored {
+                    process_name: invalid.into(),
+                    ignored: true,
+                }),
+                vec![UiEvent::Error {
+                    code: ErrorCode::SourceAppInvalid,
+                }]
+            );
+        }
+        assert_eq!(
+            service.ignored_source_apps(),
+            vec!["1password", "bitwarden.app", "keepassxc"]
+        );
+
+        // 仅阻止未来采集，不删除或隐藏已有普通条目与固定条目
+        assert!(service
+            .capture(ClipboardObservation::new(
+                "future secret",
+                Some(keepass.clone()),
+                3,
+            ))
+            .is_empty());
+        let search_events = service.handle(UiCommand::Search(SearchQuery {
+            text: String::new(),
+            offset: 0,
+            limit: 20,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
+        }));
+        match search_events.as_slice() {
+            [UiEvent::SearchPage(page)] => {
+                let ids: Vec<i64> = page.items.iter().map(|record| record.id).collect();
+                assert!(ids.contains(&normal_id));
+                assert!(ids.contains(&pinned_id));
+                assert_eq!(page.total, 2);
+            }
+            other => panic!("unexpected search events: {other:?}"),
+        }
+
+        // 取消忽略后恢复未来采集
+        let unignored = service.handle(UiCommand::SetSourceAppIgnored {
+            process_name: "KeePassXC".into(),
+            ignored: false,
+        });
+        assert_eq!(
+            unignored,
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "keepassxc".into(),
+                    ignored: false,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["1password".into(), "bitwarden.app".into()],
+                },
+            ]
+        );
+        assert!(matches!(
+            service
+                .capture(ClipboardObservation::new(
+                    "captured after unignore",
+                    Some(keepass),
+                    4,
+                ))
+                .as_slice(),
+            [UiEvent::ClipboardAdded(_)]
+        ));
+    }
+
     /// 验证剪贴板不可用时仅报告剪贴板能力失败
     #[test]
     fn unavailable_clipboard_reports_only_clipboard_capability_failure() {
@@ -12529,7 +13081,10 @@ mod tests {
             FakeClipboard::default(),
             FakeForeground::default(),
             FakeAutoPaste::default(),
-            FakeCapabilities::degraded("clipboard", "剪切板权限不可用"),
+            FakeCapabilities::degraded(
+                "clipboard",
+                CapabilityUnavailableReason::ClipboardPermissionUnavailable,
+            ),
         );
         assert_eq!(
             service.capture(ClipboardObservation::new("not captured", None, 1)),
@@ -12577,7 +13132,10 @@ mod tests {
             FakeClipboard::default(),
             FakeForeground::default(),
             FakeAutoPaste::default(),
-            FakeCapabilities::degraded("global_hotkey", "上次注册失败"),
+            FakeCapabilities::degraded(
+                "global_hotkey",
+                CapabilityUnavailableReason::HotkeyUnavailable,
+            ),
         )
         .with_hotkey(hotkey);
 
@@ -12634,7 +13192,10 @@ mod tests {
             FakeClipboard::default(),
             FakeForeground::default(),
             FakeAutoPaste::default(),
-            FakeCapabilities::degraded("global_hotkey", "上次注册失败"),
+            FakeCapabilities::degraded(
+                "global_hotkey",
+                CapabilityUnavailableReason::HotkeyUnavailable,
+            ),
         )
         .with_hotkey(hotkey);
 
@@ -13051,13 +13612,13 @@ mod tests {
             capabilities: crate::macos::MacClipboardCapabilities {
                 clipboard: CapabilityStatus::Available,
                 accessibility: CapabilityStatus::Unavailable {
-                    reason: "需要在系统设置中允许辅助功能".into(),
+                    reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                 },
                 auto_paste: CapabilityStatus::Unavailable {
-                    reason: "自动粘贴权限不可用".into(),
+                    reason: CapabilityUnavailableReason::AutoPastePermissionUnavailable,
                 },
                 source_app: CapabilityStatus::Unavailable {
-                    reason: "来源应用信息不可用".into(),
+                    reason: CapabilityUnavailableReason::SourceAppUnavailable,
                 },
                 foreground_window: CapabilityStatus::Available,
             },
@@ -13079,7 +13640,7 @@ mod tests {
         assert_eq!(
             platform.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "自动粘贴权限不可用".into(),
+                reason: CapabilityUnavailableReason::AutoPastePermissionUnavailable,
             }
         );
         assert_eq!(platform.foreground_window, CapabilityStatus::Available);
@@ -13231,13 +13792,15 @@ mod tests {
     /// 验证来源应用不可用时 X11 能力仍保持 Tier A
     #[test]
     fn x11_capabilities_keep_tier_a_when_source_application_is_unavailable() {
-        let capabilities = X11Capabilities::tier_a_without_source_app("窗口属性不可见");
+        let capabilities = X11Capabilities::tier_a_without_source_app(
+            CapabilityUnavailableReason::WindowPropertiesUnavailable,
+        );
         assert_eq!(capabilities.tier, X11CapabilityTier::TierA);
         assert_eq!(capabilities.clipboard, CapabilityStatus::Available);
         assert_eq!(
             capabilities.source_app,
             CapabilityStatus::Unavailable {
-                reason: "窗口属性不可见".into(),
+                reason: CapabilityUnavailableReason::WindowPropertiesUnavailable,
             }
         );
         assert_eq!(

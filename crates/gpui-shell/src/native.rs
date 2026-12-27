@@ -14,6 +14,8 @@ use gpui::{
     WindowAppearance,
 };
 use gpui_platform::application;
+#[cfg(test)]
+use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
     CapabilityStatus, ClipboardRepresentations, PlatformCapabilities, PortError, ThumbnailArtifact,
 };
@@ -548,6 +550,30 @@ fn shell_input_for_key_for_view_with_composition(
                 _ => shortcut_from_keystroke(event).map(ShellInput::TextInput),
             };
         }
+        if view.ui.ignored_source_app_input_active {
+            return match key {
+                "escape" => Some(ShellInput::Escape),
+                "enter" | "return" => Some(ShellInput::Key(crate::KeyInput::Enter)),
+                "backspace" => {
+                    let mut text = view.ui.ignored_source_app_draft.clone();
+                    text.pop();
+                    Some(ShellInput::TextInput(text))
+                }
+                "space" if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                    let mut text = view.ui.ignored_source_app_draft.clone();
+                    text.push(' ');
+                    Some(ShellInput::TextInput(text))
+                }
+                _ if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                    let character = event.keystroke.key_char.as_deref()?;
+                    Some(ShellInput::TextInput(format!(
+                        "{}{}",
+                        view.ui.ignored_source_app_draft, character
+                    )))
+                }
+                _ => None,
+            };
+        }
         return match key {
             "escape" => Some(ShellInput::Escape),
             "tab" => Some(ShellInput::Key(if modifiers.shift {
@@ -804,7 +830,7 @@ fn capability_summary(capabilities: &PlatformCapabilities, locale: Locale) -> St
         .map(|(label, status)| match status {
             CapabilityStatus::Available => format!("{label}: {enabled}"),
             CapabilityStatus::Unavailable { reason } => {
-                format!("{label}: {}", localized_unavailable_reason(locale, reason))
+                format!("{label}: {}", localized_unavailable_reason(locale, *reason))
             }
         })
         .collect::<Vec<_>>()
@@ -1584,6 +1610,9 @@ pub struct SettingsRoot {
     registered_hotkey: String,
     hotkey_input_active: bool,
     hotkey_draft: String,
+    ignored_source_apps: Vec<String>,
+    ignored_source_app_input_active: bool,
+    ignored_source_app_draft: String,
     tokens: VisualTokens,
     capabilities: PlatformCapabilities,
     status_message: Option<String>,
@@ -1604,10 +1633,18 @@ impl SettingsRoot {
             registered_hotkey: view.ui.registered_hotkey.clone(),
             hotkey_input_active: view.ui.hotkey_input_active,
             hotkey_draft: view.ui.hotkey_draft.clone(),
+            ignored_source_apps: view.ui.ignored_source_apps.clone(),
+            ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
+            ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
             tokens: view.ui.tokens,
             capabilities: view.capabilities.clone(),
             status_message: view.ui.status_message.clone(),
         }
+    }
+
+    /// 返回当前同步到设置页的规范化已忽略来源应用列表
+    pub fn ignored_source_apps(&self) -> &[String] {
+        &self.ignored_source_apps
     }
 
     /// 返回设置页面是否可见。
@@ -1681,8 +1718,28 @@ impl SettingsRoot {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::Settings))
                     .child(status)
+                    .child(self.ignored_source_apps_element(localizer))
             })
             .into_any_element()
+    }
+
+    fn ignored_source_apps_element(&self, localizer: crate::Localizer) -> AnyElement {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(localizer.text(StringKey::IgnoredSourceApps));
+        if self.ignored_source_apps.is_empty() {
+            section = section.child(localizer.text(StringKey::IgnoredSourceAppsEmpty));
+        } else {
+            for app in &self.ignored_source_apps {
+                section = section.child(format!(
+                    "{app} [{}]",
+                    localizer.text(StringKey::UnignoreSourceApp)
+                ));
+            }
+        }
+        section.into_any_element()
     }
 }
 
@@ -1794,6 +1851,9 @@ impl ResidentRoot {
                 registered_hotkey: view.ui.registered_hotkey.clone(),
                 hotkey_input_active: view.ui.hotkey_input_active,
                 hotkey_draft: view.ui.hotkey_draft.clone(),
+                ignored_source_apps: view.ui.ignored_source_apps.clone(),
+                ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
+                ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
                 tokens: view.ui.tokens,
                 capabilities: view.capabilities.clone(),
                 status_message: view.ui.status_message.clone(),
@@ -3788,6 +3848,7 @@ impl NativeResidentView {
                 .into_any_element()
             })
             .collect::<Vec<_>>();
+        let ignored_section = self.settings_ignored_source_apps_element(settings, localizer, cx);
         div()
             .size_full()
             .when(settings.visible, |root| {
@@ -3813,8 +3874,113 @@ impl NativeResidentView {
                         hotkey_value
                     ))
                     .children(buttons)
+                    .child(ignored_section)
             })
             .into_any_element()
+    }
+
+    /// 构造设置页中的“已忽略来源应用”管理区块
+    fn settings_ignored_source_apps_element(
+        &self,
+        settings: &SettingsRoot,
+        localizer: crate::Localizer,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = settings.tokens;
+        let input_text = if settings.ignored_source_app_draft.is_empty() {
+            localizer
+                .text(StringKey::IgnoredSourceAppPlaceholder)
+                .to_owned()
+        } else {
+            settings.ignored_source_app_draft.clone()
+        };
+        let input_control = div()
+            .id("settings-ignored-source-app-input")
+            .role(Role::TextInput)
+            .tab_index(0)
+            .aria_label(
+                localizer
+                    .text(StringKey::IgnoredSourceAppPlaceholder)
+                    .to_owned(),
+            )
+            .p_2()
+            .cursor_text()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .when(settings.ignored_source_app_input_active, |el| {
+                el.border_1()
+                    .border_color(rgb(color_value(tokens.focus_ring)))
+            })
+            .child(input_text)
+            .on_click(cx.listener(|this, event, _window, cx| {
+                if click_activates_control(event) {
+                    this.dispatch_tray(TrayCommand::BeginIgnoredSourceAppInput, cx);
+                }
+            }));
+        let add_draft = settings.ignored_source_app_draft.clone();
+        let add_button = self.settings_button(
+            "settings-add-ignored-source-app",
+            localizer.text(StringKey::AddIgnoredSourceApp).to_owned(),
+            TrayCommand::SetSourceAppIgnored {
+                process_name: add_draft,
+                ignored: true,
+            },
+            SettingsButtonPresentation {
+                tokens,
+                focused: false,
+                focus_handle: None,
+            },
+            cx,
+        );
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(localizer.text(StringKey::IgnoredSourceApps))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(input_control)
+                    .child(add_button),
+            );
+        if settings.ignored_source_apps.is_empty() {
+            section = section.child(localizer.text(StringKey::IgnoredSourceAppsEmpty));
+        } else {
+            for (index, app) in settings.ignored_source_apps.iter().enumerate() {
+                let unignore_label = localizer.text(StringKey::UnignoreSourceApp).to_owned();
+                let process_name = app.clone();
+                let unignore_button = div()
+                    .id(("settings-unignore-source-app", index))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .aria_label(format!("{unignore_label}: {app}"))
+                    .p_1()
+                    .cursor_pointer()
+                    .bg(rgb(color_value(tokens.panel_background)))
+                    .child(unignore_label)
+                    .on_click(cx.listener(move |this, event, _window, cx| {
+                        if click_activates_control(event) {
+                            this.dispatch_tray(
+                                TrayCommand::SetSourceAppIgnored {
+                                    process_name: process_name.clone(),
+                                    ignored: false,
+                                },
+                                cx,
+                            );
+                        }
+                    }));
+                section = section.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(app.clone())
+                        .child(unignore_button),
+                );
+            }
+        }
+        section.into_any_element()
     }
 
     /// 判断 Library 维护动作是否持有逻辑或真实 GPUI 焦点
@@ -7672,10 +7838,10 @@ mod tests {
         let capabilities = PlatformCapabilities {
             clipboard: CapabilityStatus::Available,
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "自动粘贴权限不可用".into(),
+                reason: CapabilityUnavailableReason::AutoPastePermissionUnavailable,
             },
             foreground_window: CapabilityStatus::Available,
         };
@@ -7691,16 +7857,15 @@ mod tests {
         assert!(chinese.contains("未获得 macOS Accessibility 辅助功能权限"));
         assert!(chinese.contains("自动粘贴权限不可用"));
 
-        let mut unknown = capabilities.clone();
+        let mut unknown = capabilities;
         unknown.clipboard = CapabilityStatus::Unavailable {
-            reason: "平台内部未知原因".into(),
+            reason: CapabilityUnavailableReason::Unknown,
         };
         let unknown_english = capability_summary(&unknown, Locale::EnUs);
         assert!(unknown_english.contains("reason unavailable"));
-        assert!(!unknown_english.contains("平台内部未知原因"));
     }
 
-    /// 能力摘要不得把未知中英文原始原因中的路径或剪贴板正文展示给用户
+    /// 能力摘要在未知原因下仅输出有界本地化通用说明，不泄露任何路径或正文
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-26
@@ -7708,16 +7873,16 @@ mod tests {
     fn capability_summary_redacts_untrusted_reasons_in_both_locales() {
         let capabilities = PlatformCapabilities {
             clipboard: CapabilityStatus::Unavailable {
-                reason: "平台内部错误 /Users/private/secret clipboard-secret-body".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             },
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "Target /Users/private/secret rejected clipboard-secret-body".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             },
             foreground_window: CapabilityStatus::Unavailable {
-                reason: "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip".into(),
+                reason: CapabilityUnavailableReason::X11XselOnlyMissingXclip,
             },
         };
 
@@ -7726,8 +7891,6 @@ mod tests {
         assert!(chinese.contains("全局快捷键: 原因不可用"));
         assert!(chinese.contains("未获得 macOS Accessibility 辅助功能权限"));
         assert!(chinese.contains("仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip"));
-        assert!(!chinese.contains("/Users/private"));
-        assert!(!chinese.contains("clipboard-secret-body"));
 
         let english = capability_summary(&capabilities, Locale::EnUs);
         assert!(english.contains("Clipboard: reason unavailable"));
@@ -7736,8 +7899,6 @@ mod tests {
         assert!(english.contains(
             "Only xsel is available; xclip is required to check X11 sensitivity markers"
         ));
-        assert!(!english.contains("/Users/private"));
-        assert!(!english.contains("clipboard-secret-body"));
         assert!(!english.chars().any(|ch| {
             ('\u{3400}'..='\u{4DBF}').contains(&ch) || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
         }));
@@ -7996,6 +8157,55 @@ mod tests {
         assert_eq!(
             runtime.view().ui.tokens,
             VisualTokens::for_scheme(ColorScheme::Light)
+        );
+    }
+
+    #[test]
+    fn settings_root_and_key_routing_support_ignored_source_app_input() {
+        let service = ApplicationService::new(
+            FakeHistory::with_ignored_source_apps(["Zoom", "1Password"]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenSettings);
+        let root = SettingsRoot::from_shell(&shell);
+        assert_eq!(root.ignored_source_apps(), &["1password", "zoom"]);
+
+        shell.handle_tray(TrayCommand::BeginIgnoredSourceAppInput);
+        shell.handle_input(ShellInput::TextInput("Visual".to_owned()));
+        let view = shell.view().clone();
+
+        let key_event = |key: &str, key_char: Option<&str>| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: key.to_owned(),
+                key_char: key_char.map(str::to_owned),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("space", None)),
+            Some(ShellInput::TextInput("Visual ".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("s", Some("S"))),
+            Some(ShellInput::TextInput("VisualS".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("backspace", None)),
+            Some(ShellInput::TextInput("Visua".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("enter", None)),
+            Some(ShellInput::Key(crate::KeyInput::Enter))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("escape", None)),
+            Some(ShellInput::Escape)
         );
     }
 }
