@@ -21,8 +21,8 @@ use lumaclip_gpui_shell::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
 const VALID_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -292,6 +292,80 @@ fn shell_unsupported_install_and_failed_apply_surface_localized_feedback() {
     let _ = fs::remove_dir_all(fail_data_dir);
 }
 
+fn wait_for_update_state(
+    host: &mut AsyncResidentHost,
+    predicate: impl Fn(&UpdateState) -> bool,
+) -> Vec<UpdateState> {
+    let mut seen = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        host.dispatch_pending();
+        let current = host.update_state().clone();
+        if seen.last() != Some(&current) {
+            seen.push(current.clone());
+        }
+        if predicate(&current) {
+            return seen;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for update state; last={current:?}, seen={seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+struct BlockingUpdatePort {
+    gate: Arc<(Mutex<bool>, Condvar)>,
+    inner: FakeUpdatePort,
+}
+
+impl UpdatePort for BlockingUpdatePort {
+    fn supports_in_place_update(&self) -> bool {
+        self.inner.supports_in_place_update()
+    }
+
+    fn fetch_latest_release(
+        &mut self,
+        request: &UpdateCheckRequest,
+    ) -> Result<ReleaseCheckResponse, UpdateError> {
+        let (lock, cvar) = &*self.gate;
+        let released = lock.lock().expect("gate lock");
+        let (released, timeout) = cvar
+            .wait_timeout_while(released, Duration::from_millis(500), |open| !*open)
+            .expect("gate wait");
+        if timeout.timed_out() && !*released {
+            return Err(UpdateError::new(UpdateErrorCode::NetworkFailed));
+        }
+        drop(released);
+        self.inner.fetch_latest_release(request)
+    }
+
+    fn download_release(
+        &mut self,
+        release: &UpdateReleaseInfo,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+    ) -> Result<DownloadedUpdate, UpdateError> {
+        self.inner.download_release(release, on_progress)
+    }
+
+    fn compute_sha256(&mut self, archive_path: &Path) -> Result<String, UpdateError> {
+        self.inner.compute_sha256(archive_path)
+    }
+
+    fn cleanup_download(&mut self, downloaded: &DownloadedUpdate) {
+        self.inner.cleanup_download(downloaded);
+    }
+
+    fn apply_and_relaunch(
+        &mut self,
+        release: &UpdateReleaseInfo,
+        downloaded: &DownloadedUpdate,
+    ) -> Result<(), UpdateError> {
+        self.inner.apply_and_relaunch(release, downloaded)
+    }
+}
+
 #[test]
 fn async_host_dispatches_update_commands_and_startup_opt_in() {
     let data_dir = temp_data_dir("async-host");
@@ -329,12 +403,16 @@ fn async_host_dispatches_update_commands_and_startup_opt_in() {
 
     host.dispatch_tray(TrayCommand::CheckForUpdates)
         .expect("check for updates");
-    assert!(matches!(host.update_state(), UpdateState::Available(_)));
+    wait_for_update_state(&mut host, |state| {
+        matches!(state, UpdateState::Available(_))
+    });
     assert_eq!(recorder.lock().expect("recorder lock").download_calls, 0);
 
     host.dispatch_tray(TrayCommand::DownloadAndUpdate)
         .expect("download and update");
-    assert!(matches!(host.update_state(), UpdateState::Applying { .. }));
+    wait_for_update_state(&mut host, |state| {
+        matches!(state, UpdateState::Applying { .. })
+    });
     assert!(!host.projection().view().running);
     assert_eq!(recorder.lock().expect("recorder lock").apply_calls, 1);
 
@@ -372,8 +450,14 @@ fn async_host_stays_running_when_update_apply_fails() {
 
     host.dispatch_tray(TrayCommand::CheckForUpdates)
         .expect("check for updates");
+    wait_for_update_state(&mut host, |state| {
+        matches!(state, UpdateState::Available(_))
+    });
     host.dispatch_tray(TrayCommand::DownloadAndUpdate)
         .expect("download and update failure should not error dispatch");
+    wait_for_update_state(&mut host, |state| {
+        matches!(state, UpdateState::Failed { .. })
+    });
     assert!(matches!(
         host.update_state(),
         UpdateState::Failed {
@@ -383,6 +467,64 @@ fn async_host_stays_running_when_update_apply_fails() {
     ));
     assert!(host.projection().view().running);
     assert_eq!(recorder.lock().expect("recorder lock").cleanup_calls, 1);
+
+    let _ = fs::remove_dir_all(data_dir);
+}
+
+#[test]
+fn async_host_runs_update_check_off_ui_thread_without_blocking() {
+    let data_dir = temp_data_dir("async-host-nonblocking");
+    let store = SettingsStore::open_in_data_dir(&data_dir);
+    let initial_settings = store.load().settings;
+    let actor =
+        CaptureStorageActor::spawn_with(|| Ok(CaptureStorageCore::new(FakeHistory::default())))
+            .expect("spawn actor");
+    let pause_gate = ClipboardPauseGate::new();
+    let worker = ClipboardIoWorker::spawn(IdleObserver, FakeClipboard::default(), pause_gate)
+        .expect("spawn clipboard worker");
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (inner, recorder) = FakeUpdatePort::available("v9.9.9");
+    let blocking_port = BlockingUpdatePort {
+        gate: Arc::clone(&gate),
+        inner,
+    };
+    let projection = ShellProjection::from_settings(
+        &initial_settings,
+        FakeCapabilities::available().state,
+        None,
+    );
+    let mut host = AsyncResidentHost::new(
+        actor,
+        worker,
+        None,
+        Box::new(FakeForeground::default()),
+        ThumbnailCache::new(),
+        projection,
+    )
+    .with_settings_store(store, initial_settings)
+    .with_update_port(blocking_port);
+
+    let started = Instant::now();
+    host.dispatch_tray(TrayCommand::CheckForUpdates)
+        .expect("dispatch check should not block");
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "CheckForUpdates blocked the caller thread: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(host.update_state(), &UpdateState::Checking);
+    assert_eq!(recorder.lock().expect("recorder lock").check_calls, 0);
+
+    // 放行后台线程后，宿主通过 dispatch_pending 收敛至 Available
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().expect("gate lock") = true;
+        cvar.notify_all();
+    }
+    wait_for_update_state(&mut host, |state| {
+        matches!(state, UpdateState::Available(_))
+    });
+    assert_eq!(recorder.lock().expect("recorder lock").check_calls, 1);
 
     let _ = fs::remove_dir_all(data_dir);
 }

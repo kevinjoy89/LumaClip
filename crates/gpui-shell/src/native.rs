@@ -8,13 +8,13 @@ use crate::{
 use clipboard_domain::{ClipKind, ClipRecord, PinnedFilter, UiEvent};
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgb, size, uniform_list, Animation, AnimationExt,
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Image, ImageFormat, KeyDownEvent, MouseButton, Pixels, Render,
-    Role, ScrollStrategy, Subscription, Toggled, UTF16Selection, UniformListScrollHandle, Window,
-    WindowAppearance,
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, Context, Div,
+    ElementInputHandler, EntityInputHandler, FocusHandle, Image, ImageFormat, KeyDownEvent,
+    MouseButton, Pixels, Render, Role, ScrollStrategy, Stateful, Subscription, Toggled,
+    UTF16Selection, UniformListScrollHandle, Window, WindowAppearance,
 };
 use gpui_platform::application;
-use lumaclip_application::update::UpdateState;
+use lumaclip_application::update::{validate_release_page_url, UpdateErrorCode, UpdateState};
 #[cfg(test)]
 use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
@@ -374,6 +374,79 @@ fn runtime_snapshot_needs_rebuild(
 /// @return 非键盘的标准点击返回 `true`
 fn click_activates_control(event: &ClickEvent) -> bool {
     !event.is_keyboard() && event.standard_click()
+}
+
+fn button_key_activates(event: &KeyDownEvent) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    !modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && matches!(event.keystroke.key.as_str(), "enter" | "return" | "space")
+}
+
+/// 当更新状态需要引导用户前往 GitHub Release 页面时返回链接
+fn update_release_url(state: &UpdateState, in_place_supported: bool) -> Option<&str> {
+    match state {
+        UpdateState::Failed {
+            release_url: Some(url),
+            ..
+        } => Some(url.as_str()),
+        UpdateState::Available(release) if !in_place_supported => {
+            Some(release.release_url.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// 校验 Release URL 并构造平台打开命令（不直接执行 shell 字符串拼接）
+fn open_release_url_command(
+    os: &str,
+    url: &str,
+) -> Result<(&'static str, Vec<String>), UpdateErrorCode> {
+    validate_release_page_url(url)?;
+    if os.eq_ignore_ascii_case("windows")
+        && url.chars().any(|ch| {
+            matches!(
+                ch,
+                '&' | '|' | '^' | '"' | '<' | '>' | '%' | '`' | '$' | ';'
+            )
+        })
+    {
+        return Err(UpdateErrorCode::HostDisallowed);
+    }
+    match os.trim().to_ascii_lowercase().as_str() {
+        "macos" | "darwin" => Ok(("open", vec![url.to_owned()])),
+        "linux" => Ok(("xdg-open", vec![url.to_owned()])),
+        "windows" => Ok((
+            "cmd",
+            vec![
+                "/c".to_owned(),
+                "start".to_owned(),
+                String::new(),
+                url.to_owned(),
+            ],
+        )),
+        _ => Err(UpdateErrorCode::UnsupportedInstall),
+    }
+}
+
+fn open_release_url(url: &str) -> Result<(), UpdateErrorCode> {
+    let (program, args) = open_release_url_command(std::env::consts::OS, url)?;
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| UpdateErrorCode::Unknown)
+}
+
+/// 将粘贴文本安全追加到忽略来源应用草稿中，过滤控制字符
+fn append_pasted_source_app_text(draft: &str, pasted: &str) -> String {
+    let mut next = draft.to_owned();
+    next.extend(pasted.chars().filter(|ch| !ch.is_control()));
+    next
 }
 
 /// 返回历史条目类型对应的本地化字符串键
@@ -1957,8 +2030,22 @@ struct FocusHandles {
     library_cancel_clear_all: FocusHandle,
     /// Library 工具栏的关闭按钮
     library_close: FocusHandle,
+    /// Library 筛选按钮（5 个类型 + 3 个固定状态）
+    library_filter_buttons: [FocusHandle; 8],
+    /// Library 重置筛选按钮
+    library_reset_filters: FocusHandle,
     /// 设置页动作按钮
     settings_buttons: Vec<FocusHandle>,
+    /// 设置页“下载并更新”按钮
+    settings_download_and_update: FocusHandle,
+    /// 设置页“打开下载页面”按钮
+    settings_open_release_url: FocusHandle,
+    /// 设置页“复制下载链接”按钮
+    settings_copy_release_url: FocusHandle,
+    /// 设置页“添加忽略来源应用”按钮
+    settings_add_ignored_source_app: FocusHandle,
+    /// 设置页逐行“取消忽略”按钮
+    settings_unignore_source_apps: Vec<FocusHandle>,
 }
 
 impl FocusHandles {
@@ -1988,9 +2075,16 @@ impl FocusHandles {
             library_confirm_clear_all: cx.focus_handle(),
             library_cancel_clear_all: cx.focus_handle(),
             library_close: cx.focus_handle(),
+            library_filter_buttons: std::array::from_fn(|_| cx.focus_handle()),
+            library_reset_filters: cx.focus_handle(),
             settings_buttons: (0..SETTINGS_ACTIONS.len())
                 .map(|_| cx.focus_handle())
                 .collect(),
+            settings_download_and_update: cx.focus_handle(),
+            settings_open_release_url: cx.focus_handle(),
+            settings_copy_release_url: cx.focus_handle(),
+            settings_add_ignored_source_app: cx.focus_handle(),
+            settings_unignore_source_apps: Vec::new(),
         }
     }
 
@@ -3145,6 +3239,8 @@ struct NativeResidentView {
     report_sender: Option<SyncSender<NativeHostOutcome>>,
     /// 原生性能采样状态，生产模式下为 `None`
     benchmark: Option<NativeBenchmarkState>,
+    /// Release 链接操作后的瞬态提示文案（复制成功或打开失败）
+    release_link_feedback: Option<StringKey>,
     #[cfg(feature = "native-tray")]
     tray: Option<NativeTray>,
 }
@@ -3228,6 +3324,7 @@ impl NativeResidentView {
             projection_revision,
             report_sender: Some(report_sender),
             benchmark: benchmark.map(|config| NativeBenchmarkState::new(config, Instant::now())),
+            release_link_feedback: None,
             #[cfg(feature = "native-tray")]
             tray,
         };
@@ -3376,6 +3473,25 @@ impl NativeResidentView {
                 .is_some_and(|value| value.chars().all(|character| !character.is_control()))
             {
                 // 可打印字符留给 GPUI 与系统输入法，避免这里重复插入
+                return;
+            }
+        }
+        let paste_ignored_draft = {
+            let view = self.runtime.view();
+            (view.settings_visible
+                && view.ui.ignored_source_app_input_active
+                && key.eq_ignore_ascii_case("v")
+                && (modifiers.platform || modifiers.control)
+                && !modifiers.alt
+                && !modifiers.shift)
+                .then(|| view.ui.ignored_source_app_draft.clone())
+        };
+        if let Some(draft) = paste_ignored_draft {
+            if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let next = append_pasted_source_app_text(&draft, &pasted);
+                self.dispatch_input(ShellInput::TextInput(next));
+                cx.notify();
+                cx.stop_propagation();
                 return;
             }
         }
@@ -3802,7 +3918,7 @@ impl NativeResidentView {
         command: TrayCommand,
         presentation: SettingsButtonPresentation<'_>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let SettingsButtonPresentation {
             tokens,
             focused,
@@ -3903,6 +4019,8 @@ impl NativeResidentView {
             })
             .collect::<Vec<_>>();
         if show_download_button {
+            let download_handle = &self.focus_handles.settings_download_and_update;
+            let download_focused = download_handle.is_focused(window);
             buttons.push(
                 self.settings_button(
                     "settings-download-and-update",
@@ -3910,15 +4028,117 @@ impl NativeResidentView {
                     TrayCommand::DownloadAndUpdate,
                     SettingsButtonPresentation {
                         tokens,
-                        focused: false,
-                        focus_handle: None,
+                        focused: download_focused,
+                        focus_handle: Some(download_handle),
                     },
                     cx,
                 )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                    if button_key_activates(event) {
+                        this.dispatch_tray(TrayCommand::DownloadAndUpdate, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 .into_any_element(),
             );
         }
-        let ignored_section = self.settings_ignored_source_apps_element(settings, localizer, cx);
+        let release_url_controls = update_release_url(
+            &settings.update_state,
+            settings.update_in_place_supported,
+        )
+        .map(|url| {
+            let open_url = url.to_owned();
+            let open_key_url = url.to_owned();
+            let copy_url = url.to_owned();
+            let copy_key_url = url.to_owned();
+            let open_handle = &self.focus_handles.settings_open_release_url;
+            let open_focused = open_handle.is_focused(window);
+            let open_label = localizer.text(StringKey::OpenReleasePage).to_owned();
+            let open_button = div()
+                .id("settings-open-release-url")
+                .role(Role::Button)
+                .tab_index(0)
+                .track_focus(open_handle)
+                .aria_label(open_label.clone())
+                .p_2()
+                .cursor_pointer()
+                .bg(rgb(color_value(tokens.panel_background)))
+                .when(open_focused, |button| {
+                    button
+                        .border_1()
+                        .border_color(rgb(color_value(tokens.focus_ring)))
+                })
+                .child(open_label)
+                .on_click(cx.listener(move |this, event, _window, cx| {
+                    if click_activates_control(event) {
+                        this.release_link_feedback = open_release_url(&open_url)
+                            .err()
+                            .map(|_| StringKey::ReleaseLinkOpenFailed);
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                    if button_key_activates(event) {
+                        this.release_link_feedback = open_release_url(&open_key_url)
+                            .err()
+                            .map(|_| StringKey::ReleaseLinkOpenFailed);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }));
+
+            let copy_handle = &self.focus_handles.settings_copy_release_url;
+            let copy_focused = copy_handle.is_focused(window);
+            let copy_label = localizer.text(StringKey::CopyReleaseLink).to_owned();
+            let copy_button = div()
+                .id("settings-copy-release-url")
+                .role(Role::Button)
+                .tab_index(0)
+                .track_focus(copy_handle)
+                .aria_label(copy_label.clone())
+                .p_2()
+                .cursor_pointer()
+                .bg(rgb(color_value(tokens.panel_background)))
+                .when(copy_focused, |button| {
+                    button
+                        .border_1()
+                        .border_color(rgb(color_value(tokens.focus_ring)))
+                })
+                .child(copy_label)
+                .on_click(cx.listener(move |this, event, _window, cx| {
+                    if click_activates_control(event) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        this.release_link_feedback = Some(StringKey::ReleaseLinkCopied);
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                    if button_key_activates(event) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_key_url.clone()));
+                        this.release_link_feedback = Some(StringKey::ReleaseLinkCopied);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }));
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(open_button)
+                        .child(copy_button),
+                )
+                .when_some(self.release_link_feedback, |container, key| {
+                    container.child(localizer.text(key))
+                })
+        });
+        let ignored_section =
+            self.settings_ignored_source_apps_element(settings, localizer, window, cx);
         div()
             .size_full()
             .when(settings.visible, |root| {
@@ -3947,6 +4167,7 @@ impl NativeResidentView {
                     .child(version_label)
                     .child(auto_check_label)
                     .child(update_status_label)
+                    .when_some(release_url_controls, |root, controls| root.child(controls))
                     .children(buttons)
                     .child(ignored_section)
             })
@@ -3958,6 +4179,7 @@ impl NativeResidentView {
         &self,
         settings: &SettingsRoot,
         localizer: crate::Localizer,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = settings.tokens;
@@ -3991,20 +4213,36 @@ impl NativeResidentView {
                 }
             }));
         let add_draft = settings.ignored_source_app_draft.clone();
-        let add_button = self.settings_button(
-            "settings-add-ignored-source-app",
-            localizer.text(StringKey::AddIgnoredSourceApp).to_owned(),
-            TrayCommand::SetSourceAppIgnored {
-                process_name: add_draft,
-                ignored: true,
-            },
-            SettingsButtonPresentation {
-                tokens,
-                focused: false,
-                focus_handle: None,
-            },
-            cx,
-        );
+        let add_key_draft = add_draft.clone();
+        let add_handle = &self.focus_handles.settings_add_ignored_source_app;
+        let add_focused = add_handle.is_focused(window);
+        let add_button = self
+            .settings_button(
+                "settings-add-ignored-source-app",
+                localizer.text(StringKey::AddIgnoredSourceApp).to_owned(),
+                TrayCommand::SetSourceAppIgnored {
+                    process_name: add_draft,
+                    ignored: true,
+                },
+                SettingsButtonPresentation {
+                    tokens,
+                    focused: add_focused,
+                    focus_handle: Some(add_handle),
+                },
+                cx,
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if button_key_activates(event) {
+                    this.dispatch_tray(
+                        TrayCommand::SetSourceAppIgnored {
+                            process_name: add_key_draft.clone(),
+                            ignored: true,
+                        },
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }));
         let mut section = div()
             .flex()
             .flex_col()
@@ -4024,14 +4262,27 @@ impl NativeResidentView {
             for (index, app) in settings.ignored_source_apps.iter().enumerate() {
                 let unignore_label = localizer.text(StringKey::UnignoreSourceApp).to_owned();
                 let process_name = app.clone();
-                let unignore_button = div()
+                let key_process_name = app.clone();
+                let unignore_handle = self.focus_handles.settings_unignore_source_apps.get(index);
+                let unignore_focused =
+                    unignore_handle.is_some_and(|handle| handle.is_focused(window));
+                let mut unignore_button = div()
                     .id(("settings-unignore-source-app", index))
                     .role(Role::Button)
                     .tab_index(0)
                     .aria_label(format!("{unignore_label}: {app}"))
                     .p_1()
                     .cursor_pointer()
-                    .bg(rgb(color_value(tokens.panel_background)))
+                    .bg(rgb(color_value(tokens.panel_background)));
+                if let Some(handle) = unignore_handle {
+                    unignore_button = unignore_button.track_focus(handle);
+                }
+                let unignore_button = unignore_button
+                    .when(unignore_focused, |button| {
+                        button
+                            .border_1()
+                            .border_color(rgb(color_value(tokens.focus_ring)))
+                    })
                     .child(unignore_label)
                     .on_click(cx.listener(move |this, event, _window, cx| {
                         if click_activates_control(event) {
@@ -4042,6 +4293,18 @@ impl NativeResidentView {
                                 },
                                 cx,
                             );
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                        if button_key_activates(event) {
+                            this.dispatch_tray(
+                                TrayCommand::SetSourceAppIgnored {
+                                    process_name: key_process_name.clone(),
+                                    ignored: false,
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
                         }
                     }));
                 section = section.child(
@@ -4089,7 +4352,7 @@ impl NativeResidentView {
         focused: bool,
         focus_handle: Option<&FocusHandle>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let tokens = self.root.library.tokens;
         let mut button = div()
             .id(id)
@@ -4133,19 +4396,28 @@ impl NativeResidentView {
         label: String,
         active: bool,
         pointer: crate::PointerInput,
-        tokens: VisualTokens,
+        focus: (&FocusHandle, bool),
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
+        let tokens = self.root.library.tokens;
+        let (focus_handle, focused) = focus;
         let background = if active {
             tokens.accent
         } else {
             tokens.panel_background
         };
-        let border = if active { tokens.accent } else { tokens.border };
+        let border = if focused {
+            tokens.focus_ring
+        } else if active {
+            tokens.accent
+        } else {
+            tokens.border
+        };
         div()
             .id(id)
             .role(Role::Button)
             .tab_index(0)
+            .track_focus(focus_handle)
             .aria_label(label.clone())
             .aria_toggled(if active {
                 Toggled::True
@@ -4164,6 +4436,13 @@ impl NativeResidentView {
                 if click_activates_control(event) {
                     this.dispatch_input(ShellInput::Pointer(pointer));
                     cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if button_key_activates(event) {
+                    this.dispatch_input(ShellInput::Pointer(pointer));
+                    cx.notify();
+                    cx.stop_propagation();
                 }
             }))
     }
@@ -4704,50 +4983,73 @@ impl NativeResidentView {
                 localizer.text(StringKey::FilterUnpinnedOnly),
             ),
         ];
-        let filter_row = div()
-            .id("library-filters")
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_color(rgb(color_value(tokens.text_secondary)))
-                    .child(localizer.text(StringKey::FilterKindLabel)),
-            )
-            .children(kind_filters.into_iter().map(|(id, kind, label)| {
-                self.library_filter_button(
-                    id,
-                    label.to_owned(),
-                    library.kind_filter == kind,
-                    crate::PointerInput::SetLibraryKindFilter(kind),
-                    tokens,
-                    cx,
+        let filter_row =
+            div()
+                .id("library-filters")
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(color_value(tokens.text_secondary)))
+                        .child(localizer.text(StringKey::FilterKindLabel)),
                 )
-            }))
-            .child(
-                div()
-                    .text_color(rgb(color_value(tokens.text_secondary)))
-                    .child(localizer.text(StringKey::FilterPinnedLabel)),
-            )
-            .children(pinned_filters.into_iter().map(|(id, filter, label)| {
-                self.library_filter_button(
-                    id,
-                    label.to_owned(),
-                    library.pinned_filter == filter,
-                    crate::PointerInput::SetLibraryPinnedFilter(filter),
-                    tokens,
-                    cx,
+                .children(
+                    kind_filters
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (id, kind, label))| {
+                            let handle = &self.focus_handles.library_filter_buttons[index];
+                            self.library_filter_button(
+                                id,
+                                label.to_owned(),
+                                library.kind_filter == kind,
+                                crate::PointerInput::SetLibraryKindFilter(kind),
+                                (handle, handle.is_focused(window)),
+                                cx,
+                            )
+                        }),
                 )
-            }))
-            .child(self.library_pointer_button(
-                "library-reset-filters".into(),
-                localizer.text(StringKey::ResetFilters).into(),
-                crate::PointerInput::ResetLibraryFilters,
-                false,
-                None,
-                cx,
-            ));
+                .child(
+                    div()
+                        .text_color(rgb(color_value(tokens.text_secondary)))
+                        .child(localizer.text(StringKey::FilterPinnedLabel)),
+                )
+                .children(pinned_filters.into_iter().enumerate().map(
+                    |(index, (id, filter, label))| {
+                        let handle = &self.focus_handles.library_filter_buttons[5 + index];
+                        self.library_filter_button(
+                            id,
+                            label.to_owned(),
+                            library.pinned_filter == filter,
+                            crate::PointerInput::SetLibraryPinnedFilter(filter),
+                            (handle, handle.is_focused(window)),
+                            cx,
+                        )
+                    },
+                ))
+                .child(
+                    self.library_pointer_button(
+                        "library-reset-filters".into(),
+                        localizer.text(StringKey::ResetFilters).into(),
+                        crate::PointerInput::ResetLibraryFilters,
+                        self.focus_handles.library_reset_filters.is_focused(window),
+                        Some(&self.focus_handles.library_reset_filters),
+                        cx,
+                    )
+                    .on_key_down(cx.listener(
+                        |this, event: &KeyDownEvent, _window, cx| {
+                            if button_key_activates(event) {
+                                this.dispatch_input(ShellInput::Pointer(
+                                    crate::PointerInput::ResetLibraryFilters,
+                                ));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        },
+                    )),
+                );
         let selected_count = format!(
             "{}: {}",
             localizer.text(StringKey::SelectedCount),
@@ -5770,6 +6072,15 @@ impl Render for NativeResidentView {
             }
             self.focus_handles.handle(target_slot).focus(window, cx);
         }
+        let ignored_count = self.root.settings.ignored_source_apps.len();
+        while self.focus_handles.settings_unignore_source_apps.len() < ignored_count {
+            self.focus_handles
+                .settings_unignore_source_apps
+                .push(cx.focus_handle());
+        }
+        self.focus_handles
+            .settings_unignore_source_apps
+            .truncate(ignored_count);
         let content = match self.root.surface {
             UiSurface::QuickPicker => self.quick_picker_element(window, cx),
             UiSurface::Library => self.library_element(window, cx),
@@ -8304,6 +8615,95 @@ mod tests {
         assert_eq!(
             shell_input_for_key_for_view(&view, &key_event("escape", None)),
             Some(ShellInput::Escape)
+        );
+    }
+
+    #[test]
+    fn release_url_helpers_gate_url_and_build_platform_open_commands() {
+        use lumaclip_application::update::{UpdateAssetInfo, UpdateErrorCode, UpdateReleaseInfo};
+        let url = "https://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0";
+        let release = UpdateReleaseInfo {
+            version: "0.2.0".to_owned(),
+            release_url: url.to_owned(),
+            asset: UpdateAssetInfo {
+                name: "pkg.tar.gz".to_owned(),
+                download_url:
+                    "https://github.com/kevinjoy89/LumaClip/releases/download/v0.2.0/pkg.tar.gz"
+                        .to_owned(),
+                size_bytes: Some(1024),
+            },
+            checksum_asset: UpdateAssetInfo {
+                name: "pkg.tar.gz.sha256".to_owned(),
+                download_url: "https://objects.githubusercontent.com/lumaclip/pkg.sha256"
+                    .to_owned(),
+                size_bytes: Some(96),
+            },
+        };
+
+        assert_eq!(update_release_url(&UpdateState::Idle, true), None);
+        assert_eq!(
+            update_release_url(&UpdateState::Available(release.clone()), true),
+            None
+        );
+        assert_eq!(
+            update_release_url(&UpdateState::Available(release), false),
+            Some(url)
+        );
+        assert_eq!(
+            update_release_url(
+                &UpdateState::Failed {
+                    code: UpdateErrorCode::UnsupportedInstall,
+                    release_url: Some(url.to_owned()),
+                },
+                true,
+            ),
+            Some(url)
+        );
+
+        assert_eq!(
+            open_release_url_command("macos", url),
+            Ok(("open", vec![url.to_owned()]))
+        );
+        assert_eq!(
+            open_release_url_command("linux", url),
+            Ok(("xdg-open", vec![url.to_owned()]))
+        );
+        assert_eq!(
+            open_release_url_command("windows", url),
+            Ok((
+                "cmd",
+                vec![
+                    "/c".to_owned(),
+                    "start".to_owned(),
+                    String::new(),
+                    url.to_owned(),
+                ],
+            ))
+        );
+        for bad in [
+            "http://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0",
+            "https://evil.example/releases/tag/v0.2.0",
+            "https://github.com/kevinjoy89/LumaClipEvil/releases/tag/v0.2.0",
+            "https://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0&calc",
+        ] {
+            let expected = if bad.starts_with("http://") {
+                UpdateErrorCode::InsecureUrl
+            } else {
+                UpdateErrorCode::HostDisallowed
+            };
+            assert_eq!(
+                open_release_url_command("windows", bad),
+                Err(expected),
+                "should reject url: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_pasted_source_app_text_strips_control_characters() {
+        assert_eq!(
+            append_pasted_source_app_text("Code", " Helper\r\n\t.app\0"),
+            "Code Helper.app"
         );
     }
 }

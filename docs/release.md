@@ -106,7 +106,7 @@ xattr -dr com.apple.quarantine /Applications/LumaClip.app
 - 干净 macOS 用户账号上的安装、首次运行、卸载与重装验收
 - CI run `52055450251` 已验证 Ubuntu、Windows、macOS 与 KWin Wayland job，release run `52055487836` 已验证三平台归档、安装生命周期 smoke 与安装态剪贴板 roundtrip；真实交互桌面中的 TCC/Accessibility、物理用户操作和完整跨应用插入仍不由这些自动化结果替代
 
-当前自动化已由 release run `52055487836` 证明三平台归档的 SHA256、成员安全、安装、重装、版本启动、helper 纳入托管清单、卸载、数据保留、幂等 smoke 以及安装态剪贴板 roundtrip 均成功，但不代表上述真机权限、provider、`.app`、签名、公证或隔离属性链路已经完成。实际归档大小与 SHA256 以工作区 `dist/` 同名 `.sha256` 及归档文件为权威，本文不嵌入自身摘要；此前各轮打包、校验与 smoke 记录均为历史快照，不再代表当前归档内容。早于 helper 打包改动、缺少 helper 的历史归档会被当前 `verify.sh` 拒绝。若后续面向普通用户改为 `.app` 分发，需要补充应用打包、权限用途说明、Developer ID 签名、公证以及带 quarantine 属性的干净账号生命周期验证。
+当前自动化已由 release run `52055487836` 证明三平台归档的 SHA256、成员安全、安装、重装、版本启动、helper 纳入托管清单、卸载、数据保留、幂等 smoke 以及安装态剪贴板 roundtrip 均成功，但不代表上述真机权限、provider、签名、公证或隔离属性链路已经完成。实际归档大小与 SHA256 以工作区 `dist/` 同名 `.sha256` 及归档文件为权威，本文不嵌入自身摘要；此前各轮打包、校验与 smoke 记录均为历史快照，不再代表当前归档内容。早于 helper 打包改动、缺少 helper 的历史归档会被当前 `verify.sh` 拒绝。目前 `.app` / `.dmg` 应用包分发已实现（ad-hoc 签名）；按 ADR-0006，Developer ID 签名、公证以及带 quarantine 属性的干净账号生命周期验证仍不在本轮范围内。
 
 ### 当前生产路径与本机验证记录（本轮收口）
 
@@ -114,7 +114,7 @@ xattr -dr com.apple.quarantine /Applications/LumaClip.app
 
 - `CaptureStorageActor` 在独立线程中打开 `PersistentHistory`，并独占历史、搜索、去重、预览、保留治理与 SQLite 权威提交。精确表示比较、缩略图调度和 SQLite 写入不再由 GPUI 主线程同步执行。捕获队列默认按观察载荷计费并限制为 32 MiB，仅对 `PollCompleted`/`Observed` 的观察载荷计费；队列满返回稳定错误 `capture_actor_capture_queue_full`，控制命令、效果完成、丢弃轮询与关闭输入不占该预算且不受该限制影响，actor 接收输入时立即释放对应预算。
 - `AsyncResidentHost` 用单槽暂存瞬时满额捕获事件，并在后续 tick 按序重试，不向界面报告瞬时队列满；关闭时清空暂存并保持有界退出。
-- 生产非空搜索在 `CaptureStorageActor` 线程使用 schema version 4 的 `clips_fts` FTS5 `char_signature` 候选过滤；旧两列 FTS 表与旧 schema 在打开/迁移时重建，当前版本缺失或重复 FTS 行会在打开时自愈，索引不可用返回稳定错误 `history_search_failed`。候选随后仍执行原有模糊打分、相关性加最近时间排序与分页，原精确/前缀/单词/子串/子序列、多 token、CJK、URL/文件名/来源、固定项与敏感过滤语义保持不变。搜索会话复用只读 SQLite 连接，以 `PRAGMA data_version` 检测外部提交并在数据库文件被替换时重新打开，同一快照内复用一致性校验结果，内部写盘前释放会话，写后首次搜索重新校验。
+- 生产非空搜索在 `CaptureStorageActor` 线程使用 schema version 5 的 `clips_fts` FTS5 `char_signature` 候选过滤；旧两列 FTS 表与旧 schema 在打开/迁移时重建，当前版本缺失或重复 FTS 行会在打开时自愈，索引不可用返回稳定错误 `history_search_failed`。候选随后仍执行原有模糊打分、相关性加最近时间排序与分页，原精确/前缀/单词/子串/子序列、多 token、CJK、URL/文件名/来源、固定项与敏感过滤语义保持不变。搜索会话复用只读 SQLite 连接，以 `PRAGMA data_version` 检测外部提交并在数据库文件被替换时重新打开，同一快照内复用一致性校验结果，内部写盘前释放会话，写后首次搜索重新校验。
 - `ClipboardIoWorker` 在后台线程串行拥有平台观察端口和写回端口，通过写回栅栏保证轮询与写回顺序，完成暂停代次对齐、敏感内容预检、来源规范化和表示摘要。
 - `PasteEffectWorker` 在独立线程中独占自动粘贴端口，并按选择代次处理取消、成功、失败与关闭。原前台窗口捕获和恢复仍按平台约束留在宿主主线程。
 - macOS 生产路径通过同目录的 `lumaclip-macos-pasteboard-helper` 子进程访问 `NSPasteboard`。helper 使用标准输入输出固定帧协议，全部 AppKit 调用与 provider promise fulfillment 都在 helper 主线程执行。监督层配置超时、kill/wait、退避重启、generation、同失败 `changeCount` 隔离和写回结果未知语义。
@@ -144,7 +144,7 @@ xattr -dr com.apple.quarantine /Applications/LumaClip.app
 - 真实 `lumaclip-native` 完整桌面链路下的 UI 心跳上限与 150 ms 完整链路。真实图片从系统剪切板到宿主投影与缩略图缓存已有本机端到端验收，macOS 原生窗口首帧、60 步滚动帧、隐藏后空闲 RSS/线程数也已由统一脚本补齐，但呈现与滚动耗时包含等待下一帧信号的间隔，是保守上界，仍未覆盖 GPUI 实际绘制像素或完整桌面 150 ms 链路。
 - Windows 与 Linux 上真实 `lumaclip-native` 的 GPU 首帧、原生窗口滚动、空闲 RSS 与线程数：native benchmark run `52060254097` 的 Windows 与 `macos-15` job 成功并产出逐样本 artifact；Linux release 构建成功，但真实窗口步骤因没有 `DISPLAY` 输出 `requires-interactive-Linux-desktop` 并失败，因此没有 Linux GPU、滚动或空闲资源证据。真实平台端口下的端到端捕获延迟、真实 GPU/完整 GUI 桌面链路、10,000 条规模真实 native 窗口采样和 150 ms 完整桌面链路也仍未验收。10,000 条背景叠加持续 10×16 MiB 写入已由 fake 平台端口、真实 SQLite/异步宿主无图形基准覆盖，但仍不等同于上述真实平台与真实桌面链路；macOS 原生窗口既有 5 样本仍是 200 条规模，10,000 条规模的真实窗口没有数据。
 - CI run `52055450251` 已完成三平台 CI/Wayland 门禁，release run `52055487836` 已完成三平台归档校验、安装生命周期 smoke 与安装态剪贴板 roundtrip；这些自动化结果不替代真实交互桌面中的 TCC/Accessibility、物理用户操作、完整自动粘贴和跨应用实际插入。Linux 原生窗口仍缺真实 X11/GPU `DISPLAY` 桌面证据，MVP 未整体完成。
-- `.app` 应用包、Developer ID 签名、公证、Gatekeeper 放行、`com.apple.quarantine` 下载隔离与干净 macOS 用户账号上的首次运行和升级验收。
+- Developer ID 签名与公证（按 ADR-0006 不在本轮范围）、Gatekeeper 放行、`com.apple.quarantine` 下载隔离与干净 macOS 用户账号上的首次运行和升级验收（`.app` / `.dmg` 应用包打包本身已实现）。
 
 ## 安装、升级与卸载
 

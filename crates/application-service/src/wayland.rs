@@ -1690,6 +1690,9 @@ pub mod native {
 
     /// 返回指定界面语言下的 GlobalShortcuts 快捷键默认描述
     ///
+    /// UI 层的规范来源是 `StringKey::OpenHistoryShortcutDescription`；本函数仅在未显式调用
+    /// `with_description` 时作为默认回退使用
+    ///
     /// @param locale 目标界面语言
     /// @return 不硬编码单一语言的默认快捷键描述
     pub fn portal_shortcut_description(locale: crate::settings::Locale) -> &'static str {
