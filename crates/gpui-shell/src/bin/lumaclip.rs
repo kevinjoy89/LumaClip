@@ -247,7 +247,8 @@ fn native_capabilities_port() -> Box<dyn CapabilitiesPort> {
     {
         let hotkey =
             HotkeyCapabilityHandle::new(lumaclip_application::CapabilityStatus::Unavailable {
-                reason: "macOS 原生热键端口等待宿主消息循环接入".into(),
+                reason:
+                    lumaclip_application::CapabilityUnavailableReason::MacosHotkeyLoopNotConnected,
             });
         Box::new(MacCapabilitiesPort::new(hotkey))
     }
@@ -279,16 +280,16 @@ fn native_capabilities() -> PlatformCapabilities {
     #[allow(unreachable_code)]
     PlatformCapabilities {
         clipboard: lumaclip_application::CapabilityStatus::Unavailable {
-            reason: "当前平台未接入剪切板边界".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::ClipboardBoundaryNotConnected,
         },
         global_hotkey: lumaclip_application::CapabilityStatus::Unavailable {
-            reason: "当前平台未接入全局快捷键边界".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::GlobalHotkeyBoundaryNotConnected,
         },
         auto_paste: lumaclip_application::CapabilityStatus::Unavailable {
-            reason: "当前平台未接入自动粘贴边界".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::AutoPasteBoundaryNotConnected,
         },
         foreground_window: lumaclip_application::CapabilityStatus::Unavailable {
-            reason: "当前平台未接入前台窗口边界".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::ForegroundWindowBoundaryNotConnected,
         },
     }
 }

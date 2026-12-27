@@ -8,25 +8,22 @@ use lumaclip_application::clipboard_worker::{
 use lumaclip_application::effect_worker::PasteEffectWorker;
 use lumaclip_application::history::PersistentHistory;
 #[cfg(target_os = "macos")]
-use lumaclip_application::macos::{
-    MacClipboardApi, MacClipboardCapabilities, MacTextCapture, MacTextClipboardAdapter,
-};
+use lumaclip_application::macos::{MacClipboardApi, MacTextCapture, MacTextClipboardAdapter};
 #[cfg(target_os = "macos")]
 use lumaclip_application::macos_helper::StdioMacPasteboardHelperClipboard;
 use lumaclip_application::settings::SettingsStore;
 #[cfg(not(target_os = "macos"))]
 use lumaclip_application::PlatformCapabilities;
 use lumaclip_application::{
-    AsyncThumbnailStore, AutoPastePort, CapabilitiesPort, CapabilityStatus, ClipboardObservation,
-    ClipboardObservationPort, ClipboardPort, ClipboardRepresentations, ForegroundWindowPort,
-    GlobalHotkeyPort, HistoryPort, PortError,
+    AsyncThumbnailStore, AutoPastePort, CapabilitiesPort, CapabilityStatus,
+    CapabilityUnavailableReason, ClipboardObservation, ClipboardObservationPort, ClipboardPort,
+    ClipboardRepresentations, ForegroundWindowPort, GlobalHotkeyPort, HistoryPort, PortError,
 };
 #[cfg(target_os = "macos")]
 use lumaclip_gpui_shell::resident_support::macos_listener_unavailable_log;
 use lumaclip_gpui_shell::resident_support::{
     default_history_path, history_recovery_notice, history_unavailable_notice, hotkey_conflict_log,
-    hotkey_conflict_notice, hotkey_unavailable_log, hotkey_unavailable_notice,
-    preferred_startup_hotkey,
+    hotkey_conflict_notice, hotkey_unavailable_log, preferred_startup_hotkey,
 };
 #[cfg(not(target_os = "macos"))]
 use lumaclip_gpui_shell::HotkeyCapabilitiesPort;
@@ -158,12 +155,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     };
     let hotkey_capabilities = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-        reason: "全局快捷键尚未注册".into(),
+        reason: CapabilityUnavailableReason::HotkeyNotRegistered,
     });
     let mut hotkey = if benchmark.is_some() {
         NativeHotkeyPort::new(BenchmarkGlobalHotkey::new(), hotkey_capabilities.clone())
     } else {
-        native_hotkey(hotkey_capabilities.clone())
+        native_hotkey(hotkey_capabilities.clone(), loaded_settings.settings.locale)
     };
     let (hotkey_active, hotkey_notice) = match hotkey.register(&startup_hotkey) {
         Ok(()) => (true, None),
@@ -519,7 +516,7 @@ fn hotkey_failure_state(error: &PortError) -> (CapabilityStatus, Option<(String,
         ),
         "hotkey_unavailable" => (
             CapabilityStatus::Unavailable {
-                reason: hotkey_unavailable_notice(error),
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
             },
             None,
         ),
@@ -669,14 +666,26 @@ fn native_auto_paste() -> Box<dyn AutoPastePort> {
 ///
 /// @param capabilities 全局快捷键能力状态的共享句柄
 /// @return 全局快捷键端口
-fn native_hotkey(capabilities: HotkeyCapabilityHandle) -> NativeHotkeyPort {
+fn native_hotkey(
+    capabilities: HotkeyCapabilityHandle,
+    locale: lumaclip_application::settings::Locale,
+) -> NativeHotkeyPort {
     #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let ui_locale = match locale {
+            lumaclip_application::settings::Locale::ZhCn => lumaclip_gpui_shell::Locale::ZhCn,
+            lumaclip_application::settings::Locale::EnUs => lumaclip_gpui_shell::Locale::EnUs,
+        };
+        let description = lumaclip_gpui_shell::Localizer::new(ui_locale)
+            .text(lumaclip_gpui_shell::StringKey::OpenHistoryShortcutDescription);
         return NativeHotkeyPort::new(
-            lumaclip_application::wayland::native::WaylandPortalGlobalHotkey::default(),
+            lumaclip_application::wayland::native::WaylandPortalGlobalHotkey::with_description(
+                description,
+            ),
             capabilities,
         );
     }
+    let _ = locale;
     NativeHotkeyPort::new(
         lumaclip_application::native_hotkey::NativeGlobalHotkey::new(),
         capabilities,
@@ -778,14 +787,14 @@ fn native_capabilities(hotkey: CapabilityStatus) -> PlatformCapabilities {
     #[allow(unreachable_code)]
     PlatformCapabilities {
         clipboard: CapabilityStatus::Unavailable {
-            reason: "当前平台未接入剪切板边界".into(),
+            reason: CapabilityUnavailableReason::ClipboardBoundaryNotConnected,
         },
         global_hotkey: hotkey,
         auto_paste: CapabilityStatus::Unavailable {
-            reason: "当前平台未接入自动粘贴边界".into(),
+            reason: CapabilityUnavailableReason::AutoPasteBoundaryNotConnected,
         },
         foreground_window: CapabilityStatus::Unavailable {
-            reason: "当前平台未接入前台窗口边界".into(),
+            reason: CapabilityUnavailableReason::ForegroundWindowBoundaryNotConnected,
         },
     }
 }
@@ -817,36 +826,31 @@ fn native_capabilities_port(
             }))
         }
         None => Box::new(MacCapabilitiesPort::with_probe(hotkey.clone(), || {
-            unavailable_mac_capabilities()
+            let (clipboard, source_app) = helper_unavailable_clipboard_and_source_app();
+            lumaclip_application::macos::native::mac_host_capabilities_with_clipboard(
+                clipboard, source_app,
+            )
         })),
     }
 }
 
-/// 构造 helper 初始化失败时使用的保守 macOS 能力快照
+/// 构造 helper 初始化失败时受影响的剪切板与来源应用能力状态
 ///
-/// 该快照不执行 AppKit、AX 或外部命令探测，所有能力保持不可用并说明原因
+/// 进程内的辅助功能、自动粘贴与全局快捷键探测仍交给宿主组合器独立完成
 ///
 /// @author LumaClip Contributors
-/// @since 2026-12-29
-/// @return 全部不可用的保守能力快照
+/// @since 2026-12-27
+/// @return `(clipboard, source_app)` 不可用状态元组
 #[cfg(target_os = "macos")]
-fn unavailable_mac_capabilities() -> MacClipboardCapabilities {
-    let source_app = CapabilityStatus::Unavailable {
-        reason: "macOS 来源应用信息当前不可用".into(),
-    };
-    MacClipboardCapabilities {
-        clipboard: CapabilityStatus::Unavailable {
-            reason: "macOS 剪切板 helper 不可用".into(),
+fn helper_unavailable_clipboard_and_source_app() -> (CapabilityStatus, CapabilityStatus) {
+    (
+        CapabilityStatus::Unavailable {
+            reason: CapabilityUnavailableReason::MacosClipboardHelperUnavailable,
         },
-        accessibility: CapabilityStatus::Unavailable {
-            reason: "macOS Accessibility 授权状态当前不可用".into(),
+        CapabilityStatus::Unavailable {
+            reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
         },
-        auto_paste: CapabilityStatus::Unavailable {
-            reason: "macOS 自动粘贴能力当前不可用".into(),
-        },
-        source_app: source_app.clone(),
-        foreground_window: source_app,
-    }
+    )
 }
 
 /// 创建非 macOS 平台的平台能力端口
@@ -1420,9 +1424,7 @@ mod tests {
             } else {
                 match status {
                     CapabilityStatus::Unavailable { reason } => {
-                        assert!(reason.contains(code));
-                        assert!(!reason.contains("/Users/secret"));
-                        assert!(!reason.contains("clipboard-secret-body"));
+                        assert_eq!(reason, CapabilityUnavailableReason::HotkeyUnavailable);
                     }
                     CapabilityStatus::Available => panic!("快捷键不可用时能力状态应为不可用"),
                 }
@@ -1507,7 +1509,7 @@ mod tests {
                 )),
             ]);
         let capabilities = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-            reason: "全局快捷键尚未注册".into(),
+            reason: CapabilityUnavailableReason::HotkeyNotRegistered,
         });
         let mut port = NativeHotkeyPort::new(hotkey, capabilities.clone());
 
@@ -1528,10 +1530,12 @@ mod tests {
 
         let unavailable = port.register("Ctrl+Alt+L").expect_err("缺少后端应返回错误");
         assert_eq!(unavailable.code, "hotkey_unavailable");
-        assert!(matches!(
+        assert_eq!(
             capabilities.current(),
-            CapabilityStatus::Unavailable { reason } if reason.contains("hotkey_unavailable")
-        ));
+            CapabilityStatus::Unavailable {
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
+            }
+        );
     }
 
     /// 持久化的无效快捷键启动失败后，仍可经真实包装端口替换并持久化有效组合
@@ -1559,7 +1563,7 @@ mod tests {
         );
         assert_eq!(startup_hotkey, "not-a-shortcut");
         let capabilities = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-            reason: "全局快捷键尚未注册".into(),
+            reason: CapabilityUnavailableReason::HotkeyNotRegistered,
         });
         let hotkey = FakeGlobalHotkey::default().queue_registration_results([
             Err(PortError::new(
@@ -1638,44 +1642,90 @@ mod tests {
         );
     }
 
-    /// helper 初始化失败时能力端口只发布保守不可用快照，不触发 AppKit 探测
+    /// helper 初始化失败时仅降级剪切板、来源应用及依赖来源应用的前台恢复能力，
+    /// 辅助功能、自动粘贴与全局快捷键仍反映真实进程内探测结果
     ///
     /// @author LumaClip Contributors
-    /// @since 2026-12-29
+    /// @since 2026-12-27
     #[cfg(target_os = "macos")]
     #[test]
-    fn missing_helper_capabilities_stay_conservative_and_unavailable() {
-        let hotkey = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-            reason: "全局快捷键尚未注册".into(),
-        });
+    fn missing_helper_scopes_degradation_to_helper_dependent_capabilities() {
+        let (helper_clipboard, helper_source_app) = helper_unavailable_clipboard_and_source_app();
+        let combined_authorized =
+            lumaclip_application::macos::native::mac_host_capabilities_from_parts(
+                helper_clipboard,
+                helper_source_app,
+                Some(true),
+                true,
+                true,
+            );
+        assert_eq!(
+            combined_authorized.clipboard,
+            CapabilityStatus::Unavailable {
+                reason: CapabilityUnavailableReason::MacosClipboardHelperUnavailable,
+            }
+        );
+        assert_eq!(
+            combined_authorized.source_app,
+            CapabilityStatus::Unavailable {
+                reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
+            }
+        );
+        assert_eq!(
+            combined_authorized.foreground_window,
+            CapabilityStatus::Unavailable {
+                reason: CapabilityUnavailableReason::MacosSourceAppUnavailable,
+            }
+        );
+        assert_eq!(
+            combined_authorized.accessibility,
+            CapabilityStatus::Available
+        );
+        assert_eq!(combined_authorized.auto_paste, CapabilityStatus::Available);
+
+        let combined_denied = lumaclip_application::macos::native::mac_host_capabilities_from_parts(
+            helper_clipboard,
+            helper_source_app,
+            Some(false),
+            true,
+            false,
+        );
+        assert_eq!(
+            combined_denied.accessibility,
+            CapabilityStatus::Unavailable {
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
+            }
+        );
+        assert_eq!(
+            combined_denied.auto_paste,
+            CapabilityStatus::Unavailable {
+                reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
+            }
+        );
+
+        let hotkey = HotkeyCapabilityHandle::new(CapabilityStatus::Available);
         let port = native_capabilities_port(&hotkey, &None);
-        let expected = unavailable_mac_capabilities();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let snapshot = loop {
             let snapshot = port.snapshot();
-            if snapshot.clipboard == expected.clipboard {
+            if snapshot.clipboard == helper_clipboard {
                 break snapshot;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "等待 macOS 保守能力快照发布超时"
+                "等待 macOS helper 缺失后的精准能力快照发布超时"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
 
-        assert_eq!(snapshot.clipboard, expected.clipboard);
-        assert_eq!(snapshot.auto_paste, expected.auto_paste);
-        assert_eq!(snapshot.foreground_window, expected.foreground_window);
-        assert_eq!(
-            snapshot.global_hotkey,
-            CapabilityStatus::Unavailable {
-                reason: "全局快捷键尚未注册".into(),
-            }
-        );
-        assert_eq!(expected.source_app, expected.foreground_window);
-        assert!(matches!(
-            expected.accessibility,
-            CapabilityStatus::Unavailable { .. }
-        ));
+        let expected_host =
+            lumaclip_application::macos::native::mac_host_capabilities_with_clipboard(
+                helper_clipboard,
+                helper_source_app,
+            );
+        assert_eq!(snapshot.clipboard, helper_clipboard);
+        assert_eq!(snapshot.foreground_window, helper_source_app);
+        assert_eq!(snapshot.auto_paste, expected_host.auto_paste);
+        assert_eq!(snapshot.global_hotkey, CapabilityStatus::Available);
     }
 }

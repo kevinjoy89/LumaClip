@@ -1,6 +1,7 @@
 use super::{
-    ApplicationService, CapabilityStatus, ClipboardObservation, ClipboardObservationPort,
-    ClipboardPort, ClipboardRepresentations, PlatformCapabilities, PortError,
+    ApplicationService, CapabilityStatus, CapabilityUnavailableReason, ClipboardObservation,
+    ClipboardObservationPort, ClipboardPort, ClipboardRepresentations, PlatformCapabilities,
+    PortError,
 };
 use clipboard_domain::{ClipRecord, PasteMode, SensitiveState, SourceApp, UiEvent};
 
@@ -1090,13 +1091,11 @@ impl X11Capabilities {
     ///
     /// @param reason 来源应用属性不可用的原因
     /// @return 带降级来源应用状态的 X11 Tier A 能力快照
-    pub fn tier_a_without_source_app(reason: impl Into<String>) -> Self {
+    pub fn tier_a_without_source_app(reason: CapabilityUnavailableReason) -> Self {
         Self {
             tier: X11CapabilityTier::TierA,
             clipboard: CapabilityStatus::Available,
-            source_app: CapabilityStatus::Unavailable {
-                reason: reason.into(),
-            },
+            source_app: CapabilityStatus::Unavailable { reason },
             global_hotkey: CapabilityStatus::Available,
             auto_paste: CapabilityStatus::Available,
             foreground_window: CapabilityStatus::Available,
@@ -1138,29 +1137,29 @@ impl X11Capabilities {
             CapabilityStatus::Available
         } else if !has_display {
             CapabilityStatus::Unavailable {
-                reason: "当前进程没有可用的 X11 DISPLAY".into(),
+                reason: CapabilityUnavailableReason::X11DisplayUnavailable,
             }
         } else if xsel_available {
             CapabilityStatus::Unavailable {
-                reason: "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip".into(),
+                reason: CapabilityUnavailableReason::X11XselOnlyMissingXclip,
             }
         } else {
             CapabilityStatus::Unavailable {
-                reason: "未找到 xclip 或 xsel 剪切板命令".into(),
+                reason: CapabilityUnavailableReason::X11ClipboardCommandUnavailable,
             }
         };
         let source_app = if has_display {
             CapabilityStatus::Available
         } else {
             CapabilityStatus::Unavailable {
-                reason: "当前进程没有可用的 X11 DISPLAY".into(),
+                reason: CapabilityUnavailableReason::X11DisplayUnavailable,
             }
         };
         let xdotool_status = if xdotool_available {
             CapabilityStatus::Available
         } else {
             CapabilityStatus::Unavailable {
-                reason: "未找到 xdotool，窗口恢复和自动粘贴不可用".into(),
+                reason: CapabilityUnavailableReason::X11XdotoolUnavailable,
             }
         };
         Self {
@@ -1168,9 +1167,9 @@ impl X11Capabilities {
             clipboard,
             source_app,
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "X11 原生热键端口等待宿主消息循环接入".into(),
+                reason: CapabilityUnavailableReason::X11HotkeyLoopNotConnected,
             },
-            auto_paste: xdotool_status.clone(),
+            auto_paste: xdotool_status,
             foreground_window: xdotool_status,
         }
     }
@@ -1180,10 +1179,10 @@ impl X11Capabilities {
     /// @return 应用服务可直接消费的平台能力快照
     pub fn platform_capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
-            clipboard: self.clipboard.clone(),
-            global_hotkey: self.global_hotkey.clone(),
-            auto_paste: self.auto_paste.clone(),
-            foreground_window: self.foreground_window.clone(),
+            clipboard: self.clipboard,
+            global_hotkey: self.global_hotkey,
+            auto_paste: self.auto_paste,
+            foreground_window: self.foreground_window,
         }
     }
 }
@@ -2242,7 +2241,7 @@ mod platform_tests {
         assert_eq!(
             capabilities.clipboard,
             CapabilityStatus::Unavailable {
-                reason: "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip".into(),
+                reason: CapabilityUnavailableReason::X11XselOnlyMissingXclip,
             }
         );
         assert_eq!(capabilities.source_app, CapabilityStatus::Available);
