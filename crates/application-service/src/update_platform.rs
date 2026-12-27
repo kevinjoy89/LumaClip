@@ -585,7 +585,7 @@ impl<'a> JsonParser<'a> {
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
-            if !matches!(self.next_byte()?, b'0'..=b'9') {
+            if !self.next_byte()?.is_ascii_digit() {
                 return Err(UpdateErrorCode::InvalidResponse);
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -597,7 +597,7 @@ impl<'a> JsonParser<'a> {
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
-            if !matches!(self.next_byte()?, b'0'..=b'9') {
+            if !self.next_byte()?.is_ascii_digit() {
                 return Err(UpdateErrorCode::InvalidResponse);
             }
             while matches!(self.peek(), Some(b'0'..=b'9')) {
