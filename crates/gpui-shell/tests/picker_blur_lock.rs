@@ -299,3 +299,42 @@ fn ui_lock_commands_toggle_and_focus_lock_button() {
     assert_eq!(picker.focus(), FocusTarget::Lock);
     assert!(picker.focus_is_visible());
 }
+
+/// 快速选择器锁定仅在当前会话生效，在成功选择、切换视图或退出后自动清除
+#[test]
+fn picker_lock_is_session_only_and_clears_on_selection_view_switch_and_quit() {
+    let foreground = ForegroundProbe::new("editor");
+    let mut shell = shell_with_foreground(foreground.clone());
+
+    // 成功选择后自动关闭并清除锁
+    shell.handle_input(ShellInput::GlobalHotkey);
+    shell.handle_input(ShellInput::ToggleQuickPickerLock);
+    assert!(shell.ui_state().picker.is_locked());
+    shell.handle_input(ShellInput::Pointer(PointerInput::SelectResult { index: 0 }));
+    assert!(!shell.view().quick_picker_visible);
+    assert!(!shell.ui_state().picker.is_locked());
+
+    // 切换到 Library 清除锁
+    shell.handle_input(ShellInput::GlobalHotkey);
+    shell.handle_input(ShellInput::ToggleQuickPickerLock);
+    assert!(shell.ui_state().picker.is_locked());
+    shell.handle_tray(TrayCommand::OpenLibrary);
+    assert!(!shell.ui_state().picker.is_locked());
+
+    // 切换到 Settings 清除锁
+    shell.handle_input(ShellInput::GlobalHotkey);
+    shell.handle_input(ShellInput::ToggleQuickPickerLock);
+    assert!(shell.ui_state().picker.is_locked());
+    shell.handle_tray(TrayCommand::OpenSettings);
+    assert!(!shell.ui_state().picker.is_locked());
+
+    // 退出应用清除锁，新建会话（模拟重启）默认未锁定
+    shell.handle_input(ShellInput::GlobalHotkey);
+    shell.handle_input(ShellInput::ToggleQuickPickerLock);
+    assert!(shell.ui_state().picker.is_locked());
+    shell.handle_tray(TrayCommand::Quit);
+    assert!(!shell.ui_state().picker.is_locked());
+
+    let restarted = shell_with_foreground(foreground);
+    assert!(!restarted.ui_state().picker.is_locked());
+}
