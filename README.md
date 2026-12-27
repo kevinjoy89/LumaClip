@@ -37,7 +37,7 @@ APIs, storage formats, UI behavior, and platform support may change before versi
 | Platform | Implementation | Validation status |
 | --- | --- | --- |
 | Windows | PowerShell clipboard bridge with global hotkey support through the Windows message loop. Auto-paste depends on input permissions. | Adapter and CI workflow are in place. Real interactive clipboard and paste validation is pending. |
-| macOS | The production entry point uses the supervised `lumaclip-macos-pasteboard-helper` subprocess for AppKit and `NSPasteboard`. Auto-paste requires Accessibility and sends the paste action through System Events. | Primary local verification target on arm64. TCC, Accessibility, Automation, VoiceOver, IME, and cross-app insertion still require manual acceptance. Distribution is currently a binary tar archive. Signed and notarized `.app` bundles are not yet available. |
+| macOS | The production entry point uses the supervised `lumaclip-macos-pasteboard-helper` subprocess for AppKit and `NSPasteboard`. Auto-paste requires Accessibility and sends the paste action through System Events. | Primary local verification target on arm64. Distributed as a native `.dmg` containing ad-hoc signed `LumaClip.app` (no Apple Developer ID notarization) plus a paired `-app.tar.gz` update archive. TCC, Accessibility, Automation, VoiceOver, IME, and cross-app insertion still require manual acceptance. |
 | Linux X11 | Native selection owner via `x11rb`, XFixes change notifications, `xclip` for full clipboard reads, `xsel` as a plain-text read fallback, and `xdotool` for foreground restore and auto-paste. | Xvfb integration test is configured in CI. Full X11 desktop validation is pending. |
 | Linux Wayland | `data-control` capture and write-back through `wl-clipboard-rs` with `wl-paste` and `wl-copy` command fallbacks. Global shortcuts depend on the GlobalShortcuts portal. | Tier B support that varies by compositor. Auto-paste and foreground restore currently degrade as unavailable. Validation across GNOME, KDE, and Hyprland is pending. |
 
@@ -97,7 +97,7 @@ $env:LUMACLIP_VERSION = "0.1.0"
 pwsh ./scripts/release/package.ps1
 ```
 
-The macOS archive includes both `lumaclip-native` and `lumaclip-macos-pasteboard-helper`. See [docs/release.md](docs/release.md) for archive verification, installation, uninstallation, recovery, and real-desktop test commands.
+The macOS packaging flow builds a native ad-hoc signed `LumaClip.app` (with `lumaclip-native` and `lumaclip-macos-pasteboard-helper` inside `Contents/MacOS/`), wraps it in a compressed `.dmg` with an `Applications` shortcut for installation, and emits a paired `-app.tar.gz` update archive. Because builds are ad-hoc signed without Apple Developer ID notarization, first launch may require **System Settings → Privacy & Security → Open Anyway** or `xattr -dr com.apple.quarantine /Applications/LumaClip.app`. See [docs/release.md](docs/release.md) for verification, installation, uninstallation, recovery, and real-desktop test commands.
 
 ## Usage
 

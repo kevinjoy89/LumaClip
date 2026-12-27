@@ -33,12 +33,12 @@ jobs:
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-dev libxcb1-dev libxfixes-dev libxrandr-dev \
             libxi-dev libxcursor-dev
-      - name: Build Unix archive
+      - name: Build Unix artifacts
         if: runner.os != 'Windows'
         run: bash scripts/release/package.sh
-      - name: Resolve Unix archive
-        if: runner.os != 'Windows'
-        id: unix_archive
+      - name: Resolve Linux archive
+        if: runner.os == 'Linux'
+        id: linux_archive
         shell: bash
         run: |
           archive=""
@@ -48,14 +48,47 @@ jobs:
               break
             fi
           done
-          [[ -n "$archive" ]] || { echo "未找到 Unix 发布归档" >&2; exit 1; }
+          [[ -n "$archive" ]] || { echo "未找到 Linux 发布归档" >&2; exit 1; }
           echo "path=$archive" >> "$GITHUB_OUTPUT"
-      - name: Verify Unix archive
-        if: runner.os != 'Windows'
+      - name: Resolve macOS artifacts
+        if: runner.os == 'macOS'
+        id: macos_artifacts
         shell: bash
         run: |
-          bash scripts/release/verify.sh "${{ steps.unix_archive.outputs.path }}" \
-            "$(uname -s | tr '[:upper:]' '[:lower:]')"
+          dmg=""
+          app_archive=""
+          for candidate in dist/*.dmg; do
+            if [[ -f "$candidate" ]]; then
+              dmg="$candidate"
+              break
+            fi
+          done
+          for candidate in dist/*-app.tar.gz; do
+            if [[ -f "$candidate" ]]; then
+              app_archive="$candidate"
+              break
+            fi
+          done
+          [[ -n "$dmg" ]] || { echo "未找到 macOS DMG 分发包" >&2; exit 1; }
+          [[ -n "$app_archive" ]] || { echo "未找到 macOS -app.tar.gz 更新载荷" >&2; exit 1; }
+          for candidate in dist/*.tar.gz; do
+            if [[ -f "$candidate" && "$candidate" != *-app.tar.gz ]]; then
+              echo "macOS 不应再产出旧式便携 CLI 归档：$candidate" >&2
+              exit 1
+            fi
+          done
+          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
+          echo "app_archive=$app_archive" >> "$GITHUB_OUTPUT"
+      - name: Verify Linux archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/release/verify.sh "${{ steps.linux_archive.outputs.path }}" linux
+      - name: Verify macOS artifacts
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bash scripts/release/verify.sh "${{ steps.macos_artifacts.outputs.dmg }}" darwin
+          bash scripts/release/verify.sh "${{ steps.macos_artifacts.outputs.app_archive }}" darwin
       - name: Build Windows archive
         if: runner.os == 'Windows'
         shell: pwsh
@@ -72,12 +105,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/release/verify.ps1 -Archive '${{ steps.windows_archive.outputs.path }}'
-      - name: Smoke test Unix install lifecycle
-        if: runner.os != 'Windows'
+      - name: Smoke test Linux install lifecycle
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash scripts/release/smoke.sh "${{ steps.linux_archive.outputs.path }}" linux
+      - name: Smoke test macOS DMG and update archive
+        if: runner.os == 'macOS'
         shell: bash
         run: |
-          bash scripts/release/smoke.sh "${{ steps.unix_archive.outputs.path }}" \
-            "$(uname -s | tr '[:upper:]' '[:lower:]')"
+          bash scripts/release/smoke.sh \
+            "${{ steps.macos_artifacts.outputs.dmg }}" \
+            darwin \
+            "${{ steps.macos_artifacts.outputs.app_archive }}"
       - name: Smoke test Windows install lifecycle
         if: runner.os == 'Windows'
         shell: pwsh
@@ -87,17 +126,18 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xauth xclip
-      - name: Smoke test installed Unix clipboard roundtrip
-        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.real_clipboard_smoke == true
+      - name: Smoke test installed Linux clipboard roundtrip
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.real_clipboard_smoke == true
         shell: bash
         run: |
-          if [[ "${{ runner.os }}" == "Linux" ]]; then
-            xvfb-run -a bash scripts/release/installed-clipboard-smoke.sh \
-              "${{ steps.unix_archive.outputs.path }}" linux
-          else
-            bash scripts/release/installed-clipboard-smoke.sh \
-              "${{ steps.unix_archive.outputs.path }}" darwin
-          fi
+          xvfb-run -a bash scripts/release/installed-clipboard-smoke.sh \
+            "${{ steps.linux_archive.outputs.path }}" linux
+      - name: Smoke test installed macOS clipboard roundtrip
+        if: runner.os == 'macOS' && github.event_name == 'workflow_dispatch' && inputs.real_clipboard_smoke == true
+        shell: bash
+        run: |
+          bash scripts/release/installed-clipboard-smoke.sh \
+            "${{ steps.macos_artifacts.outputs.dmg }}" darwin
       - name: Smoke test installed Windows clipboard roundtrip
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.real_clipboard_smoke == true
         shell: pwsh
@@ -108,3 +148,60 @@ jobs:
           name: lumaclip-${{ matrix.os }}
           path: dist/*
           if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Verify complete release asset set
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la release-assets
+          require_asset() {
+            local pattern="$1"
+            local label="$2"
+            local count=0
+            local match
+            shopt -s nullglob
+            for match in release-assets/$pattern; do
+              if [[ -f "$match" ]]; then
+                [[ -f "$match.sha256" ]] || { echo "缺少校验文件：$match.sha256" >&2; exit 1; }
+                count=$((count + 1))
+              fi
+            done
+            shopt -u nullglob
+            [[ "$count" -ge 1 ]] || { echo "缺少发布资产（$label）：$pattern" >&2; exit 1; }
+          }
+          require_asset '*-darwin-*.dmg' 'macOS DMG'
+          require_asset '*-darwin-*-app.tar.gz' 'macOS 更新归档'
+          require_asset '*-linux-*.tar.gz' 'Linux 归档'
+          require_asset '*-windows-*.zip' 'Windows 归档'
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            extra_flags=()
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              extra_flags+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "$RELEASE_TAG" \
+              --generate-notes \
+              "${extra_flags[@]}"
+          fi
