@@ -599,9 +599,7 @@ guard pasteboard.writeObjects([item]) else {
         );
         let events = host.take_ui_events();
         if let Some((code, message)) = events.iter().find_map(|event| match event {
-            clipboard_domain::UiEvent::Error { code, message } => {
-                Some((code.as_str(), message.as_str()))
-            }
+            clipboard_domain::UiEvent::Error { code } => Some((code.as_str(), code.as_str())),
             _ => None,
         }) {
             panic!("端到端宿主产生错误 {code}: {message}");

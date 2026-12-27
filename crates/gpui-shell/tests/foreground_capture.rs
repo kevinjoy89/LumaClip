@@ -1,6 +1,6 @@
 //! 显式唤起 Quick Picker 与 Library 时的前台窗口捕获回归测试
 
-use clipboard_domain::{ClipKind, ClipRecord, SensitiveState, SourceApp, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, ErrorCode, SensitiveState, SourceApp, UiEvent};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeGlobalHotkey, FakeHistory,
 };
@@ -253,7 +253,7 @@ fn tray_open_library_capture_failure_is_visible() {
     assert!(shell.view().library_visible);
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::Error { code, .. } if code == "foreground_capture_failed"
+        UiEvent::Error { code } if *code == ErrorCode::ForegroundCaptureFailed
     )));
     assert_eq!(
         shell.ui_state().status_message.as_deref(),
@@ -273,7 +273,7 @@ fn tray_open_library_capture_failure_is_visible() {
 
     let close_events = shell.handle_input(ShellInput::Escape);
     assert!(close_events.iter().any(
-        |event| matches!(event, UiEvent::Error { code, .. } if code == "foreground_restore_failed")
+        |event| matches!(event, UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed)
     ));
     assert!(!shell.view().quick_picker_visible);
 }
