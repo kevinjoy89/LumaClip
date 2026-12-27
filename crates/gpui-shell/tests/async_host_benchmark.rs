@@ -583,11 +583,11 @@ fn event_summary(events: &[UiEvent]) -> Vec<String> {
 /// @param events 宿主产生的事件列表
 /// @throws 存在错误事件时 panic
 fn assert_no_ui_error(events: &[UiEvent]) {
-    if let Some(UiEvent::Error { code, message }) = events
+    if let Some(UiEvent::Error { code }) = events
         .iter()
         .find(|event| matches!(event, UiEvent::Error { .. }))
     {
-        panic!("异步宿主产生错误 {code}: {message}");
+        panic!("异步宿主产生错误 {code}");
     }
 }
 
