@@ -13,7 +13,9 @@ use lumaclip_application::fakes::{
     FakeGlobalHotkey, FakeHistory,
 };
 use lumaclip_application::settings::{AppSettings, Locale, SettingsStore, ThemeMode};
-use lumaclip_application::{ApplicationService, ClipboardObservation, PortError};
+use lumaclip_application::{
+    ApplicationService, CapabilityUnavailableReason, ClipboardObservation, PortError,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -196,7 +198,10 @@ fn persisted_invalid_hotkey_can_be_replaced_after_startup_failure() {
         FakeClipboard::default(),
         FakeForeground::default(),
         FakeAutoPaste::default(),
-        FakeCapabilities::degraded("global_hotkey", "上次启动注册失败"),
+        FakeCapabilities::degraded(
+            "global_hotkey",
+            CapabilityUnavailableReason::HotkeyUnavailable,
+        ),
     )
     .with_settings(store.clone())
     .with_hotkey(hotkey);
@@ -570,7 +575,7 @@ fn settings_persistence_and_diagnostics_do_not_contain_clipboard_content_or_path
     assert!(!contains_bytes(&settings_bytes, &path_marker));
     assert_eq!(
         String::from_utf8(settings_bytes).unwrap(),
-        "version=1\nauto_paste_enabled=false\ntheme=dark\nlocale=en-US\nreduced_motion=true\nhotkey=\n"
+        "version=1\nauto_paste_enabled=false\ntheme=dark\nlocale=en-US\nreduced_motion=true\nhotkey=\nauto_check_updates=false\n"
     );
     let recorded = diagnostic_events.lock().unwrap();
     for event in recorded.iter() {

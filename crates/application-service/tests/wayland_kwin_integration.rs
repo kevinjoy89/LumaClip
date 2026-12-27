@@ -16,6 +16,8 @@ use lumaclip_application::wayland::{
     WaylandCapabilities, WaylandCapabilityTier, WaylandCompositor, WaylandEnvironment,
     WaylandTextCapture, WaylandTextClipboardAdapter,
 };
+#[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
     ApplicationService, CapabilityStatus, ClipboardObservation, ClipboardPort,
     ClipboardRepresentation, ClipboardRepresentations, PlatformCapabilities, StaticCapabilities,
@@ -851,7 +853,7 @@ fn kwin_virtual_global_shortcuts_permission_boundary() {
     );
 
     let unavailable = CapabilityStatus::Unavailable {
-        reason: error.message.clone(),
+        reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
     };
     let combined = WaylandCapabilities::from_current_environment(
         capabilities.data_control.clone(),
@@ -862,7 +864,7 @@ fn kwin_virtual_global_shortcuts_permission_boundary() {
     assert_eq!(
         combined.global_shortcuts_portal,
         CapabilityStatus::Unavailable {
-            reason: error.message
+            reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
         }
     );
     assert_eq!(combined.tier, WaylandCapabilityTier::TierC);

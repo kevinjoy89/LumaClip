@@ -1620,10 +1620,10 @@ impl HotkeyCapabilityHandle {
     ///
     /// @return 最近一次注册结果对应的能力状态
     pub fn current(&self) -> CapabilityStatus {
-        self.status
+        *self
+            .status
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 }
 
@@ -6123,7 +6123,10 @@ mod tests {
             FakeClipboard::default(),
             FakeForeground::default(),
             FakeAutoPaste::default(),
-            FakeCapabilities::degraded("auto_paste", "自动粘贴权限不可用"),
+            FakeCapabilities::degraded(
+                "auto_paste",
+                lumaclip_application::CapabilityUnavailableReason::AutoPastePermissionUnavailable,
+            ),
         )
         .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
@@ -6397,125 +6400,58 @@ mod tests {
     /// @author LumaClip Contributors
     /// @since 2026-12-25
     #[test]
-    fn localized_unavailable_reason_maps_known_reasons_and_keeps_bounded_fallback() {
+    fn localized_unavailable_reason_maps_typed_reasons_in_both_locales() {
+        use lumaclip_application::CapabilityUnavailableReason;
+
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "未获得 macOS Accessibility 辅助功能权限"),
+            localized_unavailable_reason(
+                Locale::EnUs,
+                CapabilityUnavailableReason::MacosAccessibilityRequired
+            ),
             "Accessibility permission is required"
         );
         assert_eq!(
             localized_unavailable_reason(
                 Locale::EnUs,
-                "Wayland compositor 安全策略不保证自动粘贴，请手动粘贴"
+                CapabilityUnavailableReason::WaylandAutoPasteUnsupported
             ),
             "The Wayland compositor does not guarantee automatic paste. Paste manually"
         );
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "auto_paste_failed"),
-            "Automatic paste failed. Paste manually"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "没有可恢复的 macOS 前台应用"),
-            "There is no previous macOS foreground application to restore"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "权限不足"),
-            "权限不足"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "native_clipboard_unavailable"),
-            "原生剪切板在当前桌面会话不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "平台内部未知原因"),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "Target app rejected paste"),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "平台内部未知原因"),
-            "原因不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "Target app rejected paste"),
-            "原因不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "Target /Users/private/secret rejected clipboard-secret-body"
-            ),
-            "reason unavailable"
-        );
-        assert_eq!(
             localized_unavailable_reason(
                 Locale::ZhCn,
-                "目标 /Users/private/secret 拒绝 clipboard-secret-body"
+                CapabilityUnavailableReason::MacosAccessibilityRequired
             ),
+            "未获得 macOS Accessibility 辅助功能权限"
+        );
+        assert_eq!(
+            localized_unavailable_reason(Locale::EnUs, CapabilityUnavailableReason::Unknown),
+            "reason unavailable"
+        );
+        assert_eq!(
+            localized_unavailable_reason(Locale::ZhCn, CapabilityUnavailableReason::Unknown),
             "原因不可用"
         );
         assert_eq!(
             localized_unavailable_reason(
                 Locale::EnUs,
-                "全局快捷键暂时不可用（/Users/private/secret），其他功能仍可使用"
-            ),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "全局快捷键暂时不可用（clipboard_secret_body），其他功能仍可使用"
-            ),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::ZhCn,
-                "全局快捷键暂时不可用（/Users/private/secret），其他功能仍可使用"
-            ),
-            "原因不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "AppKit NSPasteboard 不可用，无法安全读取剪切板敏感声明；pbpaste/pbcopy 仅保留纯文本写回"
+                CapabilityUnavailableReason::MacosPasteboardFallbackPlainTextOnly
             ),
             "AppKit NSPasteboard is unavailable; clipboard sensitivity markers cannot be read safely and pbpaste/pbcopy only support plain-text writeback"
         );
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "macOS 原生热键端口等待宿主消息循环接入"),
+            localized_unavailable_reason(
+                Locale::EnUs,
+                CapabilityUnavailableReason::MacosHotkeyLoopNotConnected
+            ),
             "The macOS global shortcut service is not connected"
         );
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "当前平台未接入全局快捷键边界"),
+            localized_unavailable_reason(
+                Locale::EnUs,
+                CapabilityUnavailableReason::GlobalHotkeyBoundaryNotConnected
+            ),
             "The global shortcut interface is not connected on this platform"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "当前 Wayland 会话未提供可靠的自动粘贴能力"),
-            "Reliable automatic paste is unavailable in this Wayland session"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "无法驱动主运行循环"),
-            "Unable to drive the main run loop"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "无法驱动主运行循环"),
-            "无法驱动主运行循环"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "全局快捷键暂时不可用（hotkey_invalid），其他功能仍可使用"
-            ),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "全局快捷键暂时不可用（unknown_error），其他功能仍可使用"
-            ),
-            "reason unavailable"
         );
     }
 
@@ -6686,7 +6622,7 @@ mod capability_refresh_tests {
     use lumaclip_application::fakes::{
         FakeAutoPaste, FakeClipboard, FakeForeground, FakeGlobalHotkey, FakeHistory,
     };
-    use lumaclip_application::{CapabilitiesPort, CapabilityStatus};
+    use lumaclip_application::{CapabilitiesPort, CapabilityStatus, CapabilityUnavailableReason};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -6743,16 +6679,12 @@ mod capability_refresh_tests {
     ///
     /// @param reason 自动粘贴与前台窗口不可用原因
     /// @return 带有可授权降级项的平台能力快照
-    fn inaccessible_capabilities(reason: &str) -> PlatformCapabilities {
+    fn inaccessible_capabilities(reason: CapabilityUnavailableReason) -> PlatformCapabilities {
         PlatformCapabilities {
             clipboard: CapabilityStatus::Available,
             global_hotkey: CapabilityStatus::Available,
-            auto_paste: CapabilityStatus::Unavailable {
-                reason: reason.into(),
-            },
-            foreground_window: CapabilityStatus::Unavailable {
-                reason: reason.into(),
-            },
+            auto_paste: CapabilityStatus::Unavailable { reason },
+            foreground_window: CapabilityStatus::Unavailable { reason },
         }
     }
 
@@ -6763,7 +6695,7 @@ mod capability_refresh_tests {
     #[test]
     fn settings_open_refreshes_capabilities_without_idle_or_search_probes() {
         let capabilities = ToggleCapabilities::new(inaccessible_capabilities(
-            "未获得 macOS Accessibility 辅助功能权限",
+            CapabilityUnavailableReason::MacosAccessibilityRequired,
         ));
         let service = ApplicationService::new(
             FakeHistory::default(),
@@ -6779,7 +6711,7 @@ mod capability_refresh_tests {
         assert_eq!(
             shell.view().capabilities.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             }
         );
 
@@ -6815,10 +6747,10 @@ mod capability_refresh_tests {
     fn hotkey_capabilities_port_reads_latest_shared_state() {
         let base = PlatformCapabilities {
             clipboard: CapabilityStatus::Unavailable {
-                reason: "剪切板权限不可用".into(),
+                reason: CapabilityUnavailableReason::ClipboardPermissionUnavailable,
             },
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "启动快照".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             },
             auto_paste: CapabilityStatus::Available,
             foreground_window: CapabilityStatus::Available,
@@ -6831,19 +6763,19 @@ mod capability_refresh_tests {
         assert_eq!(
             available.clipboard,
             CapabilityStatus::Unavailable {
-                reason: "剪切板权限不可用".into(),
+                reason: CapabilityUnavailableReason::ClipboardPermissionUnavailable,
             }
         );
         assert_eq!(available.auto_paste, CapabilityStatus::Available);
         assert_eq!(available.foreground_window, CapabilityStatus::Available);
 
         hotkey.set(CapabilityStatus::Unavailable {
-            reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+            reason: CapabilityUnavailableReason::HotkeyUnavailable,
         });
         assert_eq!(
             port.snapshot().global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
             }
         );
 
@@ -7054,7 +6986,7 @@ mod capability_refresh_tests {
         let probes = Arc::new(AtomicUsize::new(0));
         let probe_count = Arc::clone(&probes);
         let hotkey = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-            reason: "全局快捷键尚未注册".into(),
+            reason: CapabilityUnavailableReason::HotkeyNotRegistered,
         });
         let port = MacCapabilitiesPort::with_probe(hotkey.clone(), move || {
             probe_count.fetch_add(1, Ordering::SeqCst);
@@ -7065,7 +6997,7 @@ mod capability_refresh_tests {
         assert_eq!(
             initial.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键尚未注册".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             }
         );
         wait_for_mac_capabilities(&port, |state| {
@@ -7076,12 +7008,12 @@ mod capability_refresh_tests {
         hotkey.set(CapabilityStatus::Available);
         assert_eq!(port.snapshot().global_hotkey, CapabilityStatus::Available);
         hotkey.set(CapabilityStatus::Unavailable {
-            reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+            reason: CapabilityUnavailableReason::HotkeyUnavailable,
         });
         assert_eq!(
             port.snapshot().global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
             }
         );
         assert_eq!(probes.load(Ordering::SeqCst), 1);
@@ -7203,19 +7135,19 @@ mod capability_refresh_tests {
                 if attempt == 0 {
                     MacClipboardCapabilities {
                         clipboard: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         accessibility: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         auto_paste: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         source_app: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         foreground_window: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                     }
                 } else {
@@ -7227,7 +7159,7 @@ mod capability_refresh_tests {
         wait_for_mac_capabilities(&port, |state| {
             state.foreground_window
                 == CapabilityStatus::Unavailable {
-                    reason: "首次探测不可用".into(),
+                    reason: CapabilityUnavailableReason::Unknown,
                 }
         });
         std::thread::sleep(Duration::from_millis(110));
@@ -7235,7 +7167,7 @@ mod capability_refresh_tests {
         assert_eq!(
             stale.foreground_window,
             CapabilityStatus::Unavailable {
-                reason: "首次探测不可用".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             }
         );
         wait_for_mac_capabilities(&port, |state| state == &PlatformCapabilities::available());
@@ -7258,7 +7190,7 @@ mod capability_refresh_tests {
         let probe_authorized = Arc::clone(&authorized);
         let probe_count = Arc::clone(&probes);
         let hotkey = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-            reason: "全局快捷键尚未注册".into(),
+            reason: CapabilityUnavailableReason::HotkeyNotRegistered,
         });
         let port = MacCapabilitiesPort::with_probe(hotkey.clone(), move || {
             probe_count.fetch_add(1, Ordering::SeqCst);
@@ -7268,16 +7200,16 @@ mod capability_refresh_tests {
                 MacClipboardCapabilities {
                     clipboard: CapabilityStatus::Available,
                     accessibility: CapabilityStatus::Unavailable {
-                        reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                        reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                     },
                     auto_paste: CapabilityStatus::Unavailable {
-                        reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                        reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
                     },
                     source_app: CapabilityStatus::Unavailable {
-                        reason: "NSWorkspace 未返回当前前台应用".into(),
+                        reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
                     },
                     foreground_window: CapabilityStatus::Unavailable {
-                        reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                        reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                     },
                 }
             }
@@ -7291,13 +7223,13 @@ mod capability_refresh_tests {
         assert_eq!(
             initial.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键尚未注册".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             }
         );
         let denied = wait_for_mac_capabilities(&port, |state| {
             state.foreground_window
                 == CapabilityStatus::Unavailable {
-                    reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                    reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                 }
         });
         assert_eq!(probes.load(Ordering::SeqCst), 1);
@@ -7305,19 +7237,19 @@ mod capability_refresh_tests {
         assert_eq!(
             denied.foreground_window,
             CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             }
         );
         assert_eq!(
             denied.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
             }
         );
         assert_eq!(
             denied.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键尚未注册".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             }
         );
 
@@ -7330,14 +7262,14 @@ mod capability_refresh_tests {
         assert_eq!(granted, PlatformCapabilities::available());
 
         hotkey.set(CapabilityStatus::Unavailable {
-            reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+            reason: CapabilityUnavailableReason::HotkeyUnavailable,
         });
         let hotkey_degraded = port.snapshot();
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         assert_eq!(
             hotkey_degraded.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
             }
         );
         assert_eq!(hotkey_degraded.clipboard, CapabilityStatus::Available);
@@ -7362,10 +7294,10 @@ mod capability_refresh_tests {
             clipboard: CapabilityStatus::Available,
             accessibility: CapabilityStatus::Available,
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "System Events 自动化查询不可用".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
             },
             source_app: CapabilityStatus::Unavailable {
-                reason: "NSWorkspace 未返回当前前台应用".into(),
+                reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
             },
             foreground_window: CapabilityStatus::Available,
         });
@@ -7378,7 +7310,7 @@ mod capability_refresh_tests {
         let capabilities = wait_for_mac_capabilities(&port, |state| {
             state.auto_paste
                 == CapabilityStatus::Unavailable {
-                    reason: "System Events 自动化查询不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
                 }
         });
 
@@ -7388,7 +7320,7 @@ mod capability_refresh_tests {
         assert_eq!(
             capabilities.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "System Events 自动化查询不可用".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
             }
         );
     }
@@ -7400,7 +7332,7 @@ mod capability_refresh_tests {
     #[test]
     fn resident_runtime_idle_polling_does_not_reprobe_capabilities() {
         let capabilities = ToggleCapabilities::new(inaccessible_capabilities(
-            "未获得 macOS Accessibility 辅助功能权限",
+            CapabilityUnavailableReason::MacosAccessibilityRequired,
         ));
         let service = ApplicationService::new(
             FakeHistory::default(),

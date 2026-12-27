@@ -1531,15 +1531,15 @@ if (-not [LumaClipWindow]::SetForegroundWindow([IntPtr]::new({window}))) {{ exit
                 CapabilityStatus::Available
             } else {
                 CapabilityStatus::Unavailable {
-                    reason: "未找到 powershell.exe 系统边界".into(),
+                    reason: crate::CapabilityUnavailableReason::WindowsPowerShellUnavailable,
                 }
             };
             Self {
-                clipboard: command_status.clone(),
+                clipboard: command_status,
                 global_hotkey: CapabilityStatus::Unavailable {
-                    reason: "Windows 原生热键端口等待宿主消息循环接入".into(),
+                    reason: crate::CapabilityUnavailableReason::WindowsHotkeyLoopNotConnected,
                 },
-                auto_paste: command_status.clone(),
+                auto_paste: command_status,
                 foreground_window: command_status,
             }
         }
@@ -1549,10 +1549,10 @@ if (-not [LumaClipWindow]::SetForegroundWindow([IntPtr]::new({window}))) {{ exit
         /// @return 应用服务平台能力快照
         pub fn platform_capabilities(&self) -> PlatformCapabilities {
             PlatformCapabilities {
-                clipboard: self.clipboard.clone(),
-                global_hotkey: self.global_hotkey.clone(),
-                auto_paste: self.auto_paste.clone(),
-                foreground_window: self.foreground_window.clone(),
+                clipboard: self.clipboard,
+                global_hotkey: self.global_hotkey,
+                auto_paste: self.auto_paste,
+                foreground_window: self.foreground_window,
             }
         }
     }

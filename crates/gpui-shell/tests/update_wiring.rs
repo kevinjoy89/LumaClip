@@ -262,9 +262,10 @@ fn shell_unsupported_install_and_failed_apply_surface_localized_feedback() {
     ));
     assert_eq!(recorder.lock().expect("recorder lock").download_calls, 0);
 
+    let fail_data_dir = temp_data_dir("apply-failed");
     let (mut fail_port, fail_recorder) = FakeUpdatePort::available("v9.9.9");
     fail_port.apply_result = Err(UpdateError::new(UpdateErrorCode::ApplyFailed));
-    let mut fail_shell = make_shell(&data_dir, fail_port);
+    let mut fail_shell = make_shell(&fail_data_dir, fail_port);
     fail_shell.handle_tray(TrayCommand::CheckForUpdates);
     fail_shell.handle_tray(TrayCommand::DownloadAndUpdate);
     assert!(matches!(
@@ -286,6 +287,7 @@ fn shell_unsupported_install_and_failed_apply_surface_localized_feedback() {
         .contains("已回滚并保留当前版本"));
 
     let _ = fs::remove_dir_all(data_dir);
+    let _ = fs::remove_dir_all(fail_data_dir);
 }
 
 #[test]

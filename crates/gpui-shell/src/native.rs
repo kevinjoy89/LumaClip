@@ -15,6 +15,8 @@ use gpui::{
 };
 use gpui_platform::application;
 use lumaclip_application::update::UpdateState;
+#[cfg(test)]
+use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
     CapabilityStatus, ClipboardRepresentations, PlatformCapabilities, PortError, ThumbnailArtifact,
 };
@@ -813,7 +815,7 @@ fn capability_summary(capabilities: &PlatformCapabilities, locale: Locale) -> St
         .map(|(label, status)| match status {
             CapabilityStatus::Available => format!("{label}: {enabled}"),
             CapabilityStatus::Unavailable { reason } => {
-                format!("{label}: {}", localized_unavailable_reason(locale, reason))
+                format!("{label}: {}", localized_unavailable_reason(locale, *reason))
             }
         })
         .collect::<Vec<_>>()
@@ -7544,10 +7546,10 @@ mod tests {
         let capabilities = PlatformCapabilities {
             clipboard: CapabilityStatus::Available,
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "自动粘贴权限不可用".into(),
+                reason: CapabilityUnavailableReason::AutoPastePermissionUnavailable,
             },
             foreground_window: CapabilityStatus::Available,
         };
@@ -7563,16 +7565,15 @@ mod tests {
         assert!(chinese.contains("未获得 macOS Accessibility 辅助功能权限"));
         assert!(chinese.contains("自动粘贴权限不可用"));
 
-        let mut unknown = capabilities.clone();
+        let mut unknown = capabilities;
         unknown.clipboard = CapabilityStatus::Unavailable {
-            reason: "平台内部未知原因".into(),
+            reason: CapabilityUnavailableReason::Unknown,
         };
         let unknown_english = capability_summary(&unknown, Locale::EnUs);
         assert!(unknown_english.contains("reason unavailable"));
-        assert!(!unknown_english.contains("平台内部未知原因"));
     }
 
-    /// 能力摘要不得把未知中英文原始原因中的路径或剪贴板正文展示给用户
+    /// 能力摘要在未知原因下仅输出有界本地化通用说明，不泄露任何路径或正文
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-26
@@ -7580,16 +7581,16 @@ mod tests {
     fn capability_summary_redacts_untrusted_reasons_in_both_locales() {
         let capabilities = PlatformCapabilities {
             clipboard: CapabilityStatus::Unavailable {
-                reason: "平台内部错误 /Users/private/secret clipboard-secret-body".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             },
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "Target /Users/private/secret rejected clipboard-secret-body".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             },
             foreground_window: CapabilityStatus::Unavailable {
-                reason: "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip".into(),
+                reason: CapabilityUnavailableReason::X11XselOnlyMissingXclip,
             },
         };
 
@@ -7598,8 +7599,6 @@ mod tests {
         assert!(chinese.contains("全局快捷键: 原因不可用"));
         assert!(chinese.contains("未获得 macOS Accessibility 辅助功能权限"));
         assert!(chinese.contains("仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip"));
-        assert!(!chinese.contains("/Users/private"));
-        assert!(!chinese.contains("clipboard-secret-body"));
 
         let english = capability_summary(&capabilities, Locale::EnUs);
         assert!(english.contains("Clipboard: reason unavailable"));
@@ -7608,8 +7607,6 @@ mod tests {
         assert!(english.contains(
             "Only xsel is available; xclip is required to check X11 sensitivity markers"
         ));
-        assert!(!english.contains("/Users/private"));
-        assert!(!english.contains("clipboard-secret-body"));
         assert!(!english.chars().any(|ch| {
             ('\u{3400}'..='\u{4DBF}').contains(&ch) || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
         }));
