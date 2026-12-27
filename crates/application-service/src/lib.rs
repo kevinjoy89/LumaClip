@@ -4964,6 +4964,15 @@ impl ApplicationService {
         self.persist_settings()
     }
 
+    /// 设置是否在启动时自动检查在线更新并持久化
+    ///
+    /// @param enabled `true` 表示启动时执行匿名只读更新检查
+    /// @return 持久化成功时返回空事件，写入失败时返回脱敏错误事件
+    pub fn set_auto_check_updates(&mut self, enabled: bool) -> Vec<UiEvent> {
+        self.settings.auto_check_updates = enabled;
+        self.persist_settings()
+    }
+
     /// 读取当前应用设置
     ///
     /// @return 当前生效的设置快照
@@ -7460,6 +7469,8 @@ pub mod macos;
 pub mod macos_helper;
 /// 版本化应用设置持久化
 pub mod settings;
+/// 在线更新核心契约、策略与状态机
+pub mod update;
 /// Linux X11 文本剪切板平台边界
 pub mod x11;
 

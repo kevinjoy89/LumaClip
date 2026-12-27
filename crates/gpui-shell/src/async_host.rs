@@ -29,6 +29,7 @@ use lumaclip_application::effect_worker::{
 };
 use lumaclip_application::history_core::{CommittedBatch, ThumbnailKeyUpdate};
 use lumaclip_application::settings::{AppSettings, SettingsStore};
+use lumaclip_application::update::{UpdatePort, UpdateService, UpdateState};
 use lumaclip_application::{
     CapabilitiesPort, CapabilityStatus, ClipboardRepresentations, ForegroundRestoreDriver,
     ForegroundRestoreProgress, ForegroundWindowPort, GlobalHotkeyPort, PlatformCapabilities,
@@ -215,6 +216,10 @@ impl ShellProjection {
             library_visible: false,
             capture_paused: false,
             auto_paste_enabled: settings.auto_paste_enabled,
+            auto_check_updates: settings.auto_check_updates,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            update_state: UpdateState::Idle,
+            update_in_place_supported: false,
             capabilities,
             ui,
             library: LibraryState::default(),
@@ -1178,6 +1183,8 @@ pub struct AsyncResidentHost {
     shared_events: Option<Arc<Mutex<Vec<UiEvent>>>>,
     /// 因 actor 捕获队列暂满而等待下一 tick 优先重试的单条剪贴板事件
     pending_clipboard_event: Option<Box<ClipboardWorkerEvent>>,
+    /// 在线更新核心服务
+    update_service: UpdateService,
 }
 
 impl AsyncResidentHost {
@@ -1209,7 +1216,9 @@ impl AsyncResidentHost {
             reduced_motion: view.ui.motion.reduced,
             hotkey: (!view.ui.registered_hotkey.trim().is_empty())
                 .then(|| view.ui.registered_hotkey.trim().to_owned()),
+            auto_check_updates: view.auto_check_updates,
         };
+        let update_service = UpdateService::disabled(view.current_version.clone());
         let registered_hotkey = settings.hotkey.clone();
         Self {
             actor: Some(actor),
@@ -1242,7 +1251,52 @@ impl AsyncResidentHost {
             thumbnail_recovery_in_flight: false,
             shared_events: None,
             pending_clipboard_event: None,
+            update_service,
         }
+    }
+
+    /// 注入在线更新端口（Ticket 10 在原生入口中替换为真实 GitHub Releases 适配器）
+    pub fn with_update_port<U>(mut self, port: U) -> Self
+    where
+        U: UpdatePort + 'static,
+    {
+        self.update_service =
+            UpdateService::current_platform(self.projection.view.current_version.clone(), port);
+        self.projection.view.update_in_place_supported =
+            self.update_service.supports_in_place_update();
+        self.projection.view.update_state = self.update_service.state().clone();
+        self.projection.touch();
+        self
+    }
+
+    /// 返回当前在线更新状态
+    pub fn update_state(&self) -> &UpdateState {
+        &self.projection.view.update_state
+    }
+
+    /// 仅当 `auto_check_updates` 为 `true` 时在启动阶段触发匿名只读更新检查
+    pub fn maybe_check_updates_on_startup(&mut self) {
+        if self
+            .update_service
+            .run_startup_check_if_enabled(self.settings.auto_check_updates)
+            .is_some()
+        {
+            self.sync_update_state();
+        }
+    }
+
+    /// 同步更新状态到界面投影并更新本地化状态消息
+    fn sync_update_state(&mut self) {
+        self.projection.view.update_state = self.update_service.state().clone();
+        self.projection.view.update_in_place_supported =
+            self.update_service.supports_in_place_update();
+        self.projection.view.ui.status_message = Some(
+            crate::Localizer::new(self.projection.view.ui.locale).update_status_text(
+                &self.projection.view.update_state,
+                self.projection.view.update_in_place_supported,
+            ),
+        );
+        self.projection.touch();
     }
 
     /// 注入后台组件共享的界面事件队列
@@ -1578,6 +1632,23 @@ impl AsyncResidentHost {
             }
             TrayCommand::CancelClearAll => {
                 self.submit_command(CaptureStorageCommand::CancelClearAll)?;
+                Ok(())
+            }
+            TrayCommand::CheckForUpdates => {
+                self.request_open_settings()?;
+                self.update_service.check_for_updates();
+                self.sync_update_state();
+                Ok(())
+            }
+            TrayCommand::DownloadAndUpdate => {
+                self.update_service.download_and_apply();
+                self.sync_update_state();
+                Ok(())
+            }
+            TrayCommand::SetAutoCheckUpdates { enabled } => {
+                self.settings.auto_check_updates = enabled;
+                self.projection.view.auto_check_updates = enabled;
+                self.persist_settings();
                 Ok(())
             }
             TrayCommand::Quit => {
@@ -3706,6 +3777,10 @@ mod tests {
             library_visible: false,
             capture_paused: false,
             auto_paste_enabled: true,
+            auto_check_updates: false,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            update_state: UpdateState::Idle,
+            update_in_place_supported: false,
             capabilities: PlatformCapabilities::available(),
             ui: UiState::default(),
             library: crate::LibraryState::default(),
@@ -6004,6 +6079,7 @@ mod tests {
             locale: SettingsLocale::EnUs,
             reduced_motion: true,
             hotkey: Some("Ctrl+Alt+L".into()),
+            auto_check_updates: true,
         };
         let capabilities = PlatformCapabilities::available();
 

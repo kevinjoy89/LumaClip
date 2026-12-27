@@ -184,6 +184,8 @@ pub struct AppSettings {
     pub reduced_motion: bool,
     /// 用户配置的全局快捷键；尚未配置时为空
     pub hotkey: Option<String>,
+    /// 启动时是否自动检查在线更新（默认关闭，遵循本地优先与零遥测原则）
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -194,6 +196,7 @@ impl Default for AppSettings {
             locale: Locale::ZhCn,
             reduced_motion: false,
             hotkey: None,
+            auto_check_updates: false,
         }
     }
 }
@@ -218,13 +221,14 @@ impl AppSettings {
     fn encode(&self) -> Result<String, PortError> {
         let hotkey = normalized_hotkey(self.hotkey.as_deref()).ok_or_else(settings_write_failed)?;
         Ok(format!(
-            "version={}\nauto_paste_enabled={}\ntheme={}\nlocale={}\nreduced_motion={}\nhotkey={}\n",
+            "version={}\nauto_paste_enabled={}\ntheme={}\nlocale={}\nreduced_motion={}\nhotkey={}\nauto_check_updates={}\n",
             SETTINGS_SCHEMA_VERSION,
             self.auto_paste_enabled,
             self.theme.as_token(),
             self.locale.as_token(),
             self.reduced_motion,
             hotkey.unwrap_or_default(),
+            self.auto_check_updates,
         ))
     }
 
@@ -249,7 +253,7 @@ impl AppSettings {
         if !contents.ends_with('\n') {
             return Err(SettingsDecodeError::Corrupt);
         }
-        let keys = [
+        let required_keys = [
             "auto_paste_enabled",
             "theme",
             "locale",
@@ -257,10 +261,19 @@ impl AppSettings {
             "hotkey",
         ];
         let mut seen = [false; 5];
+        let mut seen_auto_check_updates = false;
         let mut settings = Self::default();
         for line in lines {
             let (key, value) = line.split_once('=').ok_or(SettingsDecodeError::Corrupt)?;
-            let index = keys
+            if key == "auto_check_updates" {
+                if seen_auto_check_updates {
+                    return Err(SettingsDecodeError::Corrupt);
+                }
+                seen_auto_check_updates = true;
+                settings.auto_check_updates = parse_bool(value)?;
+                continue;
+            }
+            let index = required_keys
                 .iter()
                 .position(|candidate| *candidate == key)
                 .ok_or(SettingsDecodeError::Corrupt)?;

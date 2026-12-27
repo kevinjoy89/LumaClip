@@ -26,15 +26,16 @@ mod tray;
 #[cfg(feature = "native-tray")]
 pub use tray::{NativeTray, NativeTrayError};
 
-pub use ui::localized_unavailable_reason;
 pub use ui::{
-    ColorScheme, FocusTarget, KeyInput, LibraryActionTarget, LibraryRowMetrics, LibraryState,
-    Locale, Localizer, MotionPolicy, PickerAction, PointerInput, QuickPickerState, SemanticNode,
-    StringKey, ThemeMode, UiState, VisualTokens,
+    localized_unavailable_reason, update_error_code_key, ColorScheme, FocusTarget, KeyInput,
+    LibraryActionTarget, LibraryRowMetrics, LibraryState, Locale, Localizer, MotionPolicy,
+    PickerAction, PointerInput, QuickPickerState, SemanticNode, StringKey, ThemeMode, UiState,
+    VisualTokens,
 };
 
 use clipboard_domain::{PasteMode, SearchQuery, UiCommand, UiEvent};
 use lumaclip_application::settings::{Locale as SettingsLocale, ThemeMode as SettingsThemeMode};
+use lumaclip_application::update::{UpdatePort, UpdateService, UpdateState};
 use lumaclip_application::CapabilitiesPort;
 use lumaclip_application::{
     ApplicationService, CapabilityStatus, CaptureSequence, ClipboardObservation,
@@ -177,10 +178,14 @@ pub enum SettingsAction {
     LocaleEnUs,
     /// 开始录入新的全局快捷键
     Hotkey,
+    /// 切换启动时自动检查在线更新
+    AutoCheckUpdates,
+    /// 手动检查在线更新
+    CheckForUpdates,
 }
 
 /// 设置页动作的展示与键盘遍历顺序
-pub const SETTINGS_ACTIONS: [SettingsAction; 9] = [
+pub const SETTINGS_ACTIONS: [SettingsAction; 11] = [
     SettingsAction::AutoPaste,
     SettingsAction::PauseCapture,
     SettingsAction::ReducedMotion,
@@ -190,6 +195,8 @@ pub const SETTINGS_ACTIONS: [SettingsAction; 9] = [
     SettingsAction::LocaleZhCn,
     SettingsAction::LocaleEnUs,
     SettingsAction::Hotkey,
+    SettingsAction::AutoCheckUpdates,
+    SettingsAction::CheckForUpdates,
 ];
 
 impl SettingsAction {
@@ -207,6 +214,8 @@ impl SettingsAction {
             Self::LocaleZhCn => "settings-locale-zh",
             Self::LocaleEnUs => "settings-locale-en",
             Self::Hotkey => "settings-hotkey",
+            Self::AutoCheckUpdates => "settings-auto-check-updates",
+            Self::CheckForUpdates => "settings-check-for-updates",
         }
     }
 
@@ -229,6 +238,10 @@ impl SettingsAction {
             Self::LocaleZhCn => TrayCommand::SetLocale(Locale::ZhCn),
             Self::LocaleEnUs => TrayCommand::SetLocale(Locale::EnUs),
             Self::Hotkey => TrayCommand::BeginHotkeyInput,
+            Self::AutoCheckUpdates => TrayCommand::SetAutoCheckUpdates {
+                enabled: !view.auto_check_updates,
+            },
+            Self::CheckForUpdates => TrayCommand::CheckForUpdates,
         }
     }
 }
@@ -289,6 +302,12 @@ pub enum TrayCommand {
     ConfirmClearAll,
     /// 取消清空全部历史
     CancelClearAll,
+    /// 手动检查在线更新
+    CheckForUpdates,
+    /// 在发现新版本后由用户确认下载并应用更新
+    DownloadAndUpdate,
+    /// 设置启动时是否自动检查在线更新
+    SetAutoCheckUpdates { enabled: bool },
     /// 退出常驻进程
     Quit,
 }
@@ -315,6 +334,14 @@ pub struct ShellView {
     pub capture_paused: bool,
     /// 是否在写回后尝试自动粘贴
     pub auto_paste_enabled: bool,
+    /// 是否在启动时自动检查在线更新（默认关闭）
+    pub auto_check_updates: bool,
+    /// 当前应用版本号
+    pub current_version: String,
+    /// 当前在线更新状态
+    pub update_state: UpdateState,
+    /// 当前环境是否支持原地替换更新
+    pub update_in_place_supported: bool,
     /// 当前平台能力状态
     pub capabilities: PlatformCapabilities,
     /// 视觉、焦点、语义和列表交互状态
@@ -1887,6 +1914,7 @@ pub struct GpuiResidentShell {
     hotkey_registered: bool,
     thumbnail_cache: Option<ThumbnailCache>,
     thumbnail_keys: HashMap<i64, String>,
+    update_service: UpdateService,
 }
 
 impl GpuiResidentShell {
@@ -1911,6 +1939,10 @@ impl GpuiResidentShell {
         }
         let capture_paused = service.capture_paused();
         let auto_paste_enabled = service.auto_paste_enabled();
+        let auto_check_updates = settings.auto_check_updates;
+        let current_version = env!("CARGO_PKG_VERSION").to_owned();
+        let update_service = UpdateService::disabled(current_version.clone());
+        let update_in_place_supported = update_service.supports_in_place_update();
         let capture_gate = CaptureGate::with_sequence(service.capture_sequence());
         capture_gate.set_paused(capture_paused);
         Self {
@@ -1923,6 +1955,10 @@ impl GpuiResidentShell {
                 library_visible: false,
                 capture_paused,
                 auto_paste_enabled,
+                auto_check_updates,
+                current_version,
+                update_state: UpdateState::Idle,
+                update_in_place_supported,
                 capabilities,
                 ui,
                 library: LibraryState::default(),
@@ -1931,7 +1967,54 @@ impl GpuiResidentShell {
             hotkey_registered,
             thumbnail_cache: None,
             thumbnail_keys: HashMap::new(),
+            update_service,
         }
+    }
+
+    /// 注入在线更新端口（测试或原生入口替换默认禁用端口）
+    pub fn with_update_port<U>(mut self, port: U) -> Self
+    where
+        U: UpdatePort + 'static,
+    {
+        self.update_service =
+            UpdateService::current_platform(self.view.current_version.clone(), port);
+        self.view.update_in_place_supported = self.update_service.supports_in_place_update();
+        self.view.update_state = self.update_service.state().clone();
+        self
+    }
+
+    /// 返回当前在线更新状态
+    pub fn update_state(&self) -> &UpdateState {
+        &self.view.update_state
+    }
+
+    /// 仅当 `auto_check_updates` 已开启时执行启动期更新检查
+    pub fn maybe_check_updates_on_startup(&mut self) {
+        if self
+            .update_service
+            .run_startup_check_if_enabled(self.view.auto_check_updates)
+            .is_some()
+        {
+            self.sync_update_state();
+        }
+    }
+
+    /// 设置是否在启动时自动检查更新并持久化
+    pub fn set_auto_check_updates(&mut self, enabled: bool) -> Vec<UiEvent> {
+        let events = self.service.set_auto_check_updates(enabled);
+        self.view.auto_check_updates = enabled;
+        self.apply_events(&events);
+        events
+    }
+
+    /// 同步在线更新状态与本地化状态提示
+    fn sync_update_state(&mut self) {
+        self.view.update_state = self.update_service.state().clone();
+        self.view.update_in_place_supported = self.update_service.supports_in_place_update();
+        self.view.ui.status_message = Some(
+            Localizer::new(self.view.ui.locale)
+                .update_status_text(&self.view.update_state, self.view.update_in_place_supported),
+        );
     }
 
     /// 注入异步缩略图缓存并返回更新后的常驻壳
@@ -3076,6 +3159,18 @@ impl GpuiResidentShell {
                 self.apply_events(&events);
                 events
             }
+            TrayCommand::CheckForUpdates => {
+                let events = self.handle_tray(TrayCommand::OpenSettings);
+                self.update_service.check_for_updates();
+                self.sync_update_state();
+                events
+            }
+            TrayCommand::DownloadAndUpdate => {
+                self.update_service.download_and_apply();
+                self.sync_update_state();
+                Vec::new()
+            }
+            TrayCommand::SetAutoCheckUpdates { enabled } => self.set_auto_check_updates(enabled),
             TrayCommand::Quit => {
                 let mut events = self.cancel_clear_all_confirmation();
                 self.service.cancel_pending_foreground_restore();
@@ -3408,7 +3503,11 @@ mod tests {
         assert!(!shell.view().quick_picker_visible);
 
         shell.handle_tray(TrayCommand::OpenSettings);
-        for _ in 0..SETTINGS_ACTIONS.len() - 1 {
+        let hotkey_index = SETTINGS_ACTIONS
+            .iter()
+            .position(|action| *action == SettingsAction::Hotkey)
+            .expect("SETTINGS_ACTIONS 应包含 Hotkey");
+        for _ in 0..hotkey_index {
             shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
         }
         shell.handle_input(ShellInput::Key(KeyInput::Enter));
@@ -3488,7 +3587,11 @@ mod tests {
         .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
         shell.handle_tray(TrayCommand::OpenSettings);
-        for _ in 0..SETTINGS_ACTIONS.len() - 1 {
+        let hotkey_index = SETTINGS_ACTIONS
+            .iter()
+            .position(|action| *action == SettingsAction::Hotkey)
+            .expect("SETTINGS_ACTIONS 应包含 Hotkey");
+        for _ in 0..hotkey_index {
             shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
         }
         shell.handle_input(ShellInput::Key(KeyInput::Enter));

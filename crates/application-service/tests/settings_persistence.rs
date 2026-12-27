@@ -384,13 +384,14 @@ fn settings_file_is_versioned_atomic_and_private() {
         locale: Locale::EnUs,
         reduced_motion: true,
         hotkey: Some("Ctrl+Shift+V".into()),
+        auto_check_updates: false,
     };
     store.save(&settings).unwrap();
 
     let contents = fs::read_to_string(store.path()).unwrap();
     assert_eq!(
         contents,
-        "version=1\nauto_paste_enabled=false\ntheme=dark\nlocale=en-US\nreduced_motion=true\nhotkey=Ctrl+Shift+V\n"
+        "version=1\nauto_paste_enabled=false\ntheme=dark\nlocale=en-US\nreduced_motion=true\nhotkey=Ctrl+Shift+V\nauto_check_updates=false\n"
     );
     #[cfg(unix)]
     {
@@ -413,7 +414,7 @@ fn settings_file_is_versioned_atomic_and_private() {
     store.save(&updated).unwrap();
     assert_eq!(
         fs::read_to_string(store.path()).unwrap(),
-        "version=1\nauto_paste_enabled=true\ntheme=light\nlocale=en-US\nreduced_motion=true\nhotkey=Ctrl+Shift+V\n"
+        "version=1\nauto_paste_enabled=true\ntheme=light\nlocale=en-US\nreduced_motion=true\nhotkey=Ctrl+Shift+V\nauto_check_updates=false\n"
     );
     let mut names = fs::read_dir(&data_dir)
         .unwrap()
@@ -677,5 +678,34 @@ fn failed_save_preserves_existing_settings_file() {
         .collect::<Vec<_>>();
     names.sort();
     assert_eq!(names, vec!["settings"]);
+    fs::remove_dir_all(data_dir).expect("清理测试数据目录失败");
+}
+
+/// 缺少 `auto_check_updates` 字段的旧版 v1 设置文件应向后兼容并默认关闭自动检查
+#[test]
+fn legacy_settings_without_auto_check_updates_defaults_to_false() {
+    let data_dir = temporary_data_dir("legacy-auto-check");
+    let store = SettingsStore::open_in_data_dir(&data_dir);
+    let legacy = "version=1\nauto_paste_enabled=false\ntheme=dark\nlocale=en-US\nreduced_motion=true\nhotkey=Ctrl+Shift+V\n";
+    fs::write(store.path(), legacy).unwrap();
+
+    let loaded = store.load();
+    assert!(!loaded.is_degraded());
+    assert!(!loaded.settings.auto_check_updates);
+    assert!(!loaded.settings.auto_paste_enabled);
+    assert_eq!(loaded.settings.theme, ThemeMode::Dark);
+    assert_eq!(loaded.settings.locale, Locale::EnUs);
+    assert!(loaded.settings.reduced_motion);
+    assert_eq!(loaded.settings.hotkey.as_deref(), Some("Ctrl+Shift+V"));
+
+    let mut service = service_with_settings(&data_dir, test_record(99));
+    assert!(!service.settings().auto_check_updates);
+    assert!(service.set_auto_check_updates(true).is_empty());
+    drop(service);
+
+    let reloaded = store.load();
+    assert!(!reloaded.is_degraded());
+    assert!(reloaded.settings.auto_check_updates);
+
     fs::remove_dir_all(data_dir).expect("清理测试数据目录失败");
 }
