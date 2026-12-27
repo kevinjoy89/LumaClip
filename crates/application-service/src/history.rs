@@ -1750,9 +1750,11 @@ fn run_mirror_writer(
         let write_result = write_mirror_files(
             &history_path,
             &state,
-            Some(&abandoned),
-            Some(&publication),
-            job.target_generation,
+            MirrorWriteContext {
+                abort: Some(&abandoned),
+                publication: Some(&publication),
+                generation: job.target_generation,
+            },
         );
         let aborted = matches!(
             &write_result,
@@ -1769,23 +1771,35 @@ fn run_mirror_writer(
     }
 }
 
+/// 镜像原子写入共享的取消与发布上下文
+///
+/// 收敛跨多个镜像写盘函数重复传递的取消标记与发布代次参数
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Clone, Copy, Default)]
+struct MirrorWriteContext<'a> {
+    /// 关闭超时后的取消标记
+    abort: Option<&'a AtomicBool>,
+    /// 同路径共享的镜像发布代次状态
+    publication: Option<&'a MirrorPublication>,
+    /// 本次写盘任务对应的发布代次
+    generation: u64,
+}
+
 /// 依次写入三个派生镜像文件，单个文件失败只记录脱敏降级
 ///
 /// 三类文件各自通过同目录临时文件原子替换，但跨文件发布不保证崩溃原子性
 ///
 /// @param history_path 历史文件基路径
 /// @param state 待写入的完整镜像状态
-/// @param abort 关闭超时后的取消标记
-/// @param publication 同路径共享的镜像发布代次状态
-/// @param generation 本次写盘任务对应的发布代次
+/// @param write_context 镜像写入共享的取消与发布上下文
 /// @return 全部写入成功时返回 `Ok(())`，取消时返回取消错误码，其他失败返回通用写错误
 /// @throws PortError 任一镜像写入失败或写入被取消时返回
 fn write_mirror_files(
     history_path: &Path,
     state: &MirrorState,
-    abort: Option<&AtomicBool>,
-    publication: Option<&MirrorPublication>,
-    generation: u64,
+    write_context: MirrorWriteContext<'_>,
 ) -> Result<(), PortError> {
     let mut failed = false;
     collect_mirror_result(
@@ -1793,9 +1807,7 @@ fn write_mirror_files(
             history_path,
             &state.records,
             &state.representations,
-            abort,
-            publication,
-            generation,
+            write_context,
         ),
         &mut failed,
     )?;
@@ -1804,20 +1816,12 @@ fn write_mirror_files(
             history_path,
             &state.records,
             &state.representations,
-            abort,
-            publication,
-            generation,
+            write_context,
         ),
         &mut failed,
     )?;
     collect_mirror_result(
-        persist_ignored_source_apps_mirror(
-            history_path,
-            &state.ignored_source_apps,
-            abort,
-            publication,
-            generation,
-        ),
+        persist_ignored_source_apps_mirror(history_path, &state.ignored_source_apps, write_context),
         &mut failed,
     )?;
     if failed {
@@ -2330,29 +2334,23 @@ fn prepare_sqlite_file(sqlite_path: &Path) -> io::Result<()> {
 /// @param history_path 历史文件基路径
 /// @param records 镜像记录
 /// @param representations 当前镜像状态持有的内容表示
-/// @param abort 关闭超时后的取消标记
-/// @param publication 同路径共享的镜像发布代次状态
-/// @param generation 本次写盘任务对应的发布代次
+/// @param write_context 镜像写入共享的取消与发布上下文
 /// @return 写入成功时返回 `Ok(())`
 /// @throws PortError 创建目录、写文件或写入被取消时返回
 fn persist_records_mirror(
     history_path: &Path,
     records: &[MirrorRecord],
     representations: &HashMap<i64, ClipboardRepresentations>,
-    abort: Option<&AtomicBool>,
-    publication: Option<&MirrorPublication>,
-    generation: u64,
+    write_context: MirrorWriteContext<'_>,
 ) -> Result<(), PortError> {
-    if mirror_write_aborted(abort) {
+    if mirror_write_aborted(write_context.abort) {
         return Err(mirror_write_aborted_error("写入历史文件失败"));
     }
     ensure_history_parent(history_path, "创建历史目录失败")?;
     atomic_write_stream(
         history_path,
         "写入历史文件失败",
-        abort,
-        publication,
-        generation,
+        write_context,
         |writer| write_records_mirror(writer, records, representations),
     )
 }
@@ -2362,63 +2360,45 @@ fn persist_records_mirror(
 /// @param history_path 历史文件基路径
 /// @param records 镜像记录
 /// @param representations 条目标识到内容表示的映射
-/// @param abort 关闭超时后的取消标记
-/// @param publication 同路径共享的镜像发布代次状态
-/// @param generation 本次写盘任务对应的发布代次
+/// @param write_context 镜像写入共享的取消与发布上下文
 /// @return 写入成功时返回 `Ok(())`
 /// @throws PortError 创建目录、写文件或写入被取消时返回
 fn persist_representations_mirror(
     history_path: &Path,
     records: &[MirrorRecord],
     representations: &HashMap<i64, ClipboardRepresentations>,
-    abort: Option<&AtomicBool>,
-    publication: Option<&MirrorPublication>,
-    generation: u64,
+    write_context: MirrorWriteContext<'_>,
 ) -> Result<(), PortError> {
-    if mirror_write_aborted(abort) {
+    if mirror_write_aborted(write_context.abort) {
         return Err(mirror_write_aborted_error("写入表示失败"));
     }
     let path = representations_path(history_path);
     ensure_history_parent(&path, "创建表示目录失败")?;
-    atomic_write_stream(
-        &path,
-        "写入表示失败",
-        abort,
-        publication,
-        generation,
-        |writer| write_representations_mirror(writer, records, representations),
-    )
+    atomic_write_stream(&path, "写入表示失败", write_context, |writer| {
+        write_representations_mirror(writer, records, representations)
+    })
 }
 
 /// 将来源应用忽略规则流式写入独立的本地文件
 ///
 /// @param history_path 历史文件基路径
 /// @param ignored_source_apps 已规范化的来源应用忽略规则
-/// @param abort 关闭超时后的取消标记
-/// @param publication 同路径共享的镜像发布代次状态
-/// @param generation 本次写盘任务对应的发布代次
+/// @param write_context 镜像写入共享的取消与发布上下文
 /// @return 写入成功时返回 `Ok(())`
 /// @throws PortError 创建目录、写文件或写入被取消时返回
 fn persist_ignored_source_apps_mirror(
     history_path: &Path,
     ignored_source_apps: &[String],
-    abort: Option<&AtomicBool>,
-    publication: Option<&MirrorPublication>,
-    generation: u64,
+    write_context: MirrorWriteContext<'_>,
 ) -> Result<(), PortError> {
-    if mirror_write_aborted(abort) {
+    if mirror_write_aborted(write_context.abort) {
         return Err(mirror_write_aborted_error("写入忽略规则失败"));
     }
     let path = ignored_source_path(history_path);
     ensure_history_parent(&path, "创建忽略规则目录失败")?;
-    atomic_write_stream(
-        &path,
-        "写入忽略规则失败",
-        abort,
-        publication,
-        generation,
-        |writer| write_ignored_source_apps_mirror(writer, ignored_source_apps),
-    )
+    atomic_write_stream(&path, "写入忽略规则失败", write_context, |writer| {
+        write_ignored_source_apps_mirror(writer, ignored_source_apps)
+    })
 }
 
 /// 将镜像记录流式编码到目标写入器
@@ -2723,24 +2703,20 @@ fn create_private_temporary_file(path: &Path) -> io::Result<fs::File> {
 ///
 /// @param path 目标文件路径
 /// @param context 面向用户的错误上下文
-/// @param abort 关闭超时后的取消标记
-/// @param publication 同路径共享的镜像发布代次状态
-/// @param generation 本次写盘任务对应的发布代次
+/// @param write_context 镜像写入共享的取消与发布上下文
 /// @param write_contents 将内容流式写入临时文件的回调
 /// @return 写入并替换成功时返回 `Ok(())`
 /// @throws PortError 文件系统写入、替换失败或写入被取消时返回
 fn atomic_write_stream<F>(
     path: &Path,
     context: &str,
-    abort: Option<&AtomicBool>,
-    publication: Option<&MirrorPublication>,
-    generation: u64,
+    write_context: MirrorWriteContext<'_>,
     write_contents: F,
 ) -> Result<(), PortError>
 where
     F: FnOnce(&mut MirrorFileWriter<'_>) -> io::Result<()>,
 {
-    if mirror_write_aborted(abort) {
+    if mirror_write_aborted(write_context.abort) {
         return Err(mirror_write_aborted_error(context));
     }
     let stamp = SystemTime::now()
@@ -2760,24 +2736,24 @@ where
         }
     };
     let write_result = (|| -> io::Result<()> {
-        let mut writer = MirrorFileWriter::new(file, abort);
+        let mut writer = MirrorFileWriter::new(file, write_context.abort);
         write_contents(&mut writer)?;
         writer.finish()
     })();
     if let Err(error) = write_result {
         let _ = fs::remove_file(&temporary);
-        return Err(mirror_stream_error(context, error, abort));
+        return Err(mirror_stream_error(context, error, write_context.abort));
     }
     let rename = || -> Result<(), PortError> {
         // 在发布锁内复核取消标记并完成原子替换，确保超时残留线程不会覆盖更新的镜像
-        if mirror_write_aborted(abort) {
+        if mirror_write_aborted(write_context.abort) {
             return Err(mirror_write_aborted_error(context));
         }
         fs::rename(&temporary, path)
             .map_err(|error| PortError::new("history_write_failed", format!("{context}: {error}")))
     };
-    let publish_result = match publication {
-        Some(publication) => publication.publish_if_current(generation, rename),
+    let publish_result = match write_context.publication {
+        Some(publication) => publication.publish_if_current(write_context.generation, rename),
         None => rename().map(|()| true),
     };
     match publish_result {
@@ -2858,7 +2834,9 @@ impl PersistentHistory {
             self.records[index].created_at_ms = observation.observed_at_ms;
             self.records[index].preview =
                 representation_preview(&observation.representations, observation.plain_text());
-            self.records[index].source_app = source_app.clone();
+            if source_app.is_some() {
+                self.records[index].source_app = source_app.clone();
+            }
             self.representations
                 .insert(id, observation.representations.clone());
             self.representation_digests.insert(id, incoming_digest);
@@ -3670,7 +3648,7 @@ fn recovery_history_path(history_path: &Path) -> PathBuf {
     history_path.with_extension("recovery")
 }
 
-const SQLITE_SCHEMA_VERSION: i64 = 4;
+const SQLITE_SCHEMA_VERSION: i64 = 5;
 
 /// 判断 SQLite 表示表是否已包含显式 item 分组列
 ///
@@ -5011,14 +4989,21 @@ fn searchable_fields_with_representations<'a>(
     if let Some(representations) = representations {
         for representation in representations.iter() {
             match representation {
-                ClipboardRepresentation::PlainText(value)
-                | ClipboardRepresentation::Html(value) => push_unique_search_field(
+                ClipboardRepresentation::PlainText(value) => push_unique_search_field(
                     &mut representation_fields,
                     Cow::Borrowed(value.as_str()),
                 ),
-                ClipboardRepresentation::RichText { data, .. } => {
-                    if let Ok(value) = std::str::from_utf8(data) {
-                        push_unique_search_field(&mut representation_fields, Cow::Borrowed(value));
+                ClipboardRepresentation::Html(value) => {
+                    let sanitized = super::sanitize_rich_text(value);
+                    if !sanitized.is_empty() {
+                        push_unique_search_field(&mut representation_fields, Cow::Owned(sanitized));
+                    }
+                }
+                ClipboardRepresentation::RichText { mime_type, data } => {
+                    if let Some(value) = super::rich_text_visible_text(mime_type, data)
+                        .filter(|text| !text.is_empty())
+                    {
+                        push_unique_search_field(&mut representation_fields, Cow::Owned(value));
                     }
                 }
                 ClipboardRepresentation::File {
@@ -7896,6 +7881,340 @@ mod tests {
         cleanup_test_history(&path);
     }
 
+    /// HTML 与 RTF 搜索只索引安全可见纯文本，不应误命中标记或控制字
+    #[test]
+    fn html_and_rtf_search_ignores_markup_and_control_words() {
+        let path = test_path();
+        let now = 20_000;
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(now)).unwrap();
+        let html_observation = ClipboardObservation::with_representations(
+            ClipboardRepresentations::new([ClipboardRepresentation::Html(
+                "<div class=\"box\" style=\"color:red\"><span>Visible HTML</span></div>".into(),
+            )]),
+            None,
+            1_000,
+        );
+        let rtf_observation = ClipboardObservation::with_representations(
+            ClipboardRepresentations::new([ClipboardRepresentation::RichText {
+                mime_type: "text/rtf".into(),
+                data: br"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}\pard Visible RTF\par}".to_vec(),
+            }]),
+            None,
+            2_000,
+        );
+        history.capture(&html_observation).unwrap();
+        history.capture(&rtf_observation).unwrap();
+
+        for markup in ["div", "span", "style", "rtf1", "fonttbl"] {
+            let page = history
+                .search(&SearchQuery {
+                    text: markup.into(),
+                    offset: 0,
+                    limit: 10,
+                    include_pinned: true,
+                })
+                .unwrap();
+            assert!(
+                page.items.is_empty(),
+                "标记或控制字 {markup} 不应命中 HTML/RTF 条目"
+            );
+        }
+
+        let html_page = history
+            .search(&SearchQuery {
+                text: "Visible HTML".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(
+            html_page
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        let rtf_page = history
+            .search(&SearchQuery {
+                text: "Visible RTF".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(
+            rtf_page
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+
+        drop(history);
+        cleanup_test_history(&path);
+    }
+
+    /// 打开 v4 SQLite 历史库时应升至 v5 并重建 FTS 索引，消除旧标记误命中
+    #[test]
+    fn startup_migrates_v4_sqlite_fts_to_v5_without_markup_false_hits() {
+        let path = test_path();
+        let now = 20_000;
+        let html_raw = "<div class=\"box\" style=\"color:red\"><span>Visible HTML</span></div>";
+        let rtf_raw = r"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}\pard Visible RTF\par}";
+        {
+            let mut history = PersistentHistory::open_with_clock(&path, FixedClock(now)).unwrap();
+            history
+                .capture(&ClipboardObservation::with_representations(
+                    ClipboardRepresentations::new([ClipboardRepresentation::Html(html_raw.into())]),
+                    None,
+                    1_000,
+                ))
+                .unwrap();
+            history
+                .capture(&ClipboardObservation::with_representations(
+                    ClipboardRepresentations::new([ClipboardRepresentation::RichText {
+                        mime_type: "text/rtf".into(),
+                        data: rtf_raw.as_bytes().to_vec(),
+                    }]),
+                    None,
+                    2_000,
+                ))
+                .unwrap();
+        }
+        let sqlite_path = sqlite_history_path(&path);
+        {
+            // 模拟 v4 旧库：schema_version=4 且 FTS 中包含原始 HTML/RTF 标记与控制字
+            let connection = Connection::open(&sqlite_path).unwrap();
+            connection.execute("DELETE FROM clips_fts", []).unwrap();
+            let html_sig = search_character_signature(&[Cow::Borrowed(html_raw)]);
+            let rtf_sig = search_character_signature(&[Cow::Borrowed(rtf_raw)]);
+            connection
+                .execute(
+                    "INSERT INTO clips_fts(rowid, clip_id, searchable, char_signature) VALUES (1, 1, ?1, ?2)",
+                    params![normalize_search_text(html_raw), html_sig],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO clips_fts(rowid, clip_id, searchable, char_signature) VALUES (2, 2, ?1, ?2)",
+                    params![normalize_search_text(rtf_raw), rtf_sig],
+                )
+                .unwrap();
+            connection
+                .execute("UPDATE schema_version SET version = 4", [])
+                .unwrap();
+        }
+
+        let mut reopened = PersistentHistory::open_with_clock(&path, FixedClock(now)).unwrap();
+        assert_eq!(reopened.startup_degradation(), None);
+        assert_fts_index_matches_memory(&reopened);
+
+        let connection = Connection::open(&sqlite_path).unwrap();
+        let schema_version = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(schema_version, 5);
+        assert_eq!(SQLITE_SCHEMA_VERSION, 5);
+
+        for markup in ["div", "span", "style", "rtf1"] {
+            let count: i64 = connection
+                .query_row(
+                    "SELECT count(*) FROM clips_fts WHERE clips_fts MATCH ?1",
+                    [markup],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 0, "迁移后 clips_fts 不应再命中 {markup}");
+        }
+        let html_fts_hits: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM clips_fts WHERE clips_fts MATCH '\"visible\" AND \"html\"'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let rtf_fts_hits: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM clips_fts WHERE clips_fts MATCH '\"visible\" AND \"rtf\"'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(html_fts_hits, 1);
+        assert_eq!(rtf_fts_hits, 1);
+        drop(connection);
+
+        for markup in ["div", "span", "style", "rtf1"] {
+            let page = reopened
+                .search(&SearchQuery {
+                    text: markup.into(),
+                    offset: 0,
+                    limit: 10,
+                    include_pinned: true,
+                })
+                .unwrap();
+            assert!(page.items.is_empty(), "搜索 {markup} 不应返回误命中");
+        }
+        let html_page = reopened
+            .search(&SearchQuery {
+                text: "Visible HTML".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(
+            html_page
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+        let rtf_page = reopened
+            .search(&SearchQuery {
+                text: "Visible RTF".into(),
+                offset: 0,
+                limit: 10,
+                include_pinned: true,
+            })
+            .unwrap();
+        assert_eq!(
+            rtf_page
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            [2]
+        );
+
+        drop(reopened);
+        cleanup_test_history(&path);
+    }
+
+    /// 只读目录中的 v4 SQLite 历史库在尝试升至 v5 时应安全降级且不丢失记录
+    #[cfg(unix)]
+    #[test]
+    fn startup_degrades_safely_for_readonly_v4_sqlite_database() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "lumaclip-history-v4-readonly-{}-{}",
+            std::process::id(),
+            TEST_PATH_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("history");
+        let now = 20_000;
+        let html_raw = "<div style=\"color:red\"><span>Readonly Visible</span></div>";
+        {
+            let mut history = PersistentHistory::open_with_clock(&path, FixedClock(now)).unwrap();
+            history
+                .capture(&ClipboardObservation::with_representations(
+                    ClipboardRepresentations::new([ClipboardRepresentation::Html(html_raw.into())]),
+                    None,
+                    1_000,
+                ))
+                .unwrap();
+        }
+        let sqlite_path = sqlite_history_path(&path);
+        {
+            let connection = Connection::open(&sqlite_path).unwrap();
+            connection
+                .execute("UPDATE schema_version SET version = 4", [])
+                .unwrap();
+        }
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let opened = PersistentHistory::open_with_clock(&path, FixedClock(now));
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let history = opened.expect("只读 v4 SQLite 历史库应安全降级而非打开失败");
+        assert!(
+            history.startup_degradation().is_some(),
+            "只读 v4 库迁移失败时应记录启动降级"
+        );
+        assert_eq!(history.records().len(), 1);
+        assert_eq!(history.records()[0].preview, "Readonly Visible");
+        drop(history);
+
+        let connection = Connection::open(&sqlite_path).unwrap();
+        let schema_version = connection
+            .query_row("SELECT MAX(version) FROM schema_version", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(schema_version, 4, "只读降级不应部分篡改原数据库版本");
+        drop(connection);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// 等价去重更新时，新观察缺少来源应用应保留已有来源，存在新来源时才更新
+    #[test]
+    fn dedup_update_preserves_existing_source_app_when_incoming_is_none() {
+        let path = test_path();
+        let now = 30_000;
+        let source_a = SourceApp {
+            process_name: "notes".into(),
+            display_name: Some("Notes".into()),
+        };
+        let source_b = SourceApp {
+            process_name: "editor".into(),
+            display_name: Some("Editor".into()),
+        };
+        let mut history = PersistentHistory::open_with_clock(&path, FixedClock(now)).unwrap();
+
+        let created = history
+            .capture(&ClipboardObservation::new(
+                "shared content",
+                Some(source_a.clone()),
+                1_000,
+            ))
+            .unwrap();
+        assert!(matches!(created, CaptureResult::Added(record) if record.id == 1));
+
+        let preserved = history
+            .capture(&ClipboardObservation::new("shared content", None, 2_000))
+            .unwrap();
+        assert!(matches!(
+            preserved,
+            CaptureResult::Updated(record)
+                if record.id == 1
+                    && record.created_at_ms == 2_000
+                    && record.source_app == Some(source_a.clone())
+        ));
+        assert_eq!(history.records()[0].source_app, Some(source_a));
+
+        let updated = history
+            .capture(&ClipboardObservation::new(
+                "shared content",
+                Some(source_b.clone()),
+                3_000,
+            ))
+            .unwrap();
+        assert!(matches!(
+            updated,
+            CaptureResult::Updated(record)
+                if record.id == 1
+                    && record.created_at_ms == 3_000
+                    && record.source_app == Some(source_b.clone())
+        ));
+        drop(history);
+
+        let reopened = PersistentHistory::open_with_clock(&path, FixedClock(now)).unwrap();
+        assert_eq!(reopened.records().len(), 1);
+        assert_eq!(reopened.records()[0].created_at_ms, 3_000);
+        assert_eq!(reopened.records()[0].source_app, Some(source_b));
+        drop(reopened);
+        cleanup_test_history(&path);
+    }
+
     /// 当前结构版本下缺失或重复 FTS5 行时，重新打开历史应自动重建索引
     #[test]
     fn startup_repairs_missing_or_duplicate_fts_rows_with_current_schema_version() {
@@ -9571,7 +9890,7 @@ mod tests {
             "legacy body"
         );
 
-        write_mirror_files(&path, &state, None, None, 0).unwrap();
+        write_mirror_files(&path, &state, MirrorWriteContext::default()).unwrap();
         let expected_records = encode_records(&records);
         let expected_representations = records
             .iter()
@@ -9623,9 +9942,10 @@ mod tests {
         let cancelled = atomic_write_stream(
             &target,
             "写入历史文件失败",
-            Some(&abort),
-            None,
-            0,
+            MirrorWriteContext {
+                abort: Some(&abort),
+                ..MirrorWriteContext::default()
+            },
             |writer| {
                 writer.write_all(b"partial")?;
                 abort.store(true, AtomicOrdering::SeqCst);
@@ -9644,9 +9964,7 @@ mod tests {
         let failed = atomic_write_stream(
             &target,
             "写入历史文件失败",
-            None,
-            None,
-            0,
+            MirrorWriteContext::default(),
             |writer| {
                 writer.write_all(b"partial")?;
                 Err(io::Error::other("injected mirror failure"))
@@ -9665,9 +9983,12 @@ mod tests {
         std::fs::create_dir_all(&blocked_target).unwrap();
         let marker = blocked_target.join("keep.txt");
         std::fs::write(&marker, b"keep").unwrap();
-        let rename_failed =
-            persist_ignored_source_apps_mirror(&target, &["example".to_owned()], None, None, 0)
-                .unwrap_err();
+        let rename_failed = persist_ignored_source_apps_mirror(
+            &target,
+            &["example".to_owned()],
+            MirrorWriteContext::default(),
+        )
+        .unwrap_err();
         assert_eq!(rename_failed.code, "history_write_failed");
         assert!(blocked_target.is_dir());
         assert_eq!(
@@ -9678,9 +9999,16 @@ mod tests {
         assert!(mirror_temporary_entries(&dir).is_empty());
 
         let pre_aborted = AtomicBool::new(true);
-        let skipped =
-            persist_records_mirror(&target, &[], &HashMap::new(), Some(&pre_aborted), None, 0)
-                .unwrap_err();
+        let skipped = persist_records_mirror(
+            &target,
+            &[],
+            &HashMap::new(),
+            MirrorWriteContext {
+                abort: Some(&pre_aborted),
+                ..MirrorWriteContext::default()
+            },
+        )
+        .unwrap_err();
         assert_eq!(skipped.code, MIRROR_ABORTED_ERROR_CODE);
         assert!(mirror_temporary_entries(&dir).is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
@@ -9738,15 +10066,35 @@ mod tests {
         let newer = state_for("newer");
         let stale_overwrite = state_for("stale-overwrite");
 
-        write_mirror_files(&path, &older, None, Some(&publication), generation_1).unwrap();
-        write_mirror_files(&path, &newer, None, Some(&publication), generation_2).unwrap();
+        write_mirror_files(
+            &path,
+            &older,
+            MirrorWriteContext {
+                publication: Some(&publication),
+                generation: generation_1,
+                ..MirrorWriteContext::default()
+            },
+        )
+        .unwrap();
+        write_mirror_files(
+            &path,
+            &newer,
+            MirrorWriteContext {
+                publication: Some(&publication),
+                generation: generation_2,
+                ..MirrorWriteContext::default()
+            },
+        )
+        .unwrap();
         // 模拟旧写入器延迟到新代次发布之后才尝试替换
         write_mirror_files(
             &path,
             &stale_overwrite,
-            None,
-            Some(&publication),
-            generation_1,
+            MirrorWriteContext {
+                publication: Some(&publication),
+                generation: generation_1,
+                ..MirrorWriteContext::default()
+            },
         )
         .unwrap();
 
@@ -9814,9 +10162,11 @@ mod tests {
             atomic_write_stream(
                 &worker_path,
                 "写入历史文件失败",
-                None,
-                Some(&worker_publication),
-                stale_generation,
+                MirrorWriteContext {
+                    publication: Some(&worker_publication),
+                    generation: stale_generation,
+                    ..MirrorWriteContext::default()
+                },
                 |writer| {
                     writer.write_all(b"stale-temp")?;
                     temp_ready_sender
@@ -9832,7 +10182,16 @@ mod tests {
         temp_ready_receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("旧任务应在发布前停在临时文件阶段");
-        write_mirror_files(&path, &newer, None, Some(&publication), newer_generation).unwrap();
+        write_mirror_files(
+            &path,
+            &newer,
+            MirrorWriteContext {
+                publication: Some(&publication),
+                generation: newer_generation,
+                ..MirrorWriteContext::default()
+            },
+        )
+        .unwrap();
         release_sender.send(()).expect("放行旧任务应成功");
         stale_writer
             .join()

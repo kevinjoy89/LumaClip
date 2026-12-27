@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Source,
     [string]$InstallDir,
@@ -11,8 +11,7 @@ $managedMarkerName = '.lumaclip-managed'
 $releaseFiles = @(
     'bin/lumaclip-native.exe',
     'README.md',
-    'LICENSE-MIT',
-    'LICENSE-APACHE',
+    'LICENSE',
     'docs/release.md',
     'docs/platform-capabilities.md',
     'docs/performance-benchmark.md',

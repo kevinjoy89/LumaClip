@@ -449,25 +449,62 @@ impl ClipboardRepresentations {
         })
     }
 
-    /// 返回 HTML 或富文本的安全纯文本预览源
+    /// 按语义优先级返回列表预览摘要源文本
     ///
-    /// @return 可生成预览的文本
+    /// 优先级：`Image` → `File` → `Uri` → 非空 `PlainText` → 非空净化 `Html` → 非空净化 `RichText` → 空串回退
+    ///
+    /// @return 可生成预览的文本；集合为空时返回 `None`
     pub fn preview_source(&self) -> Option<String> {
-        self.inner.values.iter().find_map(|value| match value {
-            ClipboardRepresentation::PlainText(text) => Some(text.clone()),
-            ClipboardRepresentation::Html(html) => Some(sanitize_rich_text(html)),
-            ClipboardRepresentation::RichText { mime_type, data } => {
-                rich_text_visible_text(mime_type, data)
-            }
+        let values = &self.inner.values;
+        if let Some(mime_type) = values.iter().find_map(|value| match value {
+            ClipboardRepresentation::Image { mime_type, .. } => Some(mime_type.as_str()),
+            _ => None,
+        }) {
+            return Some(mime_type.to_owned());
+        }
+        if let Some(file_summary) = values.iter().find_map(|value| match value {
             ClipboardRepresentation::File {
                 name, mime_type, ..
             } => Some(match mime_type {
                 Some(mime_type) => format!("{name} ({mime_type})"),
                 None => name.clone(),
             }),
-            ClipboardRepresentation::Uri { uri } => Some(uri.clone()),
-            ClipboardRepresentation::Image { mime_type, .. } => Some(mime_type.clone()),
-        })
+            _ => None,
+        }) {
+            return Some(file_summary);
+        }
+        if let Some(uri) = values.iter().find_map(|value| match value {
+            ClipboardRepresentation::Uri { uri } => Some(uri.as_str()),
+            _ => None,
+        }) {
+            return Some(uri.to_owned());
+        }
+        if let Some(text) = values.iter().find_map(|value| match value {
+            ClipboardRepresentation::PlainText(text) if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        }) {
+            return Some(text.to_owned());
+        }
+        if let Some(html) = values.iter().find_map(|value| match value {
+            ClipboardRepresentation::Html(html) => {
+                let sanitized = sanitize_rich_text(html);
+                (!sanitized.is_empty()).then_some(sanitized)
+            }
+            _ => None,
+        }) {
+            return Some(html);
+        }
+        if let Some(rich_text) = values.iter().find_map(|value| match value {
+            ClipboardRepresentation::RichText { mime_type, data } => {
+                rich_text_visible_text(mime_type, data).filter(|text| !text.is_empty())
+            }
+            _ => None,
+        }) {
+            return Some(rich_text);
+        }
+        (!values.is_empty()).then(String::new)
     }
 }
 
@@ -8914,7 +8951,7 @@ mod tests {
             other => panic!("预期新增条目，实际为 {other:?}"),
         };
         assert_eq!(record.kind, ClipKind::Image);
-        assert_eq!(record.preview, "hello");
+        assert_eq!(record.preview, "image/png");
 
         let written = Arc::new(Mutex::new(Vec::new()));
         let mut service = ApplicationService::new(
@@ -11442,6 +11479,100 @@ mod tests {
             .as_deref(),
             Some("https://example.com")
         );
+    }
+
+    /// 验证多表示预览源按语义优先级解析而不是插入顺序
+    #[test]
+    fn preview_source_follows_semantic_priority_over_insertion_order() {
+        let image_with_others = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("caption".into()),
+            ClipboardRepresentation::Uri {
+                uri: "https://example.com".into(),
+            },
+            ClipboardRepresentation::File {
+                name: "photo.png".into(),
+                mime_type: Some("image/png".into()),
+                uri: "file:///tmp/photo.png".into(),
+            },
+            ClipboardRepresentation::Html("<p>html</p>".into()),
+            ClipboardRepresentation::RichText {
+                mime_type: "text/rtf".into(),
+                data: br"{\rtf1 rtf}".to_vec(),
+            },
+            ClipboardRepresentation::Image {
+                mime_type: "image/png".into(),
+                data: vec![1, 2, 3],
+            },
+        ]);
+        assert_eq!(
+            image_with_others.preview_source().as_deref(),
+            Some("image/png")
+        );
+
+        let file_with_plain_and_uri = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("/tmp/report.txt".into()),
+            ClipboardRepresentation::Uri {
+                uri: "file:///tmp/report.txt".into(),
+            },
+            ClipboardRepresentation::File {
+                name: "report.txt".into(),
+                mime_type: Some("text/plain".into()),
+                uri: "file:///tmp/report.txt".into(),
+            },
+        ]);
+        assert_eq!(
+            file_with_plain_and_uri.preview_source().as_deref(),
+            Some("report.txt (text/plain)")
+        );
+
+        let uri_with_plain_and_html = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("link text".into()),
+            ClipboardRepresentation::Html("<a href=\"https://example.com\">link</a>".into()),
+            ClipboardRepresentation::Uri {
+                uri: "https://example.com/docs".into(),
+            },
+        ]);
+        assert_eq!(
+            uri_with_plain_and_html.preview_source().as_deref(),
+            Some("https://example.com/docs")
+        );
+    }
+
+    /// 验证空白纯文本或空 HTML 会回退到更高优先级或后续非空净化富文本，全部为空时返回空串
+    #[test]
+    fn preview_source_skips_blank_text_and_falls_back_to_empty() {
+        let blank_plain_with_html = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("   \t\n  ".into()),
+            ClipboardRepresentation::Html("<div><span>Hello HTML</span></div>".into()),
+        ]);
+        assert_eq!(
+            blank_plain_with_html.preview_source().as_deref(),
+            Some("Hello HTML")
+        );
+
+        let blank_plain_and_html_with_rtf = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText(String::new()),
+            ClipboardRepresentation::Html("<script>alert(1)</script>".into()),
+            ClipboardRepresentation::RichText {
+                mime_type: "text/rtf".into(),
+                data: br"{\rtf1\ansi Fallback RTF}".to_vec(),
+            },
+        ]);
+        assert_eq!(
+            blank_plain_and_html_with_rtf.preview_source().as_deref(),
+            Some("Fallback RTF")
+        );
+
+        let all_blank = ClipboardRepresentations::new([
+            ClipboardRepresentation::PlainText("   ".into()),
+            ClipboardRepresentation::Html("<p></p>".into()),
+            ClipboardRepresentation::RichText {
+                mime_type: "text/rtf".into(),
+                data: br"{\rtf1}".to_vec(),
+            },
+        ]);
+        assert_eq!(all_blank.preview_source().as_deref(), Some(""));
+        assert_eq!(ClipboardRepresentations::new([]).preview_source(), None);
     }
 
     /// 验证历史失败返回稳定错误事件

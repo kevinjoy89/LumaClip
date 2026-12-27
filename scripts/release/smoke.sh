@@ -40,8 +40,7 @@ exit 0
 EOF
   chmod +x "$fixture_dir/bin/lumaclip-native"
   cp "$script_dir/../../README.md" "$fixture_dir/README.md"
-  cp "$script_dir/../../LICENSE-MIT" "$fixture_dir/LICENSE-MIT"
-  cp "$script_dir/../../LICENSE-APACHE" "$fixture_dir/LICENSE-APACHE"
+  cp "$script_dir/../../LICENSE" "$fixture_dir/LICENSE"
   cp "$script_dir/../../docs/release.md" "$fixture_dir/docs/release.md"
   cp "$script_dir/../../docs/platform-capabilities.md" "$fixture_dir/docs/platform-capabilities.md"
   cp "$script_dir/../../docs/performance-benchmark.md" "$fixture_dir/docs/performance-benchmark.md"
@@ -166,6 +165,14 @@ run_smoke() {
       return 1
     }
   fi
+  [[ -f "$install_dir/LICENSE" && ! -e "$install_dir/LICENSE-APACHE" && ! -e "$install_dir/LICENSE-MIT" ]] || {
+    echo "smoke 安装后许可文件不符合单 MIT 约定" >&2
+    return 1
+  }
+  grep -Fqx 'file LICENSE' "$marker" >/dev/null || {
+    echo "smoke 安装托管清单缺少 LICENSE" >&2
+    return 1
+  }
   [[ -f "$benchmark_doc" ]] || {
     echo "smoke 安装后缺少性能基准文档" >&2
     return 1
@@ -208,6 +215,14 @@ run_smoke() {
     bash "$script_dir/install.sh" "$package_archive"
   [[ -f "$sentinel" ]] || {
     echo "重复安装覆盖了非托管文件" >&2
+    return 1
+  }
+  [[ -f "$install_dir/LICENSE" && ! -e "$install_dir/LICENSE-APACHE" && ! -e "$install_dir/LICENSE-MIT" ]] || {
+    echo "smoke 安装后许可文件不符合单 MIT 约定" >&2
+    return 1
+  }
+  grep -Fqx 'file LICENSE' "$marker" >/dev/null || {
+    echo "smoke 安装托管清单缺少 LICENSE" >&2
     return 1
   }
   [[ -f "$benchmark_doc" ]] || {
@@ -1384,11 +1399,40 @@ verify_managed_symlink_boundaries() {
   fi
 }
 
+# /**
+#  * 验证归档校验器拒绝残余旧许可文件
+#  *
+#  * @param package_archive 已通过校验的发布归档路径
+#  * @return 残余旧许可文件均被拒绝时返回零
+#  */
+verify_rejects_legacy_license_files() {
+  local package_archive="$1"
+  local legacy_file legacy_root legacy_archive verify_error
+  for legacy_file in LICENSE-APACHE LICENSE-MIT; do
+    legacy_root="$stage_dir/legacy-$legacy_file"
+    legacy_archive="$stage_dir/legacy-$legacy_file.tar.gz"
+    mkdir -p "$legacy_root"
+    tar -xzf "$package_archive" -C "$legacy_root"
+    printf '%s\n' 'residual legacy license' > "$legacy_root/$legacy_file"
+    tar -C "$legacy_root" -czf "$legacy_archive" .
+    write_checksum "$legacy_archive"
+    if verify_error="$(bash "$script_dir/verify.sh" "$legacy_archive" "$expected_os" 2>&1)"; then
+      echo "归档校验器接受了包含旧许可文件 $legacy_file 的归档" >&2
+      return 1
+    fi
+    if ! grep -Fq "旧许可文件 $legacy_file" <<<"$verify_error"; then
+      echo "归档校验器不是因旧许可文件 $legacy_file 而拒绝归档：$verify_error" >&2
+      return 1
+    fi
+  done
+}
+
 if [[ -z "$archive" ]]; then
   archive="$(create_fixture_archive)"
 fi
 [[ -f "$archive" ]] || usage
 verify_rejects_unsafe_archives "$archive"
+verify_rejects_legacy_license_files "$archive"
 verify_managed_symlink_boundaries "$archive"
 verify_legacy_install_compatibility "$archive"
 verify_upgrade_failure_retry "$archive"
