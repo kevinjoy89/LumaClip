@@ -7,6 +7,7 @@ on:
 jobs:
   rust:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -19,9 +20,13 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          for script in scripts/release/*.sh scripts/benchmark/*.sh; do
+          for script in scripts/release/*.sh scripts/benchmark/*.sh scripts/ci/*.sh; do
             bash -n "$script"
           done
+      - name: Test installed clipboard smoke clipboard handling
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/release/test-installed-clipboard-smoke.sh
       - name: Install Linux native build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -43,6 +48,10 @@ jobs:
       - name: Run real X11 clipboard integration test
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --locked -p lumaclip-application --all-features x11::selection_owner::tests::native_selection_owner_serves_every_representation -- --ignored --exact
+      - name: Run real Windows clipboard integration test
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: cargo test --locked -p lumaclip-application --all-features --test windows_clipboard_roundtrip -- --ignored --exact windows_real_clipboard_roundtrip
       - name: Run deterministic state-layer performance smoke test
         if: runner.os == 'Linux'
         run: bash scripts/benchmark/run.sh
@@ -55,7 +64,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = $false
-          Get-ChildItem scripts/release/*.ps1 | ForEach-Object {
+          Get-ChildItem scripts/release/*.ps1, scripts/benchmark/*.ps1 | ForEach-Object {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile(
@@ -69,5 +78,62 @@ jobs:
             }
           }
           if ($failed) { exit 1 }
+      - name: Smoke test Windows uninstall marker validation
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $testRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("lumaclip uninstall smoke " + [Guid]::NewGuid().ToString('N'))
+          try {
+            $installDir = Join-Path $testRoot 'LumaClip App'
+            $managedFile = Join-Path (Join-Path $installDir 'bin') 'lumaclip-native.exe'
+            $marker = Join-Path $installDir '.lumaclip-managed'
+            $userFile = Join-Path $installDir 'keep user file.txt'
+            $scriptPath = Join-Path (Get-Location).Path 'scripts/release/uninstall.ps1'
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $managedFile) | Out-Null
+            Set-Content -LiteralPath $managedFile -Value 'managed install file'
+            Set-Content -LiteralPath $userFile -Value 'user data'
+            Set-Content -LiteralPath $marker -Encoding utf8 -Value @(
+              'LumaClip portable install v1'
+              'platform windows'
+              'policy preserve-user-data'
+              'file bin/lumaclip-native.exe'
+            )
+            & pwsh -NoProfile -File $scriptPath -InstallDir $installDir
+            $exitCode = $LASTEXITCODE
+            if ($exitCode -ne 0) { throw "uninstall.ps1 退出码非零：$exitCode" }
+            if (Test-Path -LiteralPath $managedFile) { throw "卸载后仍存在托管文件：$managedFile" }
+            if (Test-Path -LiteralPath $marker) { throw "卸载后仍存在托管标记：$marker" }
+            if (-not (Test-Path -LiteralPath $userFile -PathType Leaf)) { throw "卸载删除了用户文件：$userFile" }
+          }
+          finally {
+            if (Test-Path -LiteralPath $testRoot) {
+              Remove-Item -LiteralPath $testRoot -Recurse -Force
+            }
+          }
+          if (Test-Path -LiteralPath $testRoot) { throw "临时目录未清理：$testRoot" }
       - name: Build workspace
         run: cargo build --workspace --all-features --locked
+
+  wayland-kwin:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install Linux build and KWin runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxfixes-dev libxrandr-dev \
+            libxi-dev libxcursor-dev \
+            kwin-wayland kwin-common qt6-wayland \
+            xdg-desktop-portal xdg-desktop-portal-kde \
+            wl-clipboard dbus dbus-bin libglib2.0-bin
+      - name: Build lumaclip-native for Wayland host app registration
+        run: cargo build --locked -p lumaclip-gpui-shell --bin lumaclip-native --features native-gpui
+      - name: Run real KWin Wayland integration tests (authorized session)
+        run: dbus-run-session -- bash scripts/ci/wayland-kwin.sh authorized
+      - name: Run real KWin Wayland first-authorization boundary test
+        run: dbus-run-session -- bash scripts/ci/wayland-kwin.sh permission-boundary

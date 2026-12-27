@@ -2598,7 +2598,7 @@ impl Default for HelperTimeouts {
     /// @return 默认超时配置
     fn default() -> Self {
         Self {
-            handshake: Duration::from_millis(250),
+            handshake: Duration::from_secs(1),
             capabilities: Duration::from_millis(250),
             probe_change_count: Duration::from_millis(250),
             read_snapshot: Duration::from_millis(1_000),
@@ -4786,6 +4786,8 @@ mod tests {
         WrongVersion,
         /// 不返回响应
         Timeout,
+        /// 在指定延迟后返回正常版本
+        Delayed(Duration),
         /// 在握手前关闭连接
         Closed,
         /// 返回非法帧
@@ -4800,6 +4802,13 @@ mod tests {
     enum FakeReply {
         /// 返回指定消息
         Message(HelperMessage),
+        /// 在指定延迟后返回指定消息
+        Delayed {
+            /// 模拟的响应延迟
+            delay: Duration,
+            /// 延迟后返回的消息
+            message: HelperMessage,
+        },
         /// 等待超时
         Timeout,
         /// 关闭连接
@@ -4951,6 +4960,12 @@ mod tests {
                         protocol_version: HELPER_PROTOCOL_VERSION.saturating_add(1),
                     }),
                     FakeHandshake::Timeout => FakeReply::Timeout,
+                    FakeHandshake::Delayed(delay) => FakeReply::Delayed {
+                        delay,
+                        message: HelperMessage::Ready {
+                            protocol_version: HELPER_PROTOCOL_VERSION,
+                        },
+                    },
                     FakeHandshake::Closed => FakeReply::Closed,
                     FakeHandshake::ProtocolError => FakeReply::ProtocolError,
                 }
@@ -4971,10 +4986,10 @@ mod tests {
 
         /// 返回脚本化的下一次响应
         ///
-        /// @param _timeout 未使用的等待超时
+        /// @param timeout 等待响应的超时
         /// @return 响应帧或脚本化错误
         /// @throws HelperReceiveError 脚本化超时、关闭或协议错误时返回
-        fn recv_timeout(&mut self, _timeout: Duration) -> Result<HelperFrame, HelperReceiveError> {
+        fn recv_timeout(&mut self, timeout: Duration) -> Result<HelperFrame, HelperReceiveError> {
             let Some((request_id, reply)) = self.pending.take() else {
                 return Err(HelperReceiveError::Closed);
             };
@@ -4983,6 +4998,11 @@ mod tests {
                     request_id,
                     message,
                 }),
+                FakeReply::Delayed { delay, message } if delay <= timeout => Ok(HelperFrame {
+                    request_id,
+                    message,
+                }),
+                FakeReply::Delayed { .. } => Err(HelperReceiveError::Timeout),
                 FakeReply::Timeout => Err(HelperReceiveError::Timeout),
                 FakeReply::Closed => Err(HelperReceiveError::Closed),
                 FakeReply::ProtocolError => {
@@ -6841,6 +6861,80 @@ mod tests {
         assert_eq!(client.generation(), 4);
     }
 
+    /// 验证默认握手预算允许三百毫秒响应而显式短预算仍返回握手超时
+    ///
+    #[test]
+    fn default_handshake_budget_allows_delayed_response_but_short_budget_times_out() {
+        let default_timeouts = HelperTimeouts::default();
+        assert_eq!(default_timeouts.handshake, Duration::from_secs(1));
+        assert_eq!(default_timeouts.capabilities, Duration::from_millis(250));
+        assert_eq!(
+            default_timeouts.probe_change_count,
+            Duration::from_millis(250)
+        );
+        assert_eq!(default_timeouts.read_snapshot, Duration::from_millis(1_000));
+        assert_eq!(default_timeouts.write, Duration::from_millis(500));
+        assert_eq!(default_timeouts.shutdown, Duration::from_millis(200));
+
+        let (default_factory, default_factory_state) = FakeFactory::new(vec![FakeProcessConfig {
+            handshake: FakeHandshake::Delayed(Duration::from_millis(300)),
+            replies: vec![
+                message_reply(HelperMessage::ChangeCount { value: 12 }),
+                message_reply(HelperMessage::Closing),
+            ]
+            .into(),
+            default_reply: FakeReply::Timeout,
+        }]);
+        let (default_clock, _default_clock_state) = FakeClock::new();
+        let default_client =
+            MacPasteboardHelperClient::new(default_factory, default_clock, default_timeouts);
+        assert_eq!(
+            default_client
+                .probe_change_count()
+                .expect("默认握手预算应容纳三百毫秒响应"),
+            HelperProbeOutcome::ChangeCount(12)
+        );
+        default_client
+            .shutdown()
+            .expect("成功握手的 helper 应可关闭");
+        assert_eq!(
+            default_factory_state
+                .lock()
+                .expect("默认假工厂状态锁应可用")
+                .killed_count,
+            1
+        );
+
+        let (short_factory, short_factory_state) = FakeFactory::new(vec![FakeProcessConfig {
+            handshake: FakeHandshake::Delayed(Duration::from_millis(300)),
+            replies: VecDeque::new(),
+            default_reply: FakeReply::Timeout,
+        }]);
+        let (short_clock, _short_clock_state) = FakeClock::new();
+        let short_timeouts = HelperTimeouts {
+            handshake: Duration::from_millis(100),
+            ..HelperTimeouts::default()
+        };
+        let short_client =
+            MacPasteboardHelperClient::new(short_factory, short_clock, short_timeouts);
+        assert_eq!(
+            short_client
+                .probe_change_count()
+                .expect_err("显式短握手预算应超时"),
+            HelperSupervisorError::TimedOut {
+                operation: HelperOperation::Handshake,
+                code: HelperErrorCode::HelperTimedOut,
+            }
+        );
+        assert_eq!(
+            short_factory_state
+                .lock()
+                .expect("短预算假工厂状态锁应可用")
+                .killed_count,
+            1
+        );
+    }
+
     /// 验证请求期间连接关闭会被识别为进程失败并自动重启
     ///
     #[test]
@@ -7182,10 +7276,12 @@ mod tests {
     #[test]
     fn stdio_factory_rejects_echoed_handshake_and_reaps_child() {
         let (clock, _clock_state) = FakeClock::new();
+        let mut timeouts = test_timeouts();
+        timeouts.handshake = Duration::from_secs(5);
         let supervisor = MacPasteboardHelperSupervisor::new(
             StdioHelperProcessFactory::new("/bin/cat"),
             clock,
-            test_timeouts(),
+            timeouts,
         );
         let mut supervisor = supervisor;
         let error = supervisor

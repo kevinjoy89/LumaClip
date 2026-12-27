@@ -7,7 +7,7 @@ description = "LumaClip application service and external capability ports"
 
 [features]
 default = []
-native-hotkey = ["dep:global-hotkey"]
+native-hotkey = ["dep:global-hotkey", "dep:lumaclip-windows-message-loop"]
 wayland-portal = ["dep:ashpd", "dep:async-io", "dep:futures-util"]
 
 [dependencies]
@@ -17,6 +17,7 @@ global-hotkey = { version = "=0.6.2", optional = true }
 rusqlite = { version = "=0.32.1", features = ["bundled"] }
 [target.'cfg(windows)'.dependencies]
 base64 = "=0.23.1"
+lumaclip-windows-message-loop = { path = "../windows-message-loop", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 lumaclip-macos-accessibility = { path = "../macos-accessibility" }
 objc2 = { version = "=0.6.5", default-features = false }

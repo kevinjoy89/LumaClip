@@ -362,7 +362,21 @@ function Assert-ConcurrentInstallLock {
         $jobs += $secondJob
         $null = Wait-Job -Job $secondJob -Timeout 10
         Assert-Smoke ($secondJob.State -eq 'Failed') '并发安装的失败者没有快速失败'
-        $secondErrors = (@($secondJob.ChildJobs[0].Error) | Out-String)
+        $secondChildJob = $secondJob.ChildJobs[0]
+        $secondErrorText = ([string](@($secondChildJob.Error) | Out-String -Width 4096)).Trim()
+        $secondReason = $secondChildJob.JobStateInfo.Reason
+        $secondReasonText = if ($null -eq $secondReason) { '' } else { ([string]$secondReason).Trim() }
+        $secondDiagnostics = @()
+        if (-not [string]::IsNullOrWhiteSpace($secondErrorText)) {
+            $secondDiagnostics += "Error：$secondErrorText"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($secondReasonText)) {
+            $secondDiagnostics += "JobStateInfo.Reason：$secondReasonText"
+        }
+        if ($secondDiagnostics.Count -eq 0) {
+            $secondDiagnostics += 'ChildJobs[0].Error 与 ChildJobs[0].JobStateInfo.Reason 均为空'
+        }
+        $secondErrors = $secondDiagnostics -join "`n"
         Assert-Smoke ($secondErrors -like "*$lockBusyMessage*") "并发安装失败者没有给出固定提示：$secondErrors"
         Assert-Smoke ((Get-Job -Id $firstJob.Id).State -eq 'Running') '并发安装的失败者没有在持锁安装完成前返回'
 

@@ -5,4 +5,5 @@ members = [
     "crates/macos-accessibility",
     "crates/application-service",
     "crates/gpui-shell",
+    "crates/windows-message-loop",
 ]

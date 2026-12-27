@@ -1,8 +1,10 @@
 //! 运行真实 GPUI 宿主的最小常驻入口
 
-use clipboard_domain::{ClipRecord, PasteMode, SourceApp, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SensitiveState, SourceApp, UiEvent};
 use lumaclip_application::capture_actor::{CaptureStorageActor, CaptureStorageCore};
-use lumaclip_application::clipboard_worker::{ClipboardIoWorker, ClipboardPauseGate};
+use lumaclip_application::clipboard_worker::{
+    ClipboardIoWorker, ClipboardPauseGate, ClipboardPollResult, ClipboardWorkerEvent,
+};
 use lumaclip_application::effect_worker::PasteEffectWorker;
 use lumaclip_application::history::PersistentHistory;
 #[cfg(target_os = "macos")]
@@ -16,14 +18,15 @@ use lumaclip_application::settings::SettingsStore;
 use lumaclip_application::PlatformCapabilities;
 use lumaclip_application::{
     AsyncThumbnailStore, AutoPastePort, CapabilitiesPort, CapabilityStatus, ClipboardObservation,
-    ClipboardObservationPort, ClipboardPort, ForegroundWindowPort, GlobalHotkeyPort, HistoryPort,
-    PortError,
+    ClipboardObservationPort, ClipboardPort, ClipboardRepresentations, ForegroundWindowPort,
+    GlobalHotkeyPort, HistoryPort, PortError,
 };
+#[cfg(target_os = "macos")]
+use lumaclip_gpui_shell::resident_support::macos_listener_unavailable_log;
 use lumaclip_gpui_shell::resident_support::{
     default_history_path, history_recovery_notice, history_unavailable_notice, hotkey_conflict_log,
     hotkey_conflict_notice, hotkey_unavailable_log, hotkey_unavailable_notice,
-    macos_listener_unavailable_log, preferred_startup_hotkey, settings_degradation_notice,
-    startup_degradation_notice,
+    preferred_startup_hotkey, settings_degradation_notice, startup_degradation_notice,
 };
 #[cfg(not(target_os = "macos"))]
 use lumaclip_gpui_shell::HotkeyCapabilitiesPort;
@@ -38,50 +41,89 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// 原生宿主进程支持的命令行模式
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-29
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeMode {
+    /// 启动常驻 GPUI 宿主
+    Resident,
+    /// 启动原生性能采样宿主
+    NativeBenchmark,
+    /// 对已安装产物执行真实剪贴板读写闭环
+    InstalledClipboardSmoke,
+    /// 输出版本号
+    Version,
+    /// 输出帮助文本
+    Help,
+}
+
+impl NativeMode {
+    /// 解析原生宿主命令行参数并拒绝未消费的额外参数
+    ///
+    /// @param first 第一个命令行参数
+    /// @param args 其余命令行参数迭代器
+    /// @return 解析后的原生宿主模式
+    /// @throws io::Error 参数未知或存在额外参数时返回
+    fn parse(
+        first: Option<&str>,
+        args: &mut impl Iterator<Item = String>,
+    ) -> Result<Self, io::Error> {
+        let mode = match first {
+            None => Self::Resident,
+            Some("--version") | Some("-V") => Self::Version,
+            Some("--help") | Some("-h") => Self::Help,
+            Some("--native-benchmark") => Self::NativeBenchmark,
+            Some("--installed-clipboard-smoke") => Self::InstalledClipboardSmoke,
+            Some(other) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("未知参数：{other}"),
+                ));
+            }
+        };
+        if let Some(extra) = args.next() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("参数不接受额外参数：{extra}"),
+            ));
+        }
+        Ok(mode)
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let first_arg = args.next();
-    let benchmark = match first_arg.as_deref() {
-        Some("--version") | Some("-V") => {
-            if let Some(extra) = args.next() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("参数 --version 不接受额外参数：{extra}"),
-                )
-                .into());
-            }
+    let mode = NativeMode::parse(first_arg.as_deref(), &mut args)?;
+    match mode {
+        NativeMode::Version => {
             println!("lumaclip-native {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some("--help") | Some("-h") => {
-            if let Some(extra) = args.next() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("参数 --help 不接受额外参数：{extra}"),
-                )
-                .into());
-            }
+        NativeMode::Help => {
             print_native_help();
             return Ok(());
         }
-        Some("--native-benchmark") => {
-            if let Some(extra) = args.next() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("参数 --native-benchmark 不接受额外参数：{extra}"),
-                )
-                .into());
-            }
-            Some(NativeBenchmarkConfig::from_env()?)
+        NativeMode::Resident
+        | NativeMode::NativeBenchmark
+        | NativeMode::InstalledClipboardSmoke => {}
+    }
+    let benchmark = match mode {
+        NativeMode::Resident => None,
+        NativeMode::NativeBenchmark => Some(NativeBenchmarkConfig::from_env()?),
+        NativeMode::InstalledClipboardSmoke => {
+            let timeout = installed_clipboard_smoke_timeout()?;
+            let (observer, clipboard, _helper) = native_clipboard_ports();
+            let result = run_installed_clipboard_smoke_with_ports(observer, clipboard, timeout);
+            #[cfg(target_os = "macos")]
+            shutdown_native_helper(_helper);
+            return finish_installed_clipboard_smoke(result);
         }
-        Some(other) => {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidInput, format!("未知参数：{other}")).into(),
-            );
-        }
-        None => None,
+        NativeMode::Version | NativeMode::Help => unreachable!(),
     };
     let history_path_from_env = std::env::var_os("LUMACLIP_HISTORY").map(PathBuf::from);
     let (history_path, cleanup_directory) = match history_path_from_env {
@@ -200,6 +242,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_hotkey(hotkey, registered_hotkey)
     .with_capabilities(capabilities)
     .with_shared_events(shared_startup_events);
+    #[cfg(target_os = "macos")]
     if let Some(helper) = clipboard_capability.clone() {
         host = host.with_shutdown_hook(move || helper.request_shutdown());
     }
@@ -222,18 +265,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// @since 2026-12-29
 fn print_native_help() {
     println!(
-        "用法：lumaclip-native [--version|--help|--native-benchmark]
+        "用法：lumaclip-native [--version|--help|--native-benchmark|--installed-clipboard-smoke]
 
 选项：
   --version, -V       输出版本号
   --help, -h          输出本帮助
   --native-benchmark  启用默认关闭的原生性能采样模式
+  --installed-clipboard-smoke
+                      使用当前平台生产剪切板端口执行一次真实读写闭环
 
-环境变量（仅 --native-benchmark 生效）：
+环境变量（仅指定模式生效）：
   LUMACLIP_NATIVE_BENCHMARK_RECORDS             默认 200，范围 1..=10000
   LUMACLIP_NATIVE_BENCHMARK_SCROLL_STEPS        默认 60，范围 1..=1000
   LUMACLIP_NATIVE_BENCHMARK_IDLE_MS             默认 1500，范围 0..=60000
-  LUMACLIP_NATIVE_BENCHMARK_STARTUP_DELAY_MS    默认 250，范围 0..=5000"
+  LUMACLIP_NATIVE_BENCHMARK_STARTUP_DELAY_MS    默认 250，范围 0..=5000
+  LUMACLIP_INSTALLED_CLIPBOARD_SMOKE_TIMEOUT_MS 默认 30000，范围 1000..=300000"
     );
 }
 
@@ -710,7 +756,7 @@ fn native_capabilities(hotkey: CapabilityStatus) -> PlatformCapabilities {
     #[cfg(windows)]
     {
         let mut capabilities =
-            lumaclip_application::windows::WindowsCapabilities::from_environment()
+            lumaclip_application::windows::native::WindowsCapabilities::from_environment()
                 .platform_capabilities();
         capabilities.global_hotkey = hotkey;
         return capabilities;
@@ -861,6 +907,266 @@ impl AutoPastePort for IdleAutoPaste {
     }
 }
 
+/// 已安装产物剪切板闭环失败时携带稳定错误码的错误
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-29
+#[derive(Debug)]
+struct InstalledClipboardSmokeError {
+    /// 稳定错误码
+    code: String,
+    /// 不包含剪切板正文或本机路径的诊断说明
+    message: String,
+}
+
+impl InstalledClipboardSmokeError {
+    /// 创建已安装产物剪切板闭环错误
+    ///
+    /// @param code 稳定错误码
+    /// @param message 脱敏诊断说明
+    /// @return 剪切板闭环错误
+    fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for InstalledClipboardSmokeError {
+    /// 格式化剪切板闭环错误
+    ///
+    /// @param formatter 格式化写入目标
+    /// @return 格式化结果
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for InstalledClipboardSmokeError {}
+
+/// 读取已安装产物剪切板闭环的超时配置
+///
+/// @return 剪切板闭环等待时长
+/// @throws io::Error 环境变量格式无效或超出允许范围时返回
+fn installed_clipboard_smoke_timeout() -> Result<Duration, io::Error> {
+    const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+    const MIN_TIMEOUT_MS: u64 = 1_000;
+    const MAX_TIMEOUT_MS: u64 = 300_000;
+    let timeout_ms = match std::env::var("LUMACLIP_INSTALLED_CLIPBOARD_SMOKE_TIMEOUT_MS") {
+        Ok(value) => value.parse::<u64>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LUMACLIP_INSTALLED_CLIPBOARD_SMOKE_TIMEOUT_MS 必须是整数",
+            )
+        })?,
+        Err(std::env::VarError::NotPresent) => DEFAULT_TIMEOUT_MS,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "LUMACLIP_INSTALLED_CLIPBOARD_SMOKE_TIMEOUT_MS 必须是有效文本",
+            ));
+        }
+    };
+    if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "LUMACLIP_INSTALLED_CLIPBOARD_SMOKE_TIMEOUT_MS 必须在 {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS} 范围内"
+            ),
+        ));
+    }
+    Ok(Duration::from_millis(timeout_ms))
+}
+
+/// 通过真实生产剪切板端口完成一次写入、观察和读回闭环
+///
+/// 该入口不启动 GPUI 窗口，适用于已安装发布产物的桌面环境冒烟；输出只包含固定状态标记，
+/// 不泄露测试令牌、剪切板正文或平台错误详情
+///
+/// @param observer 真实平台剪切板观察端口
+/// @param clipboard 真实平台剪切板写回端口
+/// @param timeout 写入与读回闭环的最长等待时间
+/// @return 闭环成功时返回 `Ok(())`
+/// @throws InstalledClipboardSmokeError 平台访问、worker 协议或超时失败时返回
+fn run_installed_clipboard_smoke_with_ports(
+    observer: Box<dyn ClipboardObservationPort>,
+    clipboard: Box<dyn ClipboardPort>,
+    timeout: Duration,
+) -> Result<(), InstalledClipboardSmokeError> {
+    let token = format!(
+        "lumaclip-installed-clipboard-smoke-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let worker = ClipboardIoWorker::spawn(observer, clipboard, ClipboardPauseGate::new())
+        .map_err(|error| InstalledClipboardSmokeError::new(error.code, "无法启动剪切板 worker"))?;
+    let deadline = Instant::now() + timeout;
+    let request_id = 1u64;
+    let mut write_completed = false;
+    let mut read_completed = false;
+    let mut write_requested = false;
+    let mut read_error_seen_after_write = false;
+    let mut operation_result = (|| {
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(InstalledClipboardSmokeError::new(
+                    "clipboard_smoke_timeout",
+                    "等待真实剪切板初始轮询超时",
+                ));
+            }
+            let event = worker
+                .recv_event_timeout(remaining)
+                .map_err(|error| {
+                    InstalledClipboardSmokeError::new(error.code, "剪切板 worker 事件通道不可用")
+                })?
+                .ok_or_else(|| {
+                    InstalledClipboardSmokeError::new(
+                        "clipboard_smoke_timeout",
+                        "等待真实剪切板初始轮询超时",
+                    )
+                })?;
+            if let ClipboardWorkerEvent::PollCompleted { .. } = event {
+                break;
+            }
+        }
+        worker.begin_write_fence(request_id).map_err(|error| {
+            InstalledClipboardSmokeError::new(error.code, "无法建立剪切板写回栅栏")
+        })?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(InstalledClipboardSmokeError::new(
+                    "clipboard_smoke_timeout",
+                    "等待真实剪切板读写闭环超时",
+                ));
+            }
+            let event = worker
+                .recv_event_timeout(remaining)
+                .map_err(|error| {
+                    InstalledClipboardSmokeError::new(error.code, "剪切板 worker 事件通道不可用")
+                })?
+                .ok_or_else(|| {
+                    InstalledClipboardSmokeError::new(
+                        "clipboard_smoke_timeout",
+                        "等待真实剪切板读写闭环超时",
+                    )
+                })?;
+            match event {
+                ClipboardWorkerEvent::WriteFenceReady {
+                    request_id: ready_id,
+                } if ready_id == request_id && !write_requested => {
+                    let now_ms = i64::try_from(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                    )
+                    .unwrap_or(i64::MAX);
+                    let record = ClipRecord {
+                        id: -1,
+                        kind: ClipKind::Text,
+                        preview: token.clone(),
+                        plain_text: Some(token.clone()),
+                        source_app: None,
+                        created_at_ms: now_ms,
+                        last_used_at_ms: None,
+                        pinned: false,
+                        sensitive: SensitiveState::Normal,
+                    };
+                    worker
+                        .write_within_fence(
+                            request_id,
+                            record,
+                            ClipboardRepresentations::from_plain_text(token.clone()),
+                            PasteMode::Default,
+                        )
+                        .map_err(|error| {
+                            InstalledClipboardSmokeError::new(
+                                error.code,
+                                "无法提交真实剪切板写回请求",
+                            )
+                        })?;
+                    write_requested = true;
+                }
+                ClipboardWorkerEvent::WriteCompleted {
+                    request_id: completed_id,
+                    ..
+                } if completed_id == request_id => {
+                    write_completed = true;
+                }
+                ClipboardWorkerEvent::WriteFailed {
+                    request_id: failed_id,
+                    error,
+                    ..
+                } if failed_id == request_id => {
+                    return Err(InstalledClipboardSmokeError::new(
+                        error.code,
+                        "真实剪切板写回失败",
+                    ));
+                }
+                ClipboardWorkerEvent::PollCompleted {
+                    result: Ok(ClipboardPollResult::Observed { observation, .. }),
+                    ..
+                } if observation.plain_text() == token => {
+                    read_completed = true;
+                }
+                ClipboardWorkerEvent::PollCompleted {
+                    result: Err(error), ..
+                } if write_completed => {
+                    if read_error_seen_after_write {
+                        return Err(InstalledClipboardSmokeError::new(
+                            error.error.code,
+                            "真实剪切板读取失败",
+                        ));
+                    }
+                    read_error_seen_after_write = true;
+                }
+                _ => {}
+            }
+            if write_completed && read_completed {
+                return Ok(());
+            }
+        }
+    })();
+    let shutdown_result = worker.request_shutdown().map_err(|error| {
+        InstalledClipboardSmokeError::new(error.code, "无法请求剪切板 worker 关闭")
+    });
+    let join_result = worker
+        .join()
+        .map_err(|error| InstalledClipboardSmokeError::new(error.code, "剪切板 worker 关闭失败"));
+    if operation_result.is_ok() {
+        operation_result = shutdown_result.and(join_result);
+    }
+    operation_result
+}
+
+/// 输出已安装产物剪切板闭环的固定机器可读结果
+///
+/// @param result 剪切板闭环执行结果
+/// @return 成功时返回 `Ok(())`，失败时返回脱敏错误
+/// @throws InstalledClipboardSmokeError 闭环失败时返回
+fn finish_installed_clipboard_smoke(
+    result: Result<(), InstalledClipboardSmokeError>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    match result {
+        Ok(()) => {
+            println!("installed_clipboard_smoke=write_ok");
+            println!("installed_clipboard_smoke=read_ok");
+            println!("installed_clipboard_smoke=completed");
+            Ok(())
+        }
+        Err(error) => {
+            eprintln!("installed_clipboard_smoke=failed code={}", error.code);
+            Err(Box::new(error))
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct UnavailableForeground;
@@ -899,6 +1205,197 @@ mod tests {
     use lumaclip_application::{ApplicationService, PlatformCapabilities};
     use lumaclip_gpui_shell::HotkeyCapabilitiesPort;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// 已安装剪切板 smoke 测试共享的最小平台状态
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-29
+    #[derive(Default)]
+    struct InstalledSmokeFakeState {
+        /// 最近一次成功写回的正文
+        written_text: Option<String>,
+        /// 观察端口已经执行的轮询次数
+        poll_count: usize,
+        /// 写回发生在首次轮询之前
+        write_before_first_poll: bool,
+        /// 是否在首次读取时注入一次读取错误
+        fail_first_read: bool,
+        /// 是否让写回直接失败
+        fail_write: bool,
+        /// 是否返回与写回令牌不同的观察正文
+        return_mismatch: bool,
+    }
+
+    /// 读取安装态 smoke 测试共享状态的观察端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-29
+    struct InstalledSmokeFakeObserver {
+        /// 共享的平台状态
+        state: Arc<Mutex<InstalledSmokeFakeState>>,
+    }
+
+    impl ClipboardObservationPort for InstalledSmokeFakeObserver {
+        /// 返回共享状态中的最近写回正文
+        ///
+        /// @return 尚未写回时返回空闲，写回后返回观察结果
+        /// @throws PortError 首次读取注入错误时返回
+        fn next_observation(&mut self) -> Result<Option<ClipboardObservation>, PortError> {
+            let mut state = self.state.lock().expect("测试状态锁不应失败");
+            state.poll_count = state.poll_count.saturating_add(1);
+            if state.fail_first_read {
+                state.fail_first_read = false;
+                return Err(PortError::new("clipboard_read_failed", "fake read failure"));
+            }
+            let Some(text) = state.written_text.clone() else {
+                return Ok(None);
+            };
+            let text = if state.return_mismatch {
+                "different clipboard text".to_owned()
+            } else {
+                text
+            };
+            Ok(Some(ClipboardObservation::new(text, None, 0)))
+        }
+    }
+
+    /// 写入安装态 smoke 测试共享状态的剪切板端口
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-29
+    struct InstalledSmokeFakeClipboard {
+        /// 共享的平台状态
+        state: Arc<Mutex<InstalledSmokeFakeState>>,
+    }
+
+    impl ClipboardPort for InstalledSmokeFakeClipboard {
+        /// 记录写回正文或返回注入的写回错误
+        ///
+        /// @param record 待写回的条目
+        /// @param _mode 写回模式
+        /// @return 写回成功时返回 `Ok(())`
+        /// @throws PortError 测试注入写回失败时返回
+        fn write(&mut self, record: &ClipRecord, _mode: PasteMode) -> Result<(), PortError> {
+            let mut state = self.state.lock().expect("测试状态锁不应失败");
+            if state.poll_count == 0 {
+                state.write_before_first_poll = true;
+            }
+            if state.fail_write {
+                return Err(PortError::new(
+                    "clipboard_write_failed",
+                    "fake write failure",
+                ));
+            }
+            state.written_text = record.plain_text.clone();
+            Ok(())
+        }
+    }
+
+    /// 命令行解析应识别已安装产物剪切板闭环模式并拒绝额外参数
+    #[test]
+    fn native_mode_parses_installed_clipboard_smoke_strictly() {
+        let mut no_extra = std::iter::empty::<String>();
+        assert!(matches!(
+            NativeMode::parse(Some("--installed-clipboard-smoke"), &mut no_extra),
+            Ok(NativeMode::InstalledClipboardSmoke)
+        ));
+
+        let mut extra = std::iter::once("unexpected".to_owned());
+        let error = NativeMode::parse(Some("--installed-clipboard-smoke"), &mut extra)
+            .expect_err("剪切板 smoke 不应接受额外参数");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    /// 已安装剪切板 smoke 应忽略一次瞬时读取错误并完成真实闭环
+    #[test]
+    fn installed_clipboard_smoke_completes_after_prewrite_read_error() {
+        let state = Arc::new(Mutex::new(InstalledSmokeFakeState {
+            fail_first_read: true,
+            ..InstalledSmokeFakeState::default()
+        }));
+        let clipboard_state = Arc::clone(&state);
+        let result = run_installed_clipboard_smoke_with_ports(
+            Box::new(InstalledSmokeFakeObserver {
+                state: Arc::clone(&state),
+            }),
+            Box::new(InstalledSmokeFakeClipboard {
+                state: clipboard_state,
+            }),
+            Duration::from_secs(2),
+        );
+        assert!(result.is_ok(), "瞬时读取错误不应阻断 smoke：{result:?}");
+        let state = state.lock().expect("测试状态锁不应失败");
+        assert!(state.poll_count >= 1, "写回前应等待至少一次初始轮询尝试");
+        assert!(
+            !state.write_before_first_poll,
+            "写回不应发生在首次剪切板轮询之前"
+        );
+    }
+
+    /// 已安装剪切板 smoke 应在写回前建立一次稳定观察基线
+    #[test]
+    fn installed_clipboard_smoke_establishes_baseline_before_write() {
+        let state = Arc::new(Mutex::new(InstalledSmokeFakeState::default()));
+        let clipboard_state = Arc::clone(&state);
+        let result = run_installed_clipboard_smoke_with_ports(
+            Box::new(InstalledSmokeFakeObserver {
+                state: Arc::clone(&state),
+            }),
+            Box::new(InstalledSmokeFakeClipboard {
+                state: clipboard_state,
+            }),
+            Duration::from_secs(2),
+        );
+        assert!(
+            result.is_ok(),
+            "建立初始观察基线后 smoke 应成功：{result:?}"
+        );
+        let state = state.lock().expect("测试状态锁不应失败");
+        assert!(
+            state.poll_count >= 2,
+            "写回前应完成初始轮询，写回后还应观察一次"
+        );
+        assert!(
+            !state.write_before_first_poll,
+            "写回不应发生在首次剪切板轮询之前"
+        );
+    }
+
+    /// 已安装剪切板 smoke 应把写回端口错误转换为稳定失败
+    #[test]
+    fn installed_clipboard_smoke_reports_write_error() {
+        let state = Arc::new(Mutex::new(InstalledSmokeFakeState {
+            fail_write: true,
+            ..InstalledSmokeFakeState::default()
+        }));
+        let result = run_installed_clipboard_smoke_with_ports(
+            Box::new(InstalledSmokeFakeObserver {
+                state: Arc::clone(&state),
+            }),
+            Box::new(InstalledSmokeFakeClipboard { state }),
+            Duration::from_secs(2),
+        );
+        let error = result.expect_err("写回失败时 smoke 必须失败");
+        assert_eq!(error.code, "clipboard_write_failed");
+    }
+
+    /// 已安装剪切板 smoke 在正文始终不匹配时应按超时失败
+    #[test]
+    fn installed_clipboard_smoke_times_out_on_mismatched_observation() {
+        let state = Arc::new(Mutex::new(InstalledSmokeFakeState {
+            return_mismatch: true,
+            ..InstalledSmokeFakeState::default()
+        }));
+        let result = run_installed_clipboard_smoke_with_ports(
+            Box::new(InstalledSmokeFakeObserver {
+                state: Arc::clone(&state),
+            }),
+            Box::new(InstalledSmokeFakeClipboard { state }),
+            Duration::from_millis(50),
+        );
+        let error = result.expect_err("正文不匹配时 smoke 必须超时");
+        assert_eq!(error.code, "clipboard_smoke_timeout");
+    }
 
     /// 快捷键注册失败的日志、界面提示与能力说明不得透传原始依赖错误
     #[test]

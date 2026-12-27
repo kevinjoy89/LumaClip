@@ -108,7 +108,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     #[cfg(not(target_os = "macos"))]
     let capture_bootstrap = ();
+    #[cfg(target_os = "macos")]
     let (mut runtime, handle) = ResidentRuntime::channel(shell);
+    #[cfg(not(target_os = "macos"))]
+    let (runtime, handle) = ResidentRuntime::channel(shell);
     #[cfg(target_os = "macos")]
     if let Some(mut server) = pasteboard_server {
         runtime.set_main_thread_tick(move || server.service_pending());
@@ -250,7 +253,7 @@ fn native_capabilities_port() -> Box<dyn CapabilitiesPort> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        return Box::new(StaticCapabilities::new(native_capabilities()));
+        Box::new(StaticCapabilities::new(native_capabilities()))
     }
 }
 
@@ -356,21 +359,19 @@ fn native_auto_paste() -> Box<dyn AutoPastePort> {
 ///
 /// @param bootstrap macOS 主线程粘贴板客户端初始化结果，其他平台忽略该占位值
 /// @return 可交给采集线程轮询的观察端口
-fn native_observation_source(bootstrap: CaptureBootstrap) -> Box<dyn ClipboardObservationPort> {
+fn native_observation_source(_bootstrap: CaptureBootstrap) -> Box<dyn ClipboardObservationPort> {
     #[cfg(windows)]
     {
-        let _ = bootstrap;
         return Box::new(lumaclip_application::windows::WindowsTextCapture::new(
             lumaclip_application::windows::native::WindowsNativeBoundary::default(),
         ));
     }
     #[cfg(target_os = "macos")]
     {
-        return macos_observation_source(bootstrap);
+        return macos_observation_source(_bootstrap);
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = bootstrap;
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
             return Box::new(lumaclip_application::wayland::WaylandTextCapture::new(
                 lumaclip_application::wayland::native::WaylandNativeBoundary::default(),

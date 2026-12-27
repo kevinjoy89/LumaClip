@@ -22,12 +22,15 @@ use lumaclip_gpui_shell::{
     ResidentRuntimeHandle, ShellInput, TrayCommand,
 };
 use std::collections::VecDeque;
+use std::sync::mpsc;
 #[cfg(target_os = "macos")]
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
+use std::thread;
 #[cfg(target_os = "macos")]
-use std::thread::{self, ThreadId};
+use std::thread::ThreadId;
+use std::time::Duration;
 #[cfg(target_os = "macos")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// 可手动推入剪切板变化的确定性假观察源
 ///

@@ -992,11 +992,10 @@ pub mod native {
                 if self.watcher.is_none() {
                     self.watcher = Some(WaylandWatchReceiver::start()?);
                 }
-                return self
-                    .watcher
+                self.watcher
                     .as_mut()
                     .expect("watcher 已初始化")
-                    .next_snapshot();
+                    .next_snapshot()
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -1409,7 +1408,7 @@ pub mod native {
     /// @param predicate MIME 匹配条件
     /// @return 声明的原始 MIME 类型
     #[cfg(target_os = "linux")]
-    fn offered_mime<'a, F>(mime_types: &'a [String], predicate: F) -> Option<&'a str>
+    fn offered_mime<F>(mime_types: &[String], predicate: F) -> Option<&str>
     where
         F: Fn(&str) -> bool,
     {
@@ -1742,20 +1741,22 @@ pub mod native {
     #[cfg(all(target_os = "linux", feature = "wayland-portal"))]
     async fn portal_event_loop(trigger: String, ready: SyncSender<Result<(), String>>) {
         if let Ok(app_id) = PORTAL_APP_ID.parse::<ashpd::AppID>() {
-            if ashpd::register_host_app(app_id).await.is_err() {
-                eprintln!("hotkey_unavailable: Wayland host app 注册不可用");
+            if let Err(error) = ashpd::register_host_app(app_id).await {
+                eprintln!("hotkey_unavailable: Wayland host app 注册不可用：{error}");
             }
         }
         let portal = match GlobalShortcuts::new().await {
             Ok(portal) => portal,
-            Err(_) => {
+            Err(error) => {
+                eprintln!("hotkey_unavailable: GlobalShortcuts portal 不可用：{error}");
                 let _ = ready.send(Err("GlobalShortcuts portal 不可用".into()));
                 return;
             }
         };
         let session = match portal.create_session(CreateSessionOptions::default()).await {
             Ok(session) => session,
-            Err(_) => {
+            Err(error) => {
+                eprintln!("hotkey_unavailable: 无法创建 GlobalShortcuts 会话：{error}");
                 let _ = ready.send(Err("无法创建 GlobalShortcuts 会话".into()));
                 return;
             }

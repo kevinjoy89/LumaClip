@@ -3035,7 +3035,10 @@ impl GpuiResidentShell {
                 let events = self.service.replace_global_hotkey(requested);
                 self.apply_events(&events);
                 self.refresh_capabilities();
-                if self.service.registered_hotkey() != Some(requested) {
+                let registered_hotkey = self.service.registered_hotkey().map(str::to_owned);
+                if registered_hotkey.as_deref() != Some(requested) {
+                    self.hotkey_registered = registered_hotkey.is_some();
+                    self.view.ui.registered_hotkey = registered_hotkey.unwrap_or_default();
                     return events;
                 }
                 self.hotkey_registered = true;
@@ -3425,6 +3428,53 @@ mod tests {
 
         shell.handle_input(ShellInput::GlobalHotkey);
         assert!(shell.view().quick_picker_visible);
+    }
+
+    /// 新快捷键注册与旧快捷键恢复都失败时必须清除同步壳的实际注册投影
+    #[test]
+    fn hotkey_replacement_and_restore_failure_clears_registered_projection() {
+        let old = "Ctrl+Shift+V";
+        let new = "Ctrl+Alt+L";
+        let hotkey = FakeGlobalHotkey::default().queue_registration_results([
+            Err(lumaclip_application::PortError::new(
+                "hotkey_conflict",
+                "快捷键已被占用",
+            )),
+            Err(lumaclip_application::PortError::new(
+                "hotkey_registration_failed",
+                "无法恢复原快捷键",
+            )),
+        ]);
+        let registrations = Arc::clone(&hotkey.registrations);
+        let unregisters = Arc::clone(&hotkey.unregisters);
+        let service = ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        )
+        .with_registered_hotkey(old)
+        .with_hotkey(hotkey);
+        let mut shell = GpuiResidentShell::new(service);
+
+        shell.handle_tray(TrayCommand::BeginHotkeyInput);
+        shell.handle_input(ShellInput::TextInput(new.into()));
+        let events = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+
+        assert_eq!(*unregisters.lock().expect("注销记录锁不应失败"), 1);
+        assert_eq!(
+            registrations.lock().expect("注册记录锁不应失败").as_slice(),
+            &[new.to_owned(), old.to_owned()]
+        );
+        assert_eq!(shell.service.registered_hotkey(), None);
+        assert!(!shell.hotkey_registered);
+        assert_eq!(shell.ui_state().registered_hotkey, "");
+        assert!(shell.ui_state().hotkey_input_active);
+        assert_eq!(shell.ui_state().hotkey_draft, new);
+        assert!(events.iter().any(
+            |event| matches!(event, UiEvent::Error { code, .. } if code == "hotkey_conflict")
+        ));
     }
 
     /// 录入快捷键期间 Esc 只取消录入，不关闭设置页

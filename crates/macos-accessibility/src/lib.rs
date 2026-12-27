@@ -238,9 +238,7 @@ pub fn capture_focused_window(pid: i32) -> AxCaptureOutcome {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        capture_focused_window_guarded(pid, None, true, |_| {
-            AxCaptureOutcome::Failed(AxError::PlatformUnsupported)
-        })
+        capture_focused_window_guarded(pid, None, true, platform::capture_focused_window)
     }
 }
 

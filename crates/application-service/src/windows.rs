@@ -1931,9 +1931,14 @@ mod tests {
         );
         assert!(fields.contains_key("RTF"));
         assert!(fields.contains_key("IMAGE"));
+        let expected_files: &[u8] = if cfg!(windows) {
+            b"\\tmp\\notes.txt"
+        } else {
+            b"/tmp/notes.txt"
+        };
         assert_eq!(
             crate::native_command::decode_transport_bytes(fields["FILES"]).as_deref(),
-            Some(b"/tmp/notes.txt".as_slice())
+            Some(expected_files)
         );
         assert_eq!(
             crate::native_command::decode_transport_bytes(fields["URI"]).as_deref(),

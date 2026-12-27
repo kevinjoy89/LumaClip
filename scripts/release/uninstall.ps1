@@ -255,7 +255,7 @@ try {
 
         $marker = Join-Path $InstallDir '.lumaclip-managed'
         if (Test-Path -LiteralPath $marker) {
-            if (Test-ReparsePoint -PathValue $marker -or -not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            if ((Test-ReparsePoint -PathValue $marker) -or -not (Test-Path -LiteralPath $marker -PathType Leaf)) {
                 Fail-Uninstall "安装目录托管标记不是普通文件：$marker"
             }
             $lines = @(Get-Content -LiteralPath $marker)

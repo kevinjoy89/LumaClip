@@ -1735,7 +1735,7 @@ fn run_mirror_writer(
         #[cfg(test)]
         {
             if let Some(gate) = &job.gate {
-                gate.block_until_released(Duration::from_secs(5));
+                gate.block_until_released(Duration::from_secs(30));
             }
         }
         if abandoned.load(AtomicOrdering::SeqCst) {
@@ -8508,6 +8508,7 @@ mod tests {
             ))
             .unwrap();
         history.set_retention_policy(RetentionPolicy::new(1, 30_000));
+        history.wait_for_mirror_idle();
         let representation_mirror = block_representation_mirror(&path);
 
         let result = history
@@ -8517,6 +8518,7 @@ mod tests {
                 3_000,
             ))
             .unwrap();
+        history.wait_for_mirror_idle();
 
         assert!(matches!(
             result,

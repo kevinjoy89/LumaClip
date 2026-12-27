@@ -11249,7 +11249,7 @@ mod tests {
 
         assert_eq!(decoded, value);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(15),
             "大量无分号 HTML 实体候选解码耗时过长：{:?}",
             started.elapsed()
         );

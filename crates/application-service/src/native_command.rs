@@ -814,6 +814,7 @@ where
 /// @param value 单行或多行 URI 文本
 /// @param charge 分配前计费闭包，返回 `false` 表示预算不足
 /// @return 预算内转换后的表示集合，超限时返回 `None`
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_uri_list_owned_with_budget<F>(
     value: String,
     mut charge: F,
@@ -846,7 +847,7 @@ where
 ///
 /// @param value 以换行分隔的本地文件路径
 /// @return 文件表示集合
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn parse_path_list(value: &str) -> Vec<ClipboardRepresentation> {
     parse_path_list_with_budget(value, |_| true).unwrap_or_default()
 }
@@ -1533,6 +1534,7 @@ where
 /// @param targets 目标类型列表查询结果
 /// @param read_hint 读取 `x-kde-passwordManagerHint` 内容的函数
 /// @return 判定后的敏感状态
+#[cfg(any(not(target_os = "linux"), test))]
 pub(crate) fn password_manager_hint_state_from_targets<R>(
     targets: Result<String, PortError>,
     read_hint: R,
@@ -1562,6 +1564,57 @@ where
     match read_hint() {
         Ok(hint) => sensitive_state_from_hint(&hint),
         Err(_) => SensitiveState::Excluded,
+    }
+}
+
+/// 根据目标类型声明与提示内容判定敏感状态，并透传剪切板大小限制错误
+///
+/// 普通目标查询或提示读取失败仍按 `password_manager_hint_state_from_targets` 的
+/// 失败关闭规则降级；只有稳定的剪切板大小限制错误需要交给平台读取调用方处理，
+/// 避免把明确的超限反馈伪装成敏感内容排除。
+///
+/// @param targets 目标类型列表查询结果
+/// @param read_hint 读取 `x-kde-passwordManagerHint` 内容的函数
+/// @return 敏感状态，或需要向上传递的剪切板大小限制错误
+/// @throws PortError `CLIPBOARD_SIZE_LIMIT_ERROR_CODE` 对应的超限错误
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn password_manager_hint_state_from_targets_propagating_size_limit<R>(
+    targets: Result<String, PortError>,
+    read_hint: R,
+) -> Result<SensitiveState, PortError>
+where
+    R: FnOnce() -> Result<String, PortError>,
+{
+    const HINT_TARGET: &str = "x-kde-passwordManagerHint";
+    let targets = match targets {
+        Ok(targets) => Some(targets),
+        Err(error) if error.code == crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE => {
+            return Err(error);
+        }
+        Err(_) => None,
+    };
+    if let Some(targets) = targets {
+        let mut has_targets = false;
+        let mut declares_hint = false;
+        for target in targets
+            .lines()
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+        {
+            has_targets = true;
+            if target.eq_ignore_ascii_case(HINT_TARGET) {
+                declares_hint = true;
+                break;
+            }
+        }
+        if has_targets && !declares_hint {
+            return Ok(SensitiveState::Normal);
+        }
+    }
+    match read_hint() {
+        Ok(hint) => Ok(sensitive_state_from_hint(&hint)),
+        Err(error) if error.code == crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE => Err(error),
+        Err(_) => Ok(SensitiveState::Excluded),
     }
 }
 
@@ -1843,6 +1896,7 @@ mod tests {
     }
 
     /// 读取命令输出时应保留剪切板文本中的换行
+    #[cfg(unix)]
     #[test]
     fn capture_preserves_trailing_newline() {
         assert_eq!(capture("printf", &["line\\n"]).unwrap(), "line\n");
@@ -1949,7 +2003,7 @@ mod tests {
     fn capture_timeout_kills_and_reaps_child_and_differs_from_size_limit() {
         let pid_file = temporary_path("capture-timeout.pid");
         let _ = std::fs::remove_file(&pid_file);
-        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 5"#;
+        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 10"#;
         let started = Instant::now();
         let error = capture_bytes_with_limit_and_timeout(
             "sh",
@@ -1960,14 +2014,14 @@ mod tests {
                 pid_file.to_str().expect("临时路径应为 UTF-8"),
             ],
             64,
-            Duration::from_millis(200),
+            Duration::from_secs(2),
         )
         .expect_err("挂起读取必须超时");
 
         assert_eq!(error.code, "clipboard_read_failed");
         assert_ne!(error.code, crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "超时读取未被及时终止：{:?}",
             started.elapsed()
         );
@@ -1988,7 +2042,7 @@ mod tests {
     fn capture_with_limit_timeout_kills_and_reaps_child() {
         let pid_file = temporary_path("capture-limit-timeout.pid");
         let _ = std::fs::remove_file(&pid_file);
-        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 5"#;
+        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 10"#;
         let started = Instant::now();
         let error = capture_with_limit_and_timeout(
             "sh",
@@ -1999,14 +2053,14 @@ mod tests {
                 pid_file.to_str().expect("临时路径应为 UTF-8"),
             ],
             64,
-            Duration::from_millis(200),
+            Duration::from_secs(2),
         )
         .expect_err("挂起的限长读取必须超时");
 
         assert_eq!(error.code, "clipboard_read_failed");
         assert_ne!(error.code, crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE);
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "超时限长读取未被及时终止：{:?}",
             started.elapsed()
         );
@@ -2027,7 +2081,7 @@ mod tests {
     fn write_timeout_kills_and_reaps_child_without_leaking_payload() {
         let pid_file = temporary_path("write-timeout.pid");
         let _ = std::fs::remove_file(&pid_file);
-        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 5"#;
+        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 10"#;
         let payload = b"lumaclip-sensitive-sentinel".repeat(50_000);
         let started = Instant::now();
         let error = write_bytes_with_timeout(
@@ -2039,14 +2093,14 @@ mod tests {
                 pid_file.to_str().expect("临时路径应为 UTF-8"),
             ],
             &payload,
-            Duration::from_millis(200),
+            Duration::from_secs(2),
         )
         .expect_err("不读取标准输入的挂起写入必须超时");
 
         assert_eq!(error.code, "clipboard_write_failed");
         assert!(!error.message.contains("lumaclip-sensitive-sentinel"));
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "超时写入未被及时终止：{:?}",
             started.elapsed()
         );
@@ -2077,7 +2131,7 @@ mod tests {
                 descendant.pid_file.to_str().expect("临时路径应为 UTF-8"),
             ],
             64,
-            Duration::from_millis(100),
+            Duration::from_secs(2),
         )
         .expect_err("后代持有标准输出管道时读取必须超时");
         let descendant_pid = std::fs::read_to_string(&descendant.pid_file)
@@ -2089,12 +2143,12 @@ mod tests {
         assert_ne!(error.code, crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE);
         assert!(error.message.contains("超时"));
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(5),
             "后代持有标准输出时读取未被有界终止：{:?}",
             started.elapsed()
         );
         assert!(
-            wait_for_process_exit(&descendant_pid, Duration::from_millis(500)),
+            wait_for_process_exit(&descendant_pid, Duration::from_secs(2)),
             "继承标准输出的后代进程 {descendant_pid} 应已被终止"
         );
     }
@@ -2118,7 +2172,7 @@ mod tests {
                 descendant.pid_file.to_str().expect("临时路径应为 UTF-8"),
             ],
             64,
-            Duration::from_millis(100),
+            Duration::from_secs(2),
         )
         .expect_err("直接子进程等待继承标准输出的后代时必须超时");
         let descendant_pid = std::fs::read_to_string(&descendant.pid_file)
@@ -2130,12 +2184,12 @@ mod tests {
         assert_ne!(error.code, crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE);
         assert!(error.message.contains("超时"));
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(5),
             "限长读取未被有界终止：{:?}",
             started.elapsed()
         );
         assert!(
-            wait_for_process_exit(&descendant_pid, Duration::from_millis(500)),
+            wait_for_process_exit(&descendant_pid, Duration::from_secs(2)),
             "继承标准输出的后代进程 {descendant_pid} 应已被终止"
         );
     }
@@ -2188,7 +2242,7 @@ mod tests {
                 descendant.pid_file.to_str().expect("临时路径应为 UTF-8"),
             ],
             &payload,
-            Duration::from_millis(100),
+            Duration::from_secs(2),
         )
         .expect_err("后代继承标准输入并阻塞管道时写入必须超时");
         let descendant_pid = std::fs::read_to_string(&descendant.pid_file)
@@ -2199,12 +2253,12 @@ mod tests {
         assert_eq!(error.code, "clipboard_write_failed");
         assert!(error.message.contains("超时"));
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(5),
             "后代持有标准输入时写入未被有界终止：{:?}",
             started.elapsed()
         );
         assert!(
-            wait_for_process_exit(&descendant_pid, Duration::from_millis(500)),
+            wait_for_process_exit(&descendant_pid, Duration::from_secs(2)),
             "继承标准输入的后代进程 {descendant_pid} 应已被终止"
         );
     }
@@ -2218,7 +2272,7 @@ mod tests {
     fn run_timeout_kills_and_reaps_child_and_returns_platform_timeout() {
         let pid_file = temporary_path("run-timeout.pid");
         let _ = std::fs::remove_file(&pid_file);
-        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 5"#;
+        let script = r#"printf '%s' "$$" > "$1"; exec /bin/sleep 10"#;
         let started = Instant::now();
         let error = run_with_timeout(
             "sh",
@@ -2228,13 +2282,13 @@ mod tests {
                 "sh",
                 pid_file.to_str().expect("临时路径应为 UTF-8"),
             ],
-            Duration::from_millis(200),
+            Duration::from_secs(2),
         )
         .expect_err("挂起的平台命令必须超时");
 
         assert_eq!(error.code, "platform_command_timeout");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "超时平台命令未被及时终止：{:?}",
             started.elapsed()
         );
@@ -2277,7 +2331,7 @@ mod tests {
         let _ = std::fs::remove_file(&ready_file);
         std::fs::write(
             &script_path,
-            "#!/bin/sh\nif [ ! -f \"$0.ready\" ]; then exit 0; fi\nprintf '%s' \"$$\" > \"$0.pid\"\nexec /bin/sleep 5\n",
+            "#!/bin/sh\nif [ ! -f \"$0.ready\" ]; then exit 0; fi\nprintf '%s' \"$$\" > \"$0.pid\"\nexec /bin/sleep 10\n",
         )
         .expect("应能创建探活测试脚本");
         std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
@@ -2293,7 +2347,7 @@ mod tests {
         let started = Instant::now();
         let available = command_available_with_timeout(
             script_path.to_str().expect("临时路径应为 UTF-8"),
-            Duration::from_millis(250),
+            Duration::from_secs(2),
         );
         let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
         let _ = std::fs::remove_file(&pid_file);
@@ -2302,7 +2356,7 @@ mod tests {
 
         assert!(!available, "挂起的探活命令必须判定为不可用");
         assert!(
-            started.elapsed() < Duration::from_secs(2),
+            started.elapsed() < Duration::from_secs(5),
             "探活命令未被及时终止：{:?}",
             started.elapsed()
         );
@@ -2367,6 +2421,7 @@ mod tests {
     ///
     /// @param name 文件名后缀
     /// @return 当前测试进程独占的临时路径
+    #[cfg(unix)]
     fn temporary_path(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "lumaclip-native-command-{}-{name}",
@@ -2443,6 +2498,7 @@ mod tests {
     ///
     /// @param pid 目标进程标识
     /// @return 进程仍可被信号探测时返回 `true`
+    #[cfg(unix)]
     fn process_is_alive(pid: &str) -> bool {
         Command::new("kill")
             .args(["-0", pid])

@@ -1,19 +1,24 @@
 # 性能基准方法
 
-性能基准使用确定性 fixture，避免网络和真实外部平台影响结果。搜索基准使用真实 `PersistentHistory`、临时 SQLite 权威数据库与 FTS5 索引；壳层状态基准使用内存记录和 fake 历史端口；完整捕获基准使用真实 `PersistentHistory` 与临时 SQLite 权威数据库；生产异步宿主基准与持续背压基准使用真实的 `ClipboardIoWorker`、`CaptureStorageActor`、`PersistentHistory`、`AsyncResidentHost` 与 `ShellProjection`，持续背压基准预置 10,000 条背景历史，并在背景就绪后由 fake 平台观察端口连续交出默认 10 个 16 MiB 文本对象。上述状态层、完整捕获、异步宿主与持续背压基准中的平台剪切板、前台窗口、自动粘贴与能力探测仍使用 fake 端口；真实图片缩略图基准直接驱动生产 `AsyncThumbnailStore` 完成图片解码、缩放与 PNG 编码；macOS 原生窗口采样通过真实 `lumaclip-native`、真实 GPUI 窗口与 macOS helper 采集首帧、滚动帧和空闲进程资源。`lumaclip` 常驻入口的资源采样只隔离历史文件，不替换平台剪切板适配器。
+性能基准使用确定性 fixture，避免网络和真实外部平台影响结果。搜索基准使用真实 `PersistentHistory`、临时 SQLite 权威数据库与 FTS5 索引；壳层状态基准使用内存记录和 fake 历史端口；完整捕获基准使用真实 `PersistentHistory` 与临时 SQLite 权威数据库；生产异步宿主基准与持续背压基准使用真实的 `ClipboardIoWorker`、`CaptureStorageActor`、`PersistentHistory`、`AsyncResidentHost` 与 `ShellProjection`，持续背压基准预置 10,000 条背景历史，并在背景就绪后由 fake 平台观察端口连续交出默认 10 个 16 MiB 文本对象。上述状态层、完整捕获、异步宿主与持续背压基准中的平台剪切板、前台窗口、自动粘贴与能力探测仍使用 fake 端口；真实图片缩略图基准直接驱动生产 `AsyncThumbnailStore` 完成图片解码、缩放与 PNG 编码；原生窗口采样入口 `scripts/benchmark/native-window.sh`（Unix）和 `scripts/benchmark/native-window.ps1`（Windows）通过真实 `lumaclip-native`、真实 GPUI 窗口采集首帧、滚动帧和空闲进程资源。`lumaclip` 常驻入口的资源采样只隔离历史文件，不替换平台剪切板适配器。
 
-当前生产 `lumaclip-native` 已接入 `AsyncResidentHost`。历史、搜索、治理和 SQLite 权威提交由 `CaptureStorageActor` 独占线程处理，剪贴板采集与写回由 `ClipboardIoWorker` 串行处理，自动粘贴由 `PasteEffectWorker` 执行，macOS AppKit 访问由独立 helper 进程隔离。`CaptureStorageActor` 的默认捕获队列按观察载荷计费并限制为 32 MiB，瞬时满额事件由 `AsyncResidentHost` 单槽暂存并在后续 tick 按序重试；生产非空搜索使用 FTS5 `char_signature` 候选过滤后再做原有模糊打分。搜索复用只读 SQLite 会话，以 `PRAGMA data_version` 识别外部提交，并在数据库身份变化时重新打开，同一数据库快照内复用索引一致性校验结果。本文件中的状态层、provider 延迟、完整捕获、异步宿主与持续背压基准分别限定在各自观测边界内，不能替代真实平台端口、完整桌面链路或 150 ms 端到端目标；10,000 条背景叠加持续 10×16 MiB 写入已由 fake 平台端口下的持续背压基准覆盖，真实图片缩略图与 macOS 原生窗口采样补齐了本机桌面证据，Windows 与 Linux 的原生窗口指标仍留给对应发布 runner。每次发布需要记录操作系统、Rust 版本、构建模式、样本数、P50、P95 和最大值。
+当前生产 `lumaclip-native` 已接入 `AsyncResidentHost`。历史、搜索、治理和 SQLite 权威提交由 `CaptureStorageActor` 独占线程处理，剪贴板采集与写回由 `ClipboardIoWorker` 串行处理，自动粘贴由 `PasteEffectWorker` 执行，macOS AppKit 访问由独立 helper 进程隔离。`CaptureStorageActor` 的默认捕获队列按观察载荷计费并限制为 32 MiB，瞬时满额事件由 `AsyncResidentHost` 单槽暂存并在后续 tick 按序重试；生产非空搜索使用 FTS5 `char_signature` 候选过滤后再做原有模糊打分。搜索复用只读 SQLite 会话，以 `PRAGMA data_version` 识别外部提交，并在数据库身份变化时重新打开，同一数据库快照内复用索引一致性校验结果。本文件中的状态层、provider 延迟、完整捕获、异步宿主与持续背压基准分别限定在各自观测边界内，不能替代真实平台端口、完整桌面链路或 150 ms 端到端目标；10,000 条背景叠加持续 10×16 MiB 写入已由 fake 平台端口下的持续背压基准覆盖，原生窗口入口只在真实桌面会话中运行，缺少桌面时显式输出 `skipped`，要求桌面时以非零退出失败，不会把缺失桌面的状态层或 Xvfb 结果写成三平台通过。当前范围豁免：Linux 真机原生窗口未进行实测，按用户确认不纳入本次验收阻塞；Windows/macOS runner 的 native benchmark 证据保留，Linux release 构建、Xvfb 或 KWin 结果不等同于 Linux GPU/原生窗口已通过。每次发布需要记录操作系统、Rust 版本、构建模式、样本数、P50、P95 和最大值。
 
 ## 执行入口
 
 ```bash
 LUMACLIP_BENCHMARK_SAMPLES=5 scripts/benchmark/run.sh
 LUMACLIP_BENCHMARK_PROFILE=release LUMACLIP_BENCHMARK_SAMPLES=5 scripts/benchmark/run.sh
+
+# 仅采集真实原生窗口，不运行其余服务层基准
+LUMACLIP_NATIVE_BENCHMARK_REQUIRE_DESKTOP=1 \
+LUMACLIP_NATIVE_BENCHMARK_SAMPLES=5 \
+bash scripts/benchmark/native-window.sh
 ```
 
 脚本先编译状态层测试、完整捕获基准、生产异步宿主基准、真实图片缩略图基准、持续背压基准、`lumaclip` 常驻入口，并在 macOS 上编译 release `lumaclip-native`，再采样本，构建时间不计入指标。默认采 5 个样本，每个样本等待一秒后采样空闲进程资源，可用 `LUMACLIP_BENCHMARK_SAMPLES` 和 `LUMACLIP_BENCHMARK_IDLE_SECONDS` 调整。`LUMACLIP_BENCHMARK_SAMPLES` 同时控制状态层样本数、缩略图样本数、持续背压测试的重复次数与 macOS 原生窗口采样样本数；原生窗口采样的记录数、滚动步数与空闲等待可用 `LUMACLIP_NATIVE_BENCHMARK_RECORDS`、`LUMACLIP_NATIVE_BENCHMARK_SCROLL_STEPS` 与 `LUMACLIP_NATIVE_BENCHMARK_IDLE_MS` 调整。`LUMACLIP_BENCHMARK_PROFILE=release` 会把状态层测试和常驻入口切换到 release 构建，完整捕获、生产异步宿主、真实图片缩略图、持续背压基准与 macOS 原生窗口采样固定使用 release 构建。脚本消费并汇总持续背压基准的 `background_records`、`peak_rss_initial_bytes` 与 `peak_rss_at_background_ready_bytes`，并严格校验 `background_records==10000`。脚本严格拒绝持续背压基准的 debug skipped、进程失败、缺失 `benchmark.backpressure.status=completed`、`benchmark.backpressure.cleanup!=ok` 或 `background_records` 不等于 10000，对真实图片缩略图基准拒绝非 release、未完成或 `benchmark.thumbnail.cleanup!=ok`，对 macOS 原生窗口采样拒绝未完成、窗口未激活、空闲前未隐藏或滚动帧数量不符。
 
-Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数；没有 RSS 采样能力的平台（例如 Windows）输出 `unavailable`，不会写成 `0`。macOS 原生窗口采样要求可交互的桌面会话：裸可执行文件在后台自动化终端中可能无法成为前台应用，脚本会把 release `lumaclip-native` 包装为临时最小 `.app` 并通过 LaunchServices 的 `open -W -n` 启动，使真实窗口由系统激活；在非 macOS 平台脚本输出 `benchmark.native.status=skipped` 与 `skipped_reason=requires-macos-interactive-desktop`，不把缺少图形会话的 Linux CI 误报为通过或失败。脚本只需 Bash 3.2 兼容语法，临时 FIFO、应用包、日志和历史文件都位于独立临时目录，退出时连同仍在运行的原生采样进程、应用进程与常驻命令行采样子进程一起清理，所有基准子进程均采用有界等待。
+Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数，Windows 入口使用真实 `GetProcess().WorkingSet64` 与线程集合；任何平台都不会把不可用资源写成 `0`。macOS 入口要求可交互桌面，会把 release `lumaclip-native` 包装为临时最小 `.app` 并通过 LaunchServices 的 `open -W -n` 启动；Linux 入口要求可连接的真实 X11 `DISPLAY`、窗口管理器和非 Xvfb 会话，并拒绝继承 `WAYLAND_DISPLAY`；Windows 入口要求 `SystemInformation.UserInteractive`。本地脚本在未要求桌面时可输出 `benchmark.native.status=skipped`。手动 runner 工作流 `.github/workflows/native-benchmark.yml` 的 `run_linux` 默认值为 `true`，因此默认仍要求真实 Linux 桌面，缺少桌面、窗口管理器或 X11 证明时直接失败；暂时没有 Linux X11/GPU runner 时可显式设为 `false`，仅刷新当前 HEAD 的 Windows/macOS 原生窗口 artifact，但不产生 Linux 证据，也不构成三平台原生窗口验收或发布完成。该 workflow 固定以 `--release` 构建并上传逐样本 stdout、stderr、关键帧指标、空闲 RSS 与线程数 artifact；Linux runner 可通过输入切换为带 `x11`/`gpu` 标签的 self-hosted 桌面 runner。上述 `on_next_frame` 指标是 GPUI 下一帧回调确认的真实窗口呈现上界，不将回调延迟改称纯 GPU 绘制耗时。所有基准子进程均采用有界等待并在退出时清理。
 
 ## 已覆盖指标
 
@@ -50,7 +55,7 @@ Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数�
 | `thumbnail.ui_heartbeat_max_ms` | 同一生成期间调用线程心跳的最大间隔，用于观察生成是否阻塞调用方 |
 | `thumbnail.cache_hit_p50_ms` / `max_ms` | 每样本 100 次缩略图缓存命中的耗时分布 |
 | `thumbnail.cleanup` / `status` | 临时目录清理结果与完成状态；debug 构建输出 `status=skipped`，统一脚本拒绝跳过、未完成或清理失败 |
-| `native.first_frame_render_ms` | 热键输入派发到真实 GPUI `Render::render` 进入的耗时（macOS 交互式桌面） |
+| `native.first_frame_render_ms` | 热键输入派发到真实 GPUI `Render::render` 进入的耗时（真实目标桌面会话） |
 | `native.first_frame_presented_ms` | 热键输入派发到 `window.on_next_frame` 回调确认上一帧完成绘制与呈现的耗时；回调在下一帧请求开始时执行，包含等待下一帧信号的间隔，是保守上界而非纯 GPU 绘制耗时 |
 | `native.window_active` / `window_width_px` / `window_height_px` | 首帧呈现回调时真实窗口的激活状态与像素尺寸 |
 | `native.scroll_frames_count` / `p50_ms` / `p95_ms` / `max_ms` / `min_ms` | 每个滚动步从真实 `ArrowDown` 输入派发到下一帧回调确认呈现的耗时分布，同样包含等待下一帧信号的间隔 |
@@ -67,7 +72,7 @@ Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数�
 
 `idle_rss_kib` 与 `idle_threads` 来自 `lumaclip` 常驻命令行入口，不是 `lumaclip-native` 的完整 GPUI 进程。该入口仍会初始化平台剪切板监听并轮询系统剪切板，历史输出指向临时文件并在退出时删除，因此资源数值会受宿主平台命令和会话状态影响。
 
-因此 CI 的 Linux 基准负责阻止服务层搜索、状态转换、完整捕获、异步宿主投影、真实图片缩略图生成与持续背压链路回归，并运行这些基准记录 P50、P95 与最大值；Linux 仍输出原生窗口采样 skipped，留给对应 Linux 桌面 runner 补充。macOS 已通过统一脚本补齐真实 `lumaclip-native` 的热键到首帧 render 进入与呈现确认上界、60 步原生滚动帧、窗口隐藏后空闲 RSS 与线程数，以及真实图片缩略图生成。Windows 与 Linux 的真实进程首帧、原生窗口滚动、空闲内存和线程数，三种目标系统上的真实平台端口到可绘制帧完整链路、真实 GPU 与完整 GUI 桌面链路、10,000 条规模的真实 native 窗口采样以及 150 ms 完整桌面链路，仍必须在对应发布 runner 上用 `--release` 构建补充测量并随版本说明记录。10,000 条背景叠加持续写入已由 fake 平台端口下的持续背压基准覆盖，但该证据属于无图形异步宿主链路；macOS 原生窗口既有 5 样本仍是每样本 200 条规模，10,000 条规模的真实窗口没有数据，不能写成已通过。
+因此 CI 的 Linux 基准负责阻止服务层搜索、状态转换、完整捕获、异步宿主投影、真实图片缩略图生成与持续背压链路回归，并运行这些基准记录 P50、P95 与最大值；CI run `52055450251` 的 Ubuntu、Windows、macOS 与 KWin Wayland job 全部成功，release run `52055487836` 的三平台归档、安装生命周期 smoke 与安装态剪贴板 roundtrip 也全部成功。native benchmark run `52060254097` 已取得 Windows 与 `macos-15` 的真实原生窗口指标；Linux release 构建成功，但真实窗口步骤因没有 `DISPLAY` 输出 `requires-interactive-Linux-desktop` 并失败，不能把该结果写成 Linux native window、GPU、滚动或空闲资源通过。三种目标系统上的真实平台端口到可绘制帧完整链路、真实 GPU 与完整 GUI 桌面链路、10,000 条规模的真实 native 窗口采样以及 150 ms 完整桌面链路仍需按平台边界继续补充；上述自动化 runner 结果也不替代真实 TCC/Accessibility、物理用户操作和跨应用实际插入验收。10,000 条背景叠加持续写入已由 fake 平台端口下的持续背压基准覆盖，但该证据属于无图形异步宿主链路；macOS 原生窗口既有 5 样本仍是每样本 200 条规模，10,000 条规模的真实窗口没有数据，不能写成已通过。
 
 ## 修复后 10,000 条背景叠加持续背压 5 样本（当前口径）
 
@@ -86,7 +91,7 @@ Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数�
 
 `elapsed_ms` 从 10,000 条背景历史就绪后开始计时，覆盖背景就绪后的 worker/actor/宿主启动、初始无命中搜索、连续捕获与逐批搜索校验全过程；背景模板生成、复制、打开与等待镜像修复不计入。`getrusage` 各阶段值是进程生命周期累计峰值 RSS，不是瞬时 RSS，只反映在该阶段时点读取到的累计峰值。`backpressure_cap` 仍是宿主暂停 tick 的饱和窗口内观察端口的累计轮询计数，不是实时队列占用。UI tick 与 heartbeat 仍是测试内模拟，不是真实 GPUI 主线程或 GPU 帧心跳。
 
-本轮数据把此前“当前未覆盖 10,000 条背景叠加持续写入”的陈述更新为：已由 fake 平台端口、真实 SQLite/异步宿主无图形基准覆盖。仍未覆盖真实平台端口、真实 GPU/完整 GUI 桌面链路，以及 10,000 条规模的真实 native 窗口采样；macOS 原生窗口既有 5 样本仍是每样本 200 条确定性历史规模，10,000 条规模的真实窗口没有数据，不能写成通过。Windows 与 Linux 指标继续留给 GitHub Actions runner，GitHub Actions 未实跑，MVP 未整体完成。
+本轮数据把此前“当前未覆盖 10,000 条背景叠加持续写入”的陈述更新为：已由 fake 平台端口、真实 SQLite/异步宿主无图形基准覆盖。仍未覆盖真实平台端口、真实 GPU/完整 GUI 桌面链路，以及 10,000 条规模的真实 native 窗口采样；macOS 原生窗口既有 5 样本仍是每样本 200 条确定性历史规模，10,000 条规模的真实窗口没有数据，不能写成通过。native benchmark run `52060254097` 已取得 Windows 与 `macos-15` 原生窗口成功样本；Linux release 构建成功但因没有 `DISPLAY` 没有真实 X11/GPU 窗口指标。CI run `52055450251` 与 release run `52055487836` 已分别完成三平台 CI/Wayland 门禁和三平台归档、安装生命周期 smoke、安装态剪贴板 roundtrip，但这些结果不替代真实桌面权限与物理交互验收，MVP 未整体完成。
 
 ## 修复前 10,000 条背景叠加持续背压 5 样本（历史快照）
 
@@ -181,11 +186,11 @@ Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数�
 
 调度调用中位数 0.139 ms、最大 0.147 ms，缓存命中中位数 0.000333 ms；后台生成单个 4096×4096 图片到 256×256 PNG 的中位耗时约 77 ms，调用线程心跳最大间隔约 20 ms（约一个 16 ms 心跳周期的观测粒度加调度抖动），说明真实缩略图生成在后台 `AsyncThumbnailStore` 执行，没有同步阻塞调用线程。该基准直接驱动真实 `AsyncThumbnailStore` 与真实图片编解码，但不经过 GPUI 渲染、平台剪切板或完整历史投影链路，仍不替代真实桌面完整对象链路验收。
 
-### macOS 原生窗口采样
+### 原生窗口采样
 
 `lumaclip-native --native-benchmark` 默认关闭，生产模式不读取采样配置；采样模式不注册真实系统全局快捷键，而是经真实宿主热键路径注入 `ShellInput::GlobalHotkey`，保留真实的 `ClipboardIoWorker`、`CaptureStorageActor`、`PersistentHistory`、`AsyncThumbnailStore`、GPUI 窗口与 macOS helper。配置环境变量为 `LUMACLIP_NATIVE_BENCHMARK_RECORDS`（默认 200，1..=10000）、`LUMACLIP_NATIVE_BENCHMARK_SCROLL_STEPS`（默认 60，1..=1000）、`LUMACLIP_NATIVE_BENCHMARK_IDLE_MS`（默认 1500，0..=60000）与 `LUMACLIP_NATIVE_BENCHMARK_STARTUP_DELAY_MS`（默认 250，0..=5000），非法值返回非零退出。未设置 `LUMACLIP_HISTORY` 时自动创建并清理隔离临时历史目录。
 
-在自动化终端中裸可执行文件可能被 macOS 拒绝前台激活，窗口保持遮挡时 GPUI 不会触发 `on_next_frame`，采样会在 10 秒后返回稳定错误码 `first_frame_present_timeout`。统一脚本在 macOS 上把 release 二进制包装为最小 `.app` 应用包并通过 LaunchServices 的 `open -W -n` 启动，使真实窗口由系统激活；`open --stdout/--stderr/--env` 采集日志与隔离配置，包装脚本把进程标识写入临时文件，脚本在观察到 `benchmark.native.idle_ready=1` 后读取该进程的 RSS 与线程数。`benchmark.native.*` 包含：
+在自动化终端中裸可执行文件可能被 macOS 拒绝前台激活，窗口保持遮挡时 GPUI 不会触发 `on_next_frame`，采样会在 10 秒后返回稳定错误码 `first_frame_present_timeout`。Unix 入口在 macOS 上把 release 二进制包装为最小 `.app` 应用包并通过 LaunchServices 的 `open -W -n` 启动，使真实窗口由系统激活；Linux 入口要求可连接的 X11 `DISPLAY`，直接启动真实二进制并由进程自身的 `window_active` 回调确认激活；Windows 入口要求 `SystemInformation.UserInteractive`，直接启动真实二进制并从同一进程读取资源。缺少桌面时默认输出 `skipped`，设置 `LUMACLIP_NATIVE_BENCHMARK_REQUIRE_DESKTOP=1` 变为非零退出。`benchmark.native.*` 包含：
 
 - `first_frame_render_ms`：从热键输入派发到真实 `Render::render` 进入的耗时
 - `first_frame_presented_ms`：从热键输入派发到 `window.on_next_frame` 回调确认上一帧完成绘制与呈现的耗时；回调在下一帧请求开始时执行，因此包含等待下一帧信号的间隔，是保守上界而不是纯 GPU 绘制耗时
@@ -194,7 +199,7 @@ Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数�
 - `idle_window_hidden`、`idle_ready`：`Escape` 关闭 Quick Picker 后，宿主通过 `app.hide()` 并在下一轮事件泵确认视图全部隐藏且窗口失活后输出；外部脚本在出现 `idle_ready=1` 后、进程等待 `idle_ms` 期间采样空闲 RSS 与线程数
 - `status`、`error_code`：完成时为 `completed`；失败阶段提供 `first_frame_render_timeout`、`first_frame_present_timeout`、`search_ready_timeout`、`scroll_frame_timeout`、`window_hidden_timeout`、`quick_picker_not_visible`、`scroll_metrics_unavailable`、`scroll_focus_not_advanced` 等稳定错误码
 
-统一脚本在非 macOS 平台输出 `benchmark.native.status=skipped` 与 `skipped_reason=requires-macos-interactive-desktop`，不把缺少图形会话的 Linux CI 误报为通过或失败。macOS 上严格校验 `completed`、`window_active=true`、`idle_window_hidden=true` 与滚动帧数等于配置步数，任一失败都会使脚本非零退出。本轮 macOS release 5 样本（每样本 60 步滚动）结果：
+`native-window.sh` 与 `native-window.ps1` 严格校验 `completed`、`window_active=true`、`idle_window_hidden=true` 与滚动帧数等于配置步数，任一失败都会使脚本非零退出。本轮 macOS release 5 样本（每样本 60 步滚动）结果：
 
 | 指标 | P50 / 中位数 | P95 | 最大值 | 最小值 | 原始样本 |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -207,7 +212,7 @@ Linux 和 macOS 的脚本分别使用 `ps -o nlwp=` 与 `ps -M` 统计线程数�
 | `native_idle_rss_kib` | 104752 KiB | 105520 KiB | 105520 KiB | 100528 KiB | 104672、104752、100528、105520、105456 KiB |
 | `native_idle_threads` | 12 | 13 | 13 | 12 | 13、12、12、13、12 |
 
-5 个样本的 `window_active` 均为 `true`，窗口尺寸均为 640×512 px，`scroll_frames_count` 均为 60，`idle_window_hidden=true`、`idle_ready=1` 与 `status=completed` 全部满足。首帧 render 进入中位数 45.507 ms、呈现确认上界中位数 104.710 ms；在此之前的单次 20 步手动探针中曾观察到呈现确认上界 176.035 ms，另一次子代理桌面运行记录为 103.355 ms，说明该上界受桌面会话与下一帧调度影响，不能只取单次最优值。滚动帧 P50 稳定在约 16.66 ms，与 60 Hz 下一帧节奏一致；最大值出现 20.376–22.904 ms 的离群帧。窗口隐藏后的 `lumaclip-native` 空闲 RSS 中位数 104752 KiB、线程数中位数 12，明显高于无图形依赖的 `lumaclip` 常驻入口（13216 KiB / 6 线程），两者不可互相替代。原生采样每样本为 200 条确定性历史规模，只覆盖 macOS 本机真实 GPUI 窗口与真实 helper 交互的启动、滚动与空闲读数；10,000 条规模的真实 native 窗口没有数据，仍不代表 TCC、Accessibility/AX、Automation、VoiceOver、IME、跨应用实际插入或 10,000 条背景叠加持续写入的 150 ms 完整桌面链路已经验收；Windows 与 Linux 的原生窗口指标仍留给对应平台 runner。
+5 个样本的 `window_active` 均为 `true`，窗口尺寸均为 640×512 px，`scroll_frames_count` 均为 60，`idle_window_hidden=true`、`idle_ready=1` 与 `status=completed` 全部满足。首帧 render 进入中位数 45.507 ms、呈现确认上界中位数 104.710 ms；在此之前的单次 20 步手动探针中曾观察到呈现确认上界 176.035 ms，另一次子代理桌面运行记录为 103.355 ms，说明该上界受桌面会话与下一帧调度影响，不能只取单次最优值。滚动帧 P50 稳定在约 16.66 ms，与 60 Hz 下一帧节奏一致；最大值出现 20.376–22.904 ms 的离群帧。窗口隐藏后的 `lumaclip-native` 空闲 RSS 中位数 104752 KiB、线程数中位数 12，明显高于无图形依赖的 `lumaclip` 常驻入口（13216 KiB / 6 线程），两者不可互相替代。原生采样每样本为 200 条确定性历史规模，只覆盖 macOS 本机真实 GPUI 窗口与真实 helper 交互的启动、滚动与空闲读数；10,000 条规模的真实 native 窗口没有数据，仍不代表 TCC、Accessibility/AX、Automation、VoiceOver、IME、跨应用实际插入或 10,000 条背景叠加持续写入的 150 ms 完整桌面链路已经验收。native benchmark run `52060254097` 已补充 Windows 与 `macos-15` 原生窗口成功样本；Windows 首帧 render/present 为 884.293/1260.081 ms、60 步滚动 P50/P95/最大值为 15.827/31.294/32.589 ms、空闲 RSS/线程为 45432 KiB/12，macOS 首帧 render/present 为 10.101/243.870 ms、窗口为 640×509 px、60 步滚动 P50/P95/最大值为 16.664/17.441/133.329 ms、空闲 RSS/线程为 73536 KiB/13，均为 `completed`；Linux release 构建成功但真实窗口步骤因没有 `DISPLAY` 未取得真实 X11/GPU 窗口证据。这些呈现与滚动耗时包含等待下一帧信号的间隔，是保守上界，不是纯 GPU 绘制耗时；自动化结果仍不替代 TCC、Accessibility/AX、Automation、VoiceOver、IME、跨应用实际插入等真实桌面验收。
 
 ### macOS 原生 provider 延迟基准
 
@@ -244,7 +249,7 @@ cargo test -p lumaclip-application --test macos_clipboard_roundtrip -- --ignored
 | `idle_rss_kib` | 本次未采样 | 本次未采样 |
 | `idle_threads` | 本次未采样 | 本次未采样 |
 
-该历史基线轮次中，沙箱拒绝执行 `/bin/ps`，因此没有刷新 `lumaclip` 常驻入口的 RSS 与线程数。历史镜像写入器现在常驻一个后台线程，旧的双线程数字不能继续作为当前基线。状态层数值只覆盖同步应用服务与 GPUI 壳状态层。真实窗口创建、GPU 合成、平台权限、输入法和完整 `lumaclip-native` 资源仍需在对应系统发布 runner 上补充测量。
+该历史基线轮次中，沙箱拒绝执行 `/bin/ps`，因此没有刷新 `lumaclip` 常驻入口的 RSS 与线程数。历史镜像写入器现在常驻一个后台线程，旧的双线程数字不能继续作为当前基线。状态层数值只覆盖同步应用服务与 GPUI 壳状态层。当前 native benchmark run `52060254097` 已补充 Windows 与 `macos-15` 的真实原生窗口资源样本；Linux 因没有 `DISPLAY` 仍缺真实 X11/GPU 窗口证据。真实窗口创建、GPU 合成、平台权限、输入法和完整 `lumaclip-native` 资源仍需按上述边界解读，不能把 runner 成功泛化为 TCC 或物理交互验收。
 
 *此前 2026-12-25 轮次（历史快照）*：在 macOS arm64、Rust 1.100.1 下通过 `scripts/benchmark/run.sh` 的 release 配置采集 5 个样本，另以 debug 配置独立采集 5 个搜索样本。状态层、常驻入口和搜索实测如下。
 
@@ -383,7 +388,7 @@ CARGO_TARGET_DIR=/private/tmp/lumaclip-check-target \
 
 端到端原始样本为 2977.337、3053.041、2950.100、2941.596、2947.660 ms，各样本最大 tick 为 2.859、3.137、2.896、2.834、3.105 ms。临时目录清理和完成状态均通过。该结果显示后台提交仍为秒级，同时宿主线程单次 tick 保持毫秒级，说明大对象提交没有同步阻塞宿主线程；端到端时长仍明显高于 150 ms 首帧门槛，不能据此宣称真实桌面交互已经达标。
 
-`async_host_benchmark` 仍使用 fake 平台观察与写回端口，不包含真实 `NSPasteboard` helper、Windows 或 Linux 平台适配器、真实 GPUI 绘制与合成，也不覆盖持续写入；10,000 条背景叠加持续 10×16 MiB 写入已由 `async_host_backpressure` 补充，见上文当前记录与下一节，但仍只覆盖 fake 平台端口与异步宿主。真实 macOS 图片经 helper、后台采集、SQLite、缩略图队列到宿主投影的端到端验收已由 `macos_image_pipeline` 补充，见文末。真实平台端口到可绘制帧、真实 GPU 与完整 GUI 桌面链路、10,000 条规模的真实 native 窗口采样以及 150 ms 完整桌面链路仍需在对应系统发布 runner 上补齐测量。`async_host_benchmark` 与 `async_host_backpressure` 固定以 release 运行，debug 构建直接运行只输出 `status=skipped` 与 `skipped_reason=release_build_required`。
+`async_host_benchmark` 仍使用 fake 平台观察与写回端口，不包含真实 `NSPasteboard` helper、Windows 或 Linux 平台适配器、真实 GPUI 绘制与合成，也不覆盖持续写入；10,000 条背景叠加持续 10×16 MiB 写入已由 `async_host_backpressure` 补充，见上文当前记录与下一节，但仍只覆盖 fake 平台端口与异步宿主。真实 macOS 图片经 helper、后台采集、SQLite、缩略图队列到宿主投影的端到端验收已由 `macos_image_pipeline` 补充，见文末。CI run `52055450251`、release run `52055487836` 与 native benchmark run `52060254097` 已分别补充三平台 CI/Wayland、三平台归档与安装态剪贴板、Windows/`macos-15` 原生窗口证据；Linux native window 仍因没有 `DISPLAY` 缺少真实 X11/GPU 窗口指标。上述 runner 证据不改变本基准使用 fake 端口的观测边界，也不替代 TCC、Accessibility/AX、物理用户操作、真实 GPUI 完整链路或 150 ms 完整桌面验收。`async_host_benchmark` 与 `async_host_backpressure` 固定以 release 运行，debug 构建直接运行只输出 `status=skipped` 与 `skipped_reason=release_build_required`。
 
 脚本固定以 release 运行完整捕获、异步宿主与持续背压基准，是为了避免 10,000 条背景准备与 16 MiB 对象在 debug 构建下过慢；debug 构建直接运行这些基准只输出跳过状态。
 

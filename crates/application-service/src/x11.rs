@@ -430,6 +430,12 @@ mod selection_owner {
         fn native_selection_owner_serves_every_representation() {
             use std::process::Command;
 
+            #[cfg(target_os = "linux")]
+            let mut monitor = super::super::selection_monitor::X11SelectionMonitor::connect()
+                .expect("应连接 XFixes CLIPBOARD 变化监听器");
+            #[cfg(target_os = "linux")]
+            let baseline_generation = monitor.generation().expect("应读取 XFixes 变化令牌基线");
+
             let representations = ClipboardRepresentations::new([
                 ClipboardRepresentation::PlainText("plain".into()),
                 ClipboardRepresentation::Html("<b>rich</b>".into()),
@@ -449,6 +455,17 @@ mod selection_owner {
             ]);
             let owner =
                 X11SelectionOwner::publish(&representations).expect("应取得 X11 selection 所有权");
+            #[cfg(target_os = "linux")]
+            let first_generation = wait_for_generation_advance(
+                &mut monitor,
+                baseline_generation,
+                std::time::Duration::from_secs(2),
+            );
+            #[cfg(target_os = "linux")]
+            assert!(
+                first_generation > baseline_generation,
+                "首次取得 CLIPBOARD 所有权应推进 generation: baseline={baseline_generation}, actual={first_generation}"
+            );
             let read = |target: &str| {
                 let output = Command::new("xclip")
                     .args(["-selection", "clipboard", "-t", target, "-o"])
@@ -467,7 +484,86 @@ mod selection_owner {
             assert_eq!(read("text/rtf"), b"{\\rtf1 rich}");
             assert_eq!(read("image/png"), [137, 80, 78, 71]);
             assert_eq!(read("text/uri-list"), b"file:///tmp/notes.txt\r\n");
+
+            #[cfg(target_os = "linux")]
+            {
+                let replacement = X11SelectionOwner::publish(&representations)
+                    .expect("相同正文再次复制应重新取得 X11 selection 所有权");
+                let replacement_generation = wait_for_generation_advance(
+                    &mut monitor,
+                    first_generation,
+                    std::time::Duration::from_secs(2),
+                );
+                assert!(
+                    replacement_generation > first_generation,
+                    "相同正文再次取得 CLIPBOARD 所有权仍应推进 generation: previous={first_generation}, actual={replacement_generation}"
+                );
+                assert_eq!(read("UTF8_STRING"), b"plain");
+
+                let (connection, _) =
+                    x11rb::connect(None).expect("应连接 X11 服务器确认 selection 清理");
+                let replacement_owner =
+                    clipboard_owner(&connection).expect("清理前 CLIPBOARD 应由测试所有者持有");
+                drop(replacement);
+                let remaining_owner = wait_for_clipboard_owner_release(
+                    &connection,
+                    replacement_owner,
+                    std::time::Duration::from_secs(2),
+                );
+                assert_ne!(
+                    remaining_owner,
+                    Some(replacement_owner),
+                    "测试结束时 CLIPBOARD 仍由测试窗口持有"
+                );
+            }
+
             drop(owner);
+        }
+
+        /// 在有限时间内非阻塞轮询 XFixes 监听器并等待 generation 推进
+        ///
+        /// @param monitor 待轮询的 X11 变化监听器
+        /// @param previous 变化发生前的 generation 基线
+        /// @param timeout 最长等待时间
+        /// @return 等待结束时的最新 generation
+        #[cfg(target_os = "linux")]
+        fn wait_for_generation_advance(
+            monitor: &mut super::super::selection_monitor::X11SelectionMonitor,
+            previous: u64,
+            timeout: std::time::Duration,
+        ) -> u64 {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let generation = monitor
+                    .generation()
+                    .expect("应可非阻塞轮询 XFixes 变化事件");
+                if generation > previous || std::time::Instant::now() >= deadline {
+                    return generation;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        /// 在有限时间内等待测试窗口释放 CLIPBOARD 所有权
+        ///
+        /// @param connection 用于查询 selection owner 的 X11 连接
+        /// @param previous_owner 清理前持有 CLIPBOARD 的窗口
+        /// @param timeout 最长等待时间
+        /// @return 等待结束时的当前 owner
+        #[cfg(target_os = "linux")]
+        fn wait_for_clipboard_owner_release(
+            connection: &RustConnection,
+            previous_owner: Window,
+            timeout: std::time::Duration,
+        ) -> Option<Window> {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let current_owner = clipboard_owner(connection);
+                if current_owner != Some(previous_owner) || std::time::Instant::now() >= deadline {
+                    return current_owner;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }
 }
@@ -655,7 +751,7 @@ mod command_reader {
             &mut self,
         ) -> Result<(ClipboardRepresentations, SensitiveState), PortError> {
             let values = self.read_representations()?;
-            let sensitive = self.read_sensitive_state();
+            let sensitive = self.read_sensitive_state()?;
             Ok((ClipboardRepresentations::new(values), sensitive))
         }
 
@@ -886,11 +982,13 @@ mod command_reader {
         /// 根据当前目标类型声明和提示值判定敏感状态
         ///
         /// @return 判定后的敏感状态
-        fn read_sensitive_state(&mut self) -> SensitiveState {
+        /// @throws PortError 剪切板目标或敏感提示输出超过大小上限时返回
+        fn read_sensitive_state(&mut self) -> Result<SensitiveState, PortError> {
             let targets = self.read_targets();
-            crate::native_command::password_manager_hint_state_from_targets(targets, || {
-                self.read_target_text("x-kde-passwordManagerHint")
-            })
+            crate::native_command::password_manager_hint_state_from_targets_propagating_size_limit(
+                targets,
+                || self.read_target_text("x-kde-passwordManagerHint"),
+            )
         }
     }
 }
@@ -1509,13 +1607,13 @@ pub mod native {
                         },
                         || monitor.generation(),
                     )?;
-                return Ok(X11ClipboardSnapshot::with_representations(
+                Ok(X11ClipboardSnapshot::with_representations(
                     sequence,
                     representations,
                     source_app,
                     now_ms(),
                     sensitive,
-                ));
+                ))
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -2473,6 +2571,40 @@ mod platform_tests {
         let (_, sensitive) = reader.read_snapshot_parts().expect("纯文本本身仍可读取");
 
         assert_eq!(sensitive, SensitiveState::Excluded);
+    }
+
+    /// TARGETS 查询超限时必须透传稳定错误，而不是降级为敏感状态
+    #[test]
+    fn xclip_targets_size_limit_propagates_from_sensitive_detection() {
+        let backend = FakeX11CommandBackend::xclip_only("普通文本")
+            .with_target("TARGETS", Err(size_limit_error("TARGETS")))
+            .with_target("x-kde-passwordManagerHint", Ok("normal"));
+        let mut reader = command_reader::X11ClipboardCommandReader::new(backend);
+
+        let error = reader
+            .read_snapshot_parts()
+            .expect_err("TARGETS 超限必须透传，而不是返回普通快照");
+        assert_eq!(error.code, crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE);
+    }
+
+    /// x-kde-passwordManagerHint 查询超限时必须透传稳定错误，而不是失败关闭静默排除
+    #[test]
+    fn xclip_password_hint_size_limit_propagates_from_sensitive_detection() {
+        let backend = FakeX11CommandBackend::xclip_only("普通文本")
+            .with_target(
+                "TARGETS",
+                Ok("TARGETS\ntext/plain\nx-kde-passwordManagerHint"),
+            )
+            .with_target(
+                "x-kde-passwordManagerHint",
+                Err(size_limit_error("x-kde-passwordManagerHint")),
+            );
+        let mut reader = command_reader::X11ClipboardCommandReader::new(backend);
+
+        let error = reader
+            .read_snapshot_parts()
+            .expect_err("敏感提示超限必须透传，而不是返回排除状态");
+        assert_eq!(error.code, crate::CLIPBOARD_SIZE_LIMIT_ERROR_CODE);
     }
 
     /// xclip 纯文本超限时必须立即失败，不得回退 xsel 或提交辅助表示的部分快照

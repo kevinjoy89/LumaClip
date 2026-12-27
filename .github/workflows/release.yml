@@ -2,9 +2,18 @@ name: Release artifacts
 
 on:
   workflow_dispatch:
+    inputs:
+      real_clipboard_smoke:
+        description: '在真实桌面会话中执行已安装产物剪切板读写闭环'
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - 'v*'
+
+permissions:
+  contents: read
 
 jobs:
   package:
@@ -73,6 +82,26 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/release/smoke.ps1 -Archive '${{ steps.windows_archive.outputs.path }}'
+      - name: Install Linux installed clipboard smoke dependencies
+        if: runner.os == 'Linux' && github.event_name == 'workflow_dispatch' && inputs.real_clipboard_smoke == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth xclip
+      - name: Smoke test installed Unix clipboard roundtrip
+        if: runner.os != 'Windows' && github.event_name == 'workflow_dispatch' && inputs.real_clipboard_smoke == true
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            xvfb-run -a bash scripts/release/installed-clipboard-smoke.sh \
+              "${{ steps.unix_archive.outputs.path }}" linux
+          else
+            bash scripts/release/installed-clipboard-smoke.sh \
+              "${{ steps.unix_archive.outputs.path }}" darwin
+          fi
+      - name: Smoke test installed Windows clipboard roundtrip
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.real_clipboard_smoke == true
+        shell: pwsh
+        run: ./scripts/release/installed-clipboard-smoke.ps1 -Archive '${{ steps.windows_archive.outputs.path }}'
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:

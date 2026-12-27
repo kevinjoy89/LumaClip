@@ -1,0 +1,183 @@
+name: Native desktop benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_linux:
+        description: '是否运行 Linux X11/GPU 原生窗口采样；设为 false 只刷新 Windows/macOS 证据，不构成三平台完成'
+        required: true
+        default: true
+        type: boolean
+      samples:
+        description: '每个平台的原生窗口采样数量'
+        required: true
+        default: '5'
+        type: string
+      linux_runner:
+        description: 'Linux runner 标签 JSON，例如 ["self-hosted","linux","x11","gpu"]'
+        required: true
+        default: '["ubuntu-latest"]'
+        type: string
+      macos_runner:
+        description: 'macOS runner 标签 JSON'
+        required: true
+        default: '["macos-15"]'
+        type: string
+      windows_runner:
+        description: 'Windows runner 标签 JSON'
+        required: true
+        default: '["windows-latest"]'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  native-linux:
+    if: ${{ inputs.run_linux }}
+    runs-on: ${{ fromJSON(inputs.linux_runner) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install Linux native window dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-dev libxcb1-dev libxfixes-dev libxrandr-dev \
+            libxi-dev libxcursor-dev x11-utils mesa-utils pciutils
+      - name: Build native release binaries
+        run: cargo build --workspace --all-features --release --locked
+      - name: Preflight real Linux X11 and GPU desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="${GITHUB_WORKSPACE}/native-benchmark-evidence"
+          mkdir -p "$evidence_dir"
+
+          if [[ -z "${DISPLAY:-}" ]]; then
+            echo "Linux native benchmark requires a real X11 DISPLAY; none is set" >&2
+            exit 1
+          fi
+          if [[ -n "${WAYLAND_DISPLAY:-}" ]]; then
+            echo "Linux native benchmark requires X11 only; WAYLAND_DISPLAY is set" >&2
+            exit 1
+          fi
+
+          for required_command in xdpyinfo xprop ps glxinfo lspci; do
+            if ! command -v "$required_command" >/dev/null 2>&1; then
+              echo "Linux native benchmark preflight is missing required command: $required_command" >&2
+              exit 1
+            fi
+          done
+
+          ps -eo pid,args | tee "$evidence_dir/x11-processes.txt"
+          if ps -eo args= | grep -Eq '(^|[[:space:]])[Xx][Vv][Ff][Bb]([[:space:]]|$)'; then
+            echo "Xvfb is running; it cannot provide real Linux X11/GPU evidence" >&2
+            exit 1
+          fi
+          if ! ps -eo args= | grep -Eq '(^|[[:space:]/])[Xx][Oo][Rr][Gg](\.wrap)?([[:space:]]|$)'; then
+            echo "No Xorg process is visible; a real X11 desktop session is required" >&2
+            exit 1
+          fi
+
+          if ! xdpyinfo_output="$(xdpyinfo 2>&1)"; then
+            printf '%s\n' "$xdpyinfo_output" > "$evidence_dir/x11-xdpyinfo.txt"
+            echo "xdpyinfo cannot connect to DISPLAY=${DISPLAY}" >&2
+            exit 1
+          fi
+          printf '%s\n' "$xdpyinfo_output" > "$evidence_dir/x11-xdpyinfo.txt"
+
+          if ! xprop_output="$(xprop -root _NET_SUPPORTING_WM_CHECK 2>&1)"; then
+            printf '%s\n' "$xprop_output" > "$evidence_dir/x11-window-manager.txt"
+            echo "xprop cannot inspect the X11 root window" >&2
+            exit 1
+          fi
+          printf '%s\n' "$xprop_output" > "$evidence_dir/x11-window-manager.txt"
+          if ! grep -Eq 'window[[:space:]]+id' <<<"$xprop_output"; then
+            echo "The X11 root window does not report a window manager" >&2
+            exit 1
+          fi
+
+          if ! glxinfo_output="$(glxinfo -B 2>&1)"; then
+            printf '%s\n' "$glxinfo_output" > "$evidence_dir/gpu-glxinfo.txt"
+            echo "glxinfo -B failed; GPU-backed X11 rendering is unavailable" >&2
+            exit 1
+          fi
+          printf '%s\n' "$glxinfo_output" | tee "$evidence_dir/gpu-glxinfo.txt"
+          if ! grep -Eiq 'direct rendering:[[:space:]]*yes' <<<"$glxinfo_output"; then
+            echo "glxinfo -B did not report direct rendering" >&2
+            exit 1
+          fi
+          if grep -Eiq 'llvmpipe|softpipe|software rasterizer' <<<"$glxinfo_output"; then
+            echo "glxinfo -B reports software rendering; real GPU evidence is unavailable" >&2
+            exit 1
+          fi
+
+          if ! lspci_output="$(lspci -nnk 2>&1)"; then
+            printf '%s\n' "$lspci_output" > "$evidence_dir/gpu-pci.txt"
+            echo "lspci -nnk failed; GPU identity cannot be recorded" >&2
+            exit 1
+          fi
+          printf '%s\n' "$lspci_output" | tee "$evidence_dir/gpu-pci.txt"
+          if ! grep -Eiq 'VGA compatible controller|3D controller|Display controller' <<<"$lspci_output"; then
+            echo "lspci -nnk found no VGA/3D/display controller" >&2
+            exit 1
+          fi
+      - name: Run real Linux X11 native window benchmark
+        env:
+          LUMACLIP_NATIVE_BENCHMARK_REQUIRE_DESKTOP: '1'
+          LUMACLIP_NATIVE_BENCHMARK_SAMPLES: ${{ inputs.samples }}
+          LUMACLIP_NATIVE_BENCHMARK_OUTPUT_DIR: ${{ github.workspace }}/native-benchmark-evidence
+        run: bash scripts/benchmark/native-window.sh
+      - name: Upload Linux native benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-window-linux
+          path: native-benchmark-evidence
+          if-no-files-found: ignore
+
+  native-macos:
+    runs-on: ${{ fromJSON(inputs.macos_runner) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Build native release binaries
+        run: cargo build --workspace --all-features --release --locked
+      - name: Run real macOS native window benchmark
+        env:
+          LUMACLIP_NATIVE_BENCHMARK_REQUIRE_DESKTOP: '1'
+          LUMACLIP_NATIVE_BENCHMARK_SAMPLES: ${{ inputs.samples }}
+          LUMACLIP_NATIVE_BENCHMARK_OUTPUT_DIR: ${{ github.workspace }}/native-benchmark-evidence
+        run: bash scripts/benchmark/native-window.sh
+      - name: Upload macOS native benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-window-macos
+          path: native-benchmark-evidence
+          if-no-files-found: ignore
+
+  native-windows:
+    runs-on: ${{ fromJSON(inputs.windows_runner) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Build native release binaries
+        run: cargo build --workspace --all-features --release --locked
+      - name: Run real Windows native window benchmark
+        env:
+          LUMACLIP_NATIVE_BENCHMARK_REQUIRE_DESKTOP: '1'
+          LUMACLIP_NATIVE_BENCHMARK_SAMPLES: ${{ inputs.samples }}
+          LUMACLIP_NATIVE_BENCHMARK_OUTPUT_DIR: ${{ github.workspace }}/native-benchmark-evidence
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/benchmark/native-window.ps1
+      - name: Upload Windows native benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-window-windows
+          path: native-benchmark-evidence
+          if-no-files-found: ignore

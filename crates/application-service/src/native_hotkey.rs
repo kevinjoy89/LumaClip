@@ -8,6 +8,168 @@ use global_hotkey::{
     hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyEventReceiver, GlobalHotKeyManager, HotKeyState,
 };
 
+/// Windows 平台使用的线程亲和快捷键管理器
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-26
+#[cfg(target_os = "windows")]
+type HotkeyManager = windows_hotkey::WindowsHotkeyManager;
+
+/// 其他平台直接使用依赖库提供的线程安全快捷键管理器
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-26
+#[cfg(not(target_os = "windows"))]
+type HotkeyManager = GlobalHotKeyManager;
+
+/// Windows 全局快捷键管理器的工作线程封装
+///
+/// 依赖库的管理器持有线程亲和的窗口句柄且未实现 `Send`，这里把创建、消息泵、注册、
+/// 注销与销毁全部限制在同一工作线程，使端口本身可以安全跨线程传递
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-26
+#[cfg(target_os = "windows")]
+mod windows_hotkey {
+    use super::*;
+    use lumaclip_windows_message_loop::pump_pending_messages;
+    use std::sync::mpsc::{self, Sender, SyncSender, TryRecvError};
+    use std::thread::{self, JoinHandle};
+
+    /// Windows 全局快捷键工作线程命令
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-26
+    enum HotkeyCommand {
+        /// 注册快捷键并等待结果
+        Register(HotKey, SyncSender<Result<(), global_hotkey::Error>>),
+        /// 注销快捷键并等待结果
+        Unregister(HotKey, SyncSender<Result<(), global_hotkey::Error>>),
+    }
+
+    /// 在独占线程中持有并驱动 Windows 全局快捷键管理器
+    ///
+    /// @author LumaClip Contributors
+    /// @since 2026-12-26
+    pub(super) struct WindowsHotkeyManager {
+        /// 发送到工作线程的命令通道
+        commands: Option<Sender<HotkeyCommand>>,
+        /// 独占窗口消息泵的工作线程
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl WindowsHotkeyManager {
+        /// 启动工作线程并创建线程亲和的全局快捷键管理器
+        ///
+        /// @return 管理器创建成功时返回可跨线程传递的端口
+        /// @throws global_hotkey::Error 创建窗口、启动线程或等待初始化失败时返回
+        pub(super) fn new() -> Result<Self, global_hotkey::Error> {
+            let (command_tx, command_rx) = mpsc::channel();
+            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+            let worker = thread::Builder::new()
+                .name("lumaclip-windows-hotkey".into())
+                .spawn(move || {
+                    let manager = match GlobalHotKeyManager::new() {
+                        Ok(manager) => {
+                            let _ = ready_tx.send(Ok(()));
+                            manager
+                        }
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
+                    loop {
+                        // 等待窗口消息或短暂超时后统一抽干队列，保证工作线程能及时处理命令
+                        pump_pending_messages(10);
+                        match command_rx.try_recv() {
+                            Ok(HotkeyCommand::Register(hotkey, reply)) => {
+                                let _ = reply.send(manager.register(hotkey));
+                            }
+                            Ok(HotkeyCommand::Unregister(hotkey, reply)) => {
+                                let _ = reply.send(manager.unregister(hotkey));
+                            }
+                            Err(TryRecvError::Empty) => {}
+                            Err(TryRecvError::Disconnected) => break,
+                        }
+                    }
+                })
+                .map_err(global_hotkey::Error::OsError)?;
+            match ready_rx.recv() {
+                Ok(Ok(())) => Ok(Self {
+                    commands: Some(command_tx),
+                    worker: Some(worker),
+                }),
+                Ok(Err(error)) => {
+                    let _ = worker.join();
+                    Err(error)
+                }
+                Err(_) => {
+                    let _ = worker.join();
+                    Err(unavailable_error())
+                }
+            }
+        }
+
+        /// 在工作线程注册全局快捷键并同步等待结果
+        ///
+        /// @param hotkey 待注册的快捷键
+        /// @return 注册成功时返回 `Ok(())`
+        /// @throws global_hotkey::Error 快捷键冲突、平台失败或工作线程不可用时返回
+        pub(super) fn register(&self, hotkey: HotKey) -> Result<(), global_hotkey::Error> {
+            self.send(|reply| HotkeyCommand::Register(hotkey, reply))
+        }
+
+        /// 在工作线程注销全局快捷键并同步等待结果
+        ///
+        /// @param hotkey 待注销的快捷键
+        /// @return 注销成功时返回 `Ok(())`
+        /// @throws global_hotkey::Error 平台取消失败或工作线程不可用时返回
+        pub(super) fn unregister(&self, hotkey: HotKey) -> Result<(), global_hotkey::Error> {
+            self.send(|reply| HotkeyCommand::Unregister(hotkey, reply))
+        }
+
+        /// 向工作线程发送命令并等待同步回复
+        ///
+        /// @param build 根据回复通道构造命令的闭包
+        /// @return 工作线程返回的操作结果
+        /// @throws global_hotkey::Error 命令通道断开或回复失败时返回
+        fn send<F>(&self, build: F) -> Result<(), global_hotkey::Error>
+        where
+            F: FnOnce(SyncSender<Result<(), global_hotkey::Error>>) -> HotkeyCommand,
+        {
+            let Some(commands) = self.commands.as_ref() else {
+                return Err(unavailable_error());
+            };
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            commands
+                .send(build(reply_tx))
+                .map_err(|_| unavailable_error())?;
+            reply_rx.recv().map_err(|_| unavailable_error())?
+        }
+    }
+
+    impl Drop for WindowsHotkeyManager {
+        /// 断开命令通道并等待工作线程销毁窗口句柄
+        fn drop(&mut self) {
+            self.commands.take();
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    /// 构造工作线程不可用的平台错误
+    ///
+    /// @return 映射为快捷键后端不可用的底层系统错误
+    fn unavailable_error() -> global_hotkey::Error {
+        global_hotkey::Error::OsError(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "全局快捷键工作线程不可用",
+        ))
+    }
+}
+
 /// 基于 `global-hotkey` 的系统全局快捷键端口
 ///
 /// 该适配器持有注册管理器和当前快捷键，确保管理器在桌面消息循环存活期间不被释放
@@ -15,7 +177,7 @@ use global_hotkey::{
 /// @author LumaClip Contributors
 /// @since 2026-12-23
 pub struct NativeGlobalHotkey {
-    manager: Option<GlobalHotKeyManager>,
+    manager: Option<HotkeyManager>,
     registered: Option<HotKey>,
     unavailable_reason: Option<String>,
 }
@@ -66,7 +228,7 @@ impl NativeGlobalHotkey {
             return Self::unavailable("当前 Wayland 会话未提供 X11 全局快捷键后端");
         }
 
-        match GlobalHotKeyManager::new() {
+        match HotkeyManager::new() {
             Ok(manager) => Self {
                 manager: Some(manager),
                 registered: None,
