@@ -11,7 +11,9 @@
 //! @since 2026-12-29
 
 use clipboard_domain::fixtures::generate_records;
-use clipboard_domain::{ClipKind, ClipRecord, SearchPage, SearchQuery, SensitiveState, UiEvent};
+use clipboard_domain::{
+    ClipKind, ClipRecord, PinnedFilter, SearchPage, SearchQuery, SensitiveState, UiEvent,
+};
 use lumaclip_application::capture_actor::{
     CaptureStorageActor, CaptureStorageActorSubmitError, CaptureStorageCommand, CaptureStorageCore,
     CaptureStorageInput, CaptureStorageOutput, CAPTURE_STORAGE_ACTOR_CAPTURE_QUEUE_BYTES,
@@ -23,6 +25,7 @@ use lumaclip_application::clipboard_worker::{
 };
 use lumaclip_application::fakes::{FakeClipboard, FakeForeground, FakeHistory};
 use lumaclip_application::history::{HistoryClock, PersistentHistory};
+use lumaclip_application::update::UpdateState;
 use lumaclip_application::{
     CaptureOutcome, ClipboardObservation, ClipboardObservationPoll, ClipboardObservationPollError,
     ClipboardObservationPort, DeletedHistorySnapshot, HistoryPort, PlatformCapabilities, PortError,
@@ -1008,7 +1011,8 @@ fn capture_actor_output_queue_capacity_64_applies_backpressure() {
         text: "noop".to_owned(),
         offset: 0,
         limit: 20,
-        include_pinned: true,
+        kind: None,
+        pinned_filter: PinnedFilter::All,
     };
     for request_id in 1..=66 {
         actor
@@ -1454,8 +1458,8 @@ fn wait_for_host_condition<F>(
 fn inspect_host_events(events: Vec<UiEvent>, added_ids: &mut Vec<i64>) {
     for event in events {
         match event {
-            UiEvent::Error { code, message } => {
-                panic!("持续背压链路产生错误 {code}: {message}");
+            UiEvent::Error { code } => {
+                panic!("持续背压链路产生错误 {code}");
             }
             UiEvent::ClipboardAdded(record) => {
                 let expected_batch = added_ids.len() + 1;
@@ -1606,6 +1610,10 @@ fn run_sustained_backpressure_worker(history_base: &Path, batch_count: usize) {
         library_visible: false,
         capture_paused: false,
         auto_paste_enabled: true,
+        auto_check_updates: false,
+        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        update_state: UpdateState::Idle,
+        update_in_place_supported: false,
         capabilities: PlatformCapabilities::available(),
         ui: UiState::default(),
         library: LibraryState::default(),

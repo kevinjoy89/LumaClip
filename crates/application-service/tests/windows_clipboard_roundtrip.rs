@@ -12,7 +12,9 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use clipboard_domain::{PasteMode, SearchQuery, SensitiveState, UiCommand, UiEvent};
+use clipboard_domain::{
+    ErrorCode, PasteMode, PinnedFilter, SearchQuery, SensitiveState, UiCommand, UiEvent,
+};
 use lumaclip_application::fakes::{FakeAutoPaste, FakeForeground};
 use lumaclip_application::history::PersistentHistory;
 use lumaclip_application::windows::native::WindowsCommandClipboard;
@@ -341,7 +343,8 @@ fn marker_search_query(marker_token: &str) -> SearchQuery {
         text: marker_token.to_owned(),
         offset: 0,
         limit: 10,
-        include_pinned: true,
+        kind: None,
+        pinned_filter: PinnedFilter::All,
     }
 }
 
@@ -389,7 +392,7 @@ fn select_record_with_retry(service: &mut ApplicationService, id: i64) -> Vec<Ui
             return events;
         }
         let retryable = events.iter().any(|event| {
-            matches!(event, UiEvent::Error { code, .. } if code == "clipboard_write_failed")
+            matches!(event, UiEvent::Error { code } if *code == ErrorCode::ClipboardWriteFailed)
         });
         if !retryable || attempt + 1 == PRODUCTION_RETRY_ATTEMPTS {
             return events;

@@ -14,6 +14,7 @@ use lumaclip_application::capture_actor::{CaptureStorageActor, CaptureStorageCor
 use lumaclip_application::clipboard_worker::{ClipboardIoWorker, ClipboardPauseGate};
 use lumaclip_application::fakes::{FakeClipboard, FakeForeground};
 use lumaclip_application::history::{HistoryClock, PersistentHistory};
+use lumaclip_application::update::UpdateState;
 use lumaclip_application::{
     ClipboardObservation, ClipboardObservationPort, PlatformCapabilities, PortError,
     ThumbnailCache, ThumbnailPort, ThumbnailRecoveryCapacity, MAX_CLIPBOARD_OBJECT_BYTES,
@@ -574,6 +575,9 @@ fn event_summary(events: &[UiEvent]) -> Vec<String> {
             UiEvent::SourceAppIgnoreChanged { process_name, .. } => {
                 format!("SourceAppIgnoreChanged(process={process_name})")
             }
+            UiEvent::IgnoredSourceAppsChanged { apps } => {
+                format!("IgnoredSourceAppsChanged(count={})", apps.len())
+            }
         })
         .collect()
 }
@@ -583,11 +587,11 @@ fn event_summary(events: &[UiEvent]) -> Vec<String> {
 /// @param events 宿主产生的事件列表
 /// @throws 存在错误事件时 panic
 fn assert_no_ui_error(events: &[UiEvent]) {
-    if let Some(UiEvent::Error { code, message }) = events
+    if let Some(UiEvent::Error { code }) = events
         .iter()
         .find(|event| matches!(event, UiEvent::Error { .. }))
     {
-        panic!("异步宿主产生错误 {code}: {message}");
+        panic!("异步宿主产生错误 {code}");
     }
 }
 
@@ -658,6 +662,10 @@ fn start_benchmark_host(
         library_visible: false,
         capture_paused: false,
         auto_paste_enabled: true,
+        auto_check_updates: false,
+        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+        update_state: UpdateState::Idle,
+        update_in_place_supported: false,
         capabilities: PlatformCapabilities::available(),
         ui: UiState::default(),
         library: LibraryState::default(),

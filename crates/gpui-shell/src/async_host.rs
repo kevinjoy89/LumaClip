@@ -13,7 +13,7 @@ use crate::{
     ColorScheme, FocusTarget, KeyInput, LibraryActionTarget, LibraryState, Locale, PickerAction,
     PointerInput, ShellInput, ShellView, ThemeMode, TrayCommand, UiState, SETTINGS_ACTIONS,
 };
-use clipboard_domain::{PasteMode, SearchPage, SearchQuery, UiEvent};
+use clipboard_domain::{ErrorCode, PasteMode, PinnedFilter, SearchPage, SearchQuery, UiEvent};
 use lumaclip_application::capture_actor::{
     CaptureClipboardCommand, CaptureEffectCompletion, CaptureEffectRequest, CaptureStorageActor,
     CaptureStorageActorSubmitError, CaptureStorageCommand, CaptureStorageInput,
@@ -28,9 +28,8 @@ use lumaclip_application::effect_worker::{
     PasteEffectRequest, PasteEffectResult, PasteEffectWorker,
 };
 use lumaclip_application::history_core::{CommittedBatch, ThumbnailKeyUpdate};
-use lumaclip_application::settings::{
-    AppSettings, SettingsStore, SETTINGS_WRITE_FAILED_ERROR_CODE, SETTINGS_WRITE_FAILED_MESSAGE,
-};
+use lumaclip_application::settings::{AppSettings, SettingsStore};
+use lumaclip_application::update::{UpdateErrorCode, UpdatePort, UpdateService, UpdateState};
 use lumaclip_application::{
     CapabilitiesPort, CapabilityStatus, ClipboardRepresentations, ForegroundRestoreDriver,
     ForegroundRestoreProgress, ForegroundWindowPort, GlobalHotkeyPort, PlatformCapabilities,
@@ -61,12 +60,6 @@ const ASYNC_HOST_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 /// @author LumaClip Contributors
 /// @since 2026-12-28
 const ASYNC_HOST_ERROR_AUTO_PASTE_UNAVAILABLE: &str = "auto_paste_unavailable";
-
-/// 捕获当前前台窗口失败时使用的稳定错误代码
-///
-/// @author LumaClip Contributors
-/// @since 2026-12-28
-const ASYNC_HOST_ERROR_FOREGROUND_CAPTURE_FAILED: &str = "foreground_capture_failed";
 
 /// 已应用到界面投影的一页搜索结果
 ///
@@ -223,6 +216,10 @@ impl ShellProjection {
             library_visible: false,
             capture_paused: false,
             auto_paste_enabled: settings.auto_paste_enabled,
+            auto_check_updates: settings.auto_check_updates,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            update_state: UpdateState::Idle,
+            update_in_place_supported: false,
             capabilities,
             ui,
             library: LibraryState::default(),
@@ -611,7 +608,7 @@ impl ShellProjection {
                 UiEvent::PasteFailed { .. } => {
                     outcome.host_wake_required = true;
                 }
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed" => {
+                UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed => {
                     outcome.host_wake_required = true;
                 }
                 UiEvent::ClipboardAdded(_)
@@ -720,7 +717,7 @@ impl ShellProjection {
             matches!(event, UiEvent::PasteFailed { id: failed_id, .. } if *failed_id == id)
                 || matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                    UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed
                 )
         });
         // 只有当前仍挂起的选择请求才能关闭界面，避免取消后迟到的收尾结果关闭新打开的窗口
@@ -810,7 +807,12 @@ impl ShellProjection {
             .library
             .apply_event(&UiEvent::SearchPage(page.clone()));
         self.view.quick_picker_empty = self.view.ui.picker.results.is_empty();
-        if self.view.ui.picker.search_text.is_empty() && page.total as usize <= page.items.len() {
+        let unfiltered = if self.view.library_visible {
+            self.view.library.search_text.is_empty() && !self.view.library.has_active_filters()
+        } else {
+            self.view.ui.picker.search_text.is_empty()
+        };
+        if unfiltered && page.total as usize <= page.items.len() {
             let live_ids = page
                 .items
                 .iter()
@@ -951,7 +953,7 @@ impl ShellProjection {
             matches!(event, UiEvent::PasteFailed { id, .. } if *id == selected_id)
                 || matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                    UiEvent::Error { code } if *code == ErrorCode::ForegroundRestoreFailed
                 )
         });
         let picker_locked = self.view.ui.picker.is_locked();
@@ -1119,6 +1121,99 @@ struct PendingForegroundRestore {
     driver: Option<ForegroundRestoreDriver>,
 }
 
+/// 发送给后台在线更新线程的命令
+enum UpdateWorkerCommand {
+    /// 匿名只读检查最新 Release
+    Check,
+    /// 在用户显式确认后下载、校验并应用更新
+    DownloadAndApply,
+    /// 请求工作线程结束循环
+    Shutdown,
+}
+
+/// 后台在线更新线程回传给宿主线程的状态快照
+struct UpdateWorkerSnapshot {
+    /// 当前更新状态
+    state: UpdateState,
+    /// 当前运行环境是否支持原地替换
+    in_place_supported: bool,
+    /// 仅在 `apply_and_relaunch` 成功启动脱离脚本后才为 `true`，避免失败前提前退出
+    ready_to_exit: bool,
+}
+
+/// 运行在独立后台线程上的在线更新工作器
+struct UpdateWorker {
+    cmd_tx: mpsc::Sender<UpdateWorkerCommand>,
+    state_rx: mpsc::Receiver<UpdateWorkerSnapshot>,
+    in_place_supported: bool,
+}
+
+impl UpdateWorker {
+    fn spawn<U>(current_version: String, port: U) -> Option<Self>
+    where
+        U: UpdatePort + 'static,
+    {
+        let service = UpdateService::current_platform(current_version, port);
+        let in_place_supported = service.supports_in_place_update();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (state_tx, state_rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("lumaclip-update-worker".into())
+            .spawn(move || {
+                let mut service = service;
+                while let Ok(command) = cmd_rx.recv() {
+                    match command {
+                        UpdateWorkerCommand::Check => {
+                            service.check_for_updates_with(|state| {
+                                let _ = state_tx.send(UpdateWorkerSnapshot {
+                                    state: state.clone(),
+                                    in_place_supported,
+                                    ready_to_exit: false,
+                                });
+                            });
+                        }
+                        UpdateWorkerCommand::DownloadAndApply => {
+                            service.download_and_apply_with(|state| {
+                                let _ = state_tx.send(UpdateWorkerSnapshot {
+                                    state: state.clone(),
+                                    in_place_supported,
+                                    ready_to_exit: false,
+                                });
+                            });
+                            if matches!(service.state(), UpdateState::Applying { .. }) {
+                                let _ = state_tx.send(UpdateWorkerSnapshot {
+                                    state: service.state().clone(),
+                                    in_place_supported,
+                                    ready_to_exit: true,
+                                });
+                            }
+                        }
+                        UpdateWorkerCommand::Shutdown => break,
+                    }
+                }
+            });
+        spawned.ok().map(|_handle| Self {
+            cmd_tx,
+            state_rx,
+            in_place_supported,
+        })
+    }
+
+    fn request_shutdown(&self) {
+        let _ = self.cmd_tx.send(UpdateWorkerCommand::Shutdown);
+    }
+}
+
+fn is_update_state_busy(state: &UpdateState) -> bool {
+    matches!(
+        state,
+        UpdateState::Checking
+            | UpdateState::Downloading { .. }
+            | UpdateState::Verifying { .. }
+            | UpdateState::Applying { .. }
+    )
+}
+
 /// 拥有后台 worker 与只读投影的异步常驻宿主
 ///
 /// 宿主线程只负责非阻塞消息转发、纯界面状态更新与必须留在主线程的前台窗口调用
@@ -1168,6 +1263,8 @@ pub struct AsyncResidentHost {
     pending_confirm_clear_request_id: Option<u64>,
     /// 已提交但尚未收到输出的清空全部确认请求标识
     pending_request_clear_all_id: Option<u64>,
+    /// 已提交但尚未收到输出的添加忽略来源应用请求标识
+    pending_add_ignored_source_app_request_id: Option<u64>,
     /// 是否已经请求关闭
     shutdown_requested: bool,
     /// 关闭开始时执行一次的可选外部通知
@@ -1186,6 +1283,8 @@ pub struct AsyncResidentHost {
     shared_events: Option<Arc<Mutex<Vec<UiEvent>>>>,
     /// 因 actor 捕获队列暂满而等待下一 tick 优先重试的单条剪贴板事件
     pending_clipboard_event: Option<Box<ClipboardWorkerEvent>>,
+    /// 在线更新后台工作器（`None` 表示禁用更新）
+    update_worker: Option<UpdateWorker>,
 }
 
 impl AsyncResidentHost {
@@ -1217,6 +1316,7 @@ impl AsyncResidentHost {
             reduced_motion: view.ui.motion.reduced,
             hotkey: (!view.ui.registered_hotkey.trim().is_empty())
                 .then(|| view.ui.registered_hotkey.trim().to_owned()),
+            auto_check_updates: view.auto_check_updates,
         };
         let registered_hotkey = settings.hotkey.clone();
         Self {
@@ -1241,6 +1341,7 @@ impl AsyncResidentHost {
             pending_foreground_restore: None,
             pending_confirm_clear_request_id: None,
             pending_request_clear_all_id: None,
+            pending_add_ignored_source_app_request_id: None,
             shutdown_requested: false,
             shutdown_hook: None,
             actor_output_closed_reported: false,
@@ -1250,6 +1351,127 @@ impl AsyncResidentHost {
             thumbnail_recovery_in_flight: false,
             shared_events: None,
             pending_clipboard_event: None,
+            update_worker: None,
+        }
+    }
+
+    /// 注入在线更新端口并启动后台工作线程（原生入口中替换为真实 GitHub Releases 适配器）
+    pub fn with_update_port<U>(mut self, port: U) -> Self
+    where
+        U: UpdatePort + 'static,
+    {
+        if let Some(previous) = self.update_worker.take() {
+            previous.request_shutdown();
+        }
+        let worker = UpdateWorker::spawn(self.projection.view.current_version.clone(), port);
+        self.projection.view.update_in_place_supported = worker
+            .as_ref()
+            .is_some_and(|handle| handle.in_place_supported);
+        self.projection.view.update_state = UpdateState::Idle;
+        self.update_worker = worker;
+        self.projection.touch();
+        self
+    }
+
+    /// 返回当前在线更新状态
+    pub fn update_state(&self) -> &UpdateState {
+        &self.projection.view.update_state
+    }
+
+    /// 仅当 `auto_check_updates` 为 `true` 时在启动阶段异步触发匿名只读更新检查
+    pub fn maybe_check_updates_on_startup(&mut self) {
+        if self.settings.auto_check_updates {
+            self.trigger_update_check();
+        }
+    }
+
+    /// 非阻塞触发一次更新检查
+    fn trigger_update_check(&mut self) {
+        if is_update_state_busy(&self.projection.view.update_state) {
+            return;
+        }
+        let Some(worker) = self.update_worker.as_ref() else {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Disabled,
+                release_url: None,
+            };
+            self.sync_update_status_text();
+            return;
+        };
+        if worker.cmd_tx.send(UpdateWorkerCommand::Check).is_ok() {
+            self.projection.view.update_state = UpdateState::Checking;
+            self.projection.view.update_in_place_supported = worker.in_place_supported;
+        } else {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Unknown,
+                release_url: None,
+            };
+        }
+        self.sync_update_status_text();
+    }
+
+    /// 非阻塞触发一次用户确认后的下载与更新
+    fn trigger_download_and_update(&mut self) {
+        if !matches!(self.projection.view.update_state, UpdateState::Available(_)) {
+            return;
+        }
+        let Some(worker) = self.update_worker.as_ref() else {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Disabled,
+                release_url: None,
+            };
+            self.sync_update_status_text();
+            return;
+        };
+        if worker
+            .cmd_tx
+            .send(UpdateWorkerCommand::DownloadAndApply)
+            .is_err()
+        {
+            self.projection.view.update_state = UpdateState::Failed {
+                code: UpdateErrorCode::Unknown,
+                release_url: None,
+            };
+            self.sync_update_status_text();
+        }
+    }
+
+    /// 根据当前更新状态更新本地化状态消息并标记投影变更
+    fn sync_update_status_text(&mut self) {
+        self.projection.view.ui.status_message = Some(
+            crate::Localizer::new(self.projection.view.ui.locale).update_status_text(
+                &self.projection.view.update_state,
+                self.projection.view.update_in_place_supported,
+            ),
+        );
+        self.projection.touch();
+    }
+
+    /// 非阻塞排空后台更新工作器发回的中间进度与终态快照
+    fn drain_update_worker_snapshots(&mut self, processed: &mut usize) {
+        let mut snapshots = Vec::new();
+        if let Some(worker) = self.update_worker.as_ref() {
+            while let Ok(snapshot) = worker.state_rx.try_recv() {
+                snapshots.push(snapshot);
+            }
+        }
+        let mut should_exit = false;
+        for snapshot in snapshots {
+            self.projection.view.update_state = snapshot.state;
+            self.projection.view.update_in_place_supported = snapshot.in_place_supported;
+            self.sync_update_status_text();
+            *processed += 1;
+            if snapshot.ready_to_exit {
+                should_exit = true;
+            }
+        }
+        if should_exit
+            && matches!(
+                self.projection.view.update_state,
+                UpdateState::Applying { .. }
+            )
+        {
+            self.begin_graceful_exit();
         }
     }
 
@@ -1558,6 +1780,34 @@ impl AsyncResidentHost {
                 Ok(())
             }
             TrayCommand::ConfigureHotkey { shortcut } => self.configure_hotkey(shortcut),
+            TrayCommand::BeginIgnoredSourceAppInput => {
+                self.projection.view.settings_visible = true;
+                self.projection.view.ui.begin_ignored_source_app_input();
+                Ok(())
+            }
+            TrayCommand::SetSourceAppIgnored {
+                process_name,
+                ignored,
+            } => {
+                let request_id = self.allocate_request_id();
+                if ignored {
+                    self.pending_add_ignored_source_app_request_id = Some(request_id);
+                }
+                if let Err(error) = self.submit_command_with_id(
+                    request_id,
+                    CaptureStorageCommand::SetSourceAppIgnored {
+                        process_name,
+                        ignored,
+                    },
+                ) {
+                    if ignored && self.pending_add_ignored_source_app_request_id == Some(request_id)
+                    {
+                        self.pending_add_ignored_source_app_request_id = None;
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            }
             TrayCommand::ClearHistory => {
                 self.submit_command(CaptureStorageCommand::ClearHistory)?;
                 Ok(())
@@ -1588,17 +1838,24 @@ impl AsyncResidentHost {
                 self.submit_command(CaptureStorageCommand::CancelClearAll)?;
                 Ok(())
             }
+            TrayCommand::CheckForUpdates => {
+                let open_result = self.request_open_settings();
+                self.trigger_update_check();
+                open_result?;
+                Ok(())
+            }
+            TrayCommand::DownloadAndUpdate => {
+                self.trigger_download_and_update();
+                Ok(())
+            }
+            TrayCommand::SetAutoCheckUpdates { enabled } => {
+                self.settings.auto_check_updates = enabled;
+                self.projection.view.auto_check_updates = enabled;
+                self.persist_settings();
+                Ok(())
+            }
             TrayCommand::Quit => {
-                let _ = self.cancel_clear_all_confirmation();
-                if self.projection.view.ui.picker.delete_undo_available {
-                    self.record_ui_event(UiEvent::DeleteUndoUnavailable);
-                }
-                self.projection.view.running = false;
-                self.projection.view.quick_picker_visible = false;
-                self.projection.view.settings_visible = false;
-                self.projection.view.library_visible = false;
-                self.projection.view.ui.set_picker_locked(false);
-                self.request_shutdown();
+                self.begin_graceful_exit();
                 Ok(())
             }
         };
@@ -1741,6 +1998,7 @@ impl AsyncResidentHost {
     pub fn dispatch_pending(&mut self) -> usize {
         let mut processed = 0usize;
         self.drain_shared_events();
+        self.drain_update_worker_snapshots(&mut processed);
         loop {
             let before = processed;
             self.drain_clipboard_worker_events(&mut processed);
@@ -1864,6 +2122,20 @@ impl AsyncResidentHost {
         processed > 0
     }
 
+    /// 清理瞬态会话状态并请求后台 actor 与 worker 优雅退出
+    fn begin_graceful_exit(&mut self) {
+        let _ = self.cancel_clear_all_confirmation();
+        if self.projection.view.ui.picker.delete_undo_available {
+            self.record_ui_event(UiEvent::DeleteUndoUnavailable);
+        }
+        self.projection.view.running = false;
+        self.projection.view.quick_picker_visible = false;
+        self.projection.view.settings_visible = false;
+        self.projection.view.library_visible = false;
+        self.projection.view.ui.set_picker_locked(false);
+        self.request_shutdown();
+    }
+
     /// 请求后台 actor 与 worker 进入关闭流程
     ///
     /// 该入口不等待线程退出，完整回收由后续监督线程负责
@@ -1881,6 +2153,7 @@ impl AsyncResidentHost {
         self.pending_clipboard_event = None;
         self.pending_confirm_clear_request_id = None;
         self.pending_request_clear_all_id = None;
+        self.pending_add_ignored_source_app_request_id = None;
         self.cancel_pending_foreground_restore();
         if let Some(actor) = self.actor.as_ref() {
             let _ = actor.request_shutdown();
@@ -1890,6 +2163,9 @@ impl AsyncResidentHost {
         }
         if let Some(worker) = &self.effect_worker {
             let _ = worker.request_shutdown();
+        }
+        if let Some(worker) = &self.update_worker {
+            worker.request_shutdown();
         }
     }
 
@@ -1935,6 +2211,10 @@ impl AsyncResidentHost {
             self.projection.view.ui.hotkey_draft = text;
             return Ok(());
         }
+        if self.projection.view.ui.ignored_source_app_input_active {
+            self.projection.view.ui.ignored_source_app_draft = text;
+            return Ok(());
+        }
         self.projection.view.ui.set_search_text(text.clone());
         self.projection.view.library.set_search_text(text.clone());
         let limit = if self.projection.view.library_visible {
@@ -1953,6 +2233,10 @@ impl AsyncResidentHost {
     fn handle_escape_input(&mut self) -> Result<(), PortError> {
         if self.projection.view.ui.hotkey_input_active {
             self.projection.view.ui.cancel_hotkey_input();
+            return Ok(());
+        }
+        if self.projection.view.ui.ignored_source_app_input_active {
+            self.projection.view.ui.cancel_ignored_source_app_input();
             return Ok(());
         }
         if self.projection.view.settings_visible {
@@ -2041,6 +2325,22 @@ impl AsyncResidentHost {
                 KeyInput::Enter => {
                     let shortcut = self.projection.view.ui.hotkey_draft.clone();
                     self.dispatch_tray(TrayCommand::ConfigureHotkey { shortcut })
+                }
+                _ => Ok(()),
+            };
+        }
+        if self.projection.view.ui.ignored_source_app_input_active {
+            return match key {
+                KeyInput::Escape => {
+                    self.projection.view.ui.cancel_ignored_source_app_input();
+                    Ok(())
+                }
+                KeyInput::Enter => {
+                    let process_name = self.projection.view.ui.ignored_source_app_draft.clone();
+                    self.dispatch_tray(TrayCommand::SetSourceAppIgnored {
+                        process_name,
+                        ignored: true,
+                    })
                 }
                 _ => Ok(()),
             };
@@ -2305,6 +2605,27 @@ impl AsyncResidentHost {
                         ignored: true,
                     });
                 }
+                PointerInput::SetLibraryKindFilter(kind) => {
+                    self.projection.view.library.set_kind_filter(kind);
+                    let text = self.projection.view.library.search_text.clone();
+                    self.queue_search_replace(text, u32::MAX);
+                    self.projection.touch();
+                    return Ok(());
+                }
+                PointerInput::SetLibraryPinnedFilter(filter) => {
+                    self.projection.view.library.set_pinned_filter(filter);
+                    let text = self.projection.view.library.search_text.clone();
+                    self.queue_search_replace(text, u32::MAX);
+                    self.projection.touch();
+                    return Ok(());
+                }
+                PointerInput::ResetLibraryFilters => {
+                    self.projection.view.library.reset_filters();
+                    self.projection.view.ui.set_search_text(String::new());
+                    self.queue_search_replace(String::new(), u32::MAX);
+                    self.projection.touch();
+                    return Ok(());
+                }
                 PointerInput::CloseClicked => return self.request_close_library(),
                 PointerInput::ToggleLock => return Ok(()),
                 _ => {}
@@ -2410,8 +2731,7 @@ impl AsyncResidentHost {
         let shortcut = shortcut.trim();
         if self.hotkey.is_none() {
             self.record_ui_event(UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前进程未接入系统全局快捷键后端".into(),
+                code: ErrorCode::HotkeyUnavailable,
             });
             self.sync_registered_hotkey_projection();
             self.refresh_capabilities();
@@ -2419,8 +2739,7 @@ impl AsyncResidentHost {
         }
         if shortcut.is_empty() {
             self.record_ui_event(UiEvent::Error {
-                code: "hotkey_invalid".into(),
-                message: "全局快捷键不能为空".into(),
+                code: ErrorCode::HotkeyInvalid,
             });
             self.sync_registered_hotkey_projection();
             self.refresh_capabilities();
@@ -2476,8 +2795,7 @@ impl AsyncResidentHost {
         match outcome {
             HotkeyOutcome::UnregisterFailed(error) => {
                 self.record_ui_event(UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 });
             }
             HotkeyOutcome::Registered => {
@@ -2489,8 +2807,7 @@ impl AsyncResidentHost {
             HotkeyOutcome::RegisterFailed { error, restored } => {
                 self.registered_hotkey = if restored { previous } else { None };
                 self.record_ui_event(UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 });
             }
         }
@@ -2530,8 +2847,7 @@ impl AsyncResidentHost {
         };
         if store.save(&self.settings).is_err() {
             self.record_ui_event(UiEvent::Error {
-                code: SETTINGS_WRITE_FAILED_ERROR_CODE.into(),
-                message: SETTINGS_WRITE_FAILED_MESSAGE.into(),
+                code: ErrorCode::SettingsWriteFailed,
             });
             false
         } else {
@@ -2585,10 +2901,9 @@ impl AsyncResidentHost {
 
     /// 在打开表面前捕获当前前台窗口
     fn capture_foreground_before_open(&mut self) {
-        if let Err(error) = self.foreground.capture_current() {
+        if let Err(_error) = self.foreground.capture_current() {
             self.record_ui_event(UiEvent::Error {
-                code: ASYNC_HOST_ERROR_FOREGROUND_CAPTURE_FAILED.into(),
-                message: error.message,
+                code: ErrorCode::ForegroundCaptureFailed,
             });
         }
     }
@@ -2763,8 +3078,7 @@ impl AsyncResidentHost {
     /// @param error 需要展示的稳定错误
     fn report_error(&mut self, error: PortError) {
         self.record_ui_event(UiEvent::Error {
-            code: error.code,
-            message: error.message,
+            code: ErrorCode::from_code(&error.code),
         });
     }
 
@@ -2778,13 +3092,22 @@ impl AsyncResidentHost {
         }
         let query_id = self.allocate_query_id();
         self.projection.set_active_query_id(query_id);
+        let (kind, pinned_filter) = if self.projection.view.library_visible {
+            (
+                self.projection.view.library.kind_filter,
+                self.projection.view.library.pinned_filter,
+            )
+        } else {
+            (None, PinnedFilter::All)
+        };
         self.pending_search = Some(SearchSpec {
             query_id,
             query: SearchQuery {
                 text,
                 offset: 0,
                 limit,
-                include_pinned: true,
+                kind,
+                pinned_filter,
             },
             mode: SearchExecutionMode::Replace,
         });
@@ -2811,7 +3134,8 @@ impl AsyncResidentHost {
                 text: self.projection.view.ui.picker.search_text.clone(),
                 offset,
                 limit: 100,
-                include_pinned: true,
+                kind: None,
+                pinned_filter: PinnedFilter::All,
             },
             mode: SearchExecutionMode::Append,
         });
@@ -3157,9 +3481,15 @@ impl AsyncResidentHost {
                 revision,
                 paused,
                 auto_paste_enabled,
+                ignored_source_apps,
             } => {
                 self.projection.view.capture_paused = paused;
                 self.projection.view.auto_paste_enabled = auto_paste_enabled;
+                self.projection
+                    .view
+                    .ui
+                    .set_ignored_source_apps(ignored_source_apps);
+                self.projection.touch();
                 self.pause_gate.set_paused(paused);
                 self.sync_actor_revision(revision);
                 if self
@@ -3191,6 +3521,12 @@ impl AsyncResidentHost {
                         self.projection.view.library.clear_all_confirmation_pending = false;
                     }
                     self.pending_confirm_clear_request_id = None;
+                }
+                if self.pending_add_ignored_source_app_request_id == Some(request_id) {
+                    if !has_error {
+                        self.projection.view.ui.finish_ignored_source_app_input();
+                    }
+                    self.pending_add_ignored_source_app_request_id = None;
                 }
                 let revision_advanced = self.projection.advance_history_revision(revision);
                 if revision_advanced {
@@ -3237,6 +3573,11 @@ impl AsyncResidentHost {
                 }
                 if request_id.is_some() && self.pending_confirm_clear_request_id == request_id {
                     self.pending_confirm_clear_request_id = None;
+                }
+                if request_id.is_some()
+                    && self.pending_add_ignored_source_app_request_id == request_id
+                {
+                    self.pending_add_ignored_source_app_request_id = None;
                 }
                 self.report_error(error);
                 self.sync_actor_revision(revision);
@@ -3335,14 +3676,14 @@ impl AsyncResidentHost {
             .events
             .iter()
             .filter_map(|event| match event {
-                UiEvent::Error { code, .. } => Some(code.clone()),
+                UiEvent::Error { code } => Some(*code),
                 _ => None,
             })
             .collect::<HashSet<_>>();
         let thumbnail_errors = batch
             .thumbnail_errors
             .iter()
-            .filter(|error| !committed_error_codes.contains(&error.code))
+            .filter(|error| !committed_error_codes.contains(&ErrorCode::from_code(&error.code)))
             .cloned()
             .collect::<Vec<_>>();
         self.ui_events.extend(batch.events.iter().cloned());
@@ -3359,6 +3700,13 @@ impl AsyncResidentHost {
                 self.projection.view.library.clear_all_confirmation_pending = false;
             }
             self.pending_confirm_clear_request_id = None;
+        }
+        if request_id.is_some() && self.pending_add_ignored_source_app_request_id == request_id {
+            if !has_error {
+                self.projection.view.ui.finish_ignored_source_app_input();
+                self.projection.touch();
+            }
+            self.pending_add_ignored_source_app_request_id = None;
         }
         if outcome.search_refresh_required {
             self.latest_detail_request = None;
@@ -3457,12 +3805,10 @@ impl AsyncResidentHost {
     /// 平台能力明确不可用时直接投影脱敏错误并唤醒宿主，与同步关闭路径保持一致
     fn start_close_picker_restore(&mut self) {
         if let Some(capabilities) = self.capabilities.as_ref() {
-            if let CapabilityStatus::Unavailable { reason } =
-                capabilities.snapshot().foreground_window
+            if let CapabilityStatus::Unavailable { .. } = capabilities.snapshot().foreground_window
             {
                 self.record_ui_event(UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: reason,
+                    code: ErrorCode::ForegroundRestoreFailed,
                 });
                 return;
             }
@@ -3558,10 +3904,9 @@ impl AsyncResidentHost {
                 self.submit_foreground_restore_completion(request_id, generation, result);
             }
             PendingForegroundRestoreKind::ClosePicker => {
-                if let Err(error) = result {
+                if let Err(_error) = result {
                     self.record_ui_event(UiEvent::Error {
-                        code: "foreground_restore_failed".into(),
-                        message: error.message,
+                        code: ErrorCode::ForegroundRestoreFailed,
                     });
                 }
             }
@@ -3724,6 +4069,10 @@ mod tests {
             library_visible: false,
             capture_paused: false,
             auto_paste_enabled: true,
+            auto_check_updates: false,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            update_state: UpdateState::Idle,
+            update_in_place_supported: false,
             capabilities: PlatformCapabilities::available(),
             ui: UiState::default(),
             library: crate::LibraryState::default(),
@@ -3764,7 +4113,8 @@ mod tests {
             text: String::new(),
             offset: 0,
             limit,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         }
     }
 
@@ -4602,7 +4952,7 @@ mod tests {
             2,
             &[UiEvent::PasteFailed {
                 id: 2,
-                reason: ASYNC_HOST_ERROR_AUTO_PASTE_UNAVAILABLE.into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteUnavailable,
             }],
         );
         assert!(outcome.search_refresh_required);
@@ -4625,7 +4975,7 @@ mod tests {
             3,
             &[UiEvent::PasteFailed {
                 id: 3,
-                reason: "auto_paste_failed".into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
             }],
         );
         assert!(!outcome.search_refresh_required);
@@ -5263,8 +5613,8 @@ mod tests {
         assert!(!events.iter().any(|event| {
             matches!(
                 event,
-                UiEvent::Error { code, .. }
-                    if code == CAPTURE_STORAGE_ACTOR_ERROR_CAPTURE_QUEUE_FULL
+                UiEvent::Error { code }
+                    if *code == ErrorCode::CaptureActorCaptureQueueFull
             )
         }));
         let delivered = events
@@ -5450,8 +5800,7 @@ mod tests {
         assert_eq!(
             fixture.host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "原前台应用恢复失败".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             }]
         );
         assert!(fixture.host.take_host_wake_request());
@@ -5467,7 +5816,8 @@ mod tests {
         capabilities.set_status(
             "foreground_window",
             CapabilityStatus::Unavailable {
-                reason: "未授予前台恢复权限".into(),
+                reason:
+                    lumaclip_application::CapabilityUnavailableReason::ForegroundRestoreUnavailable,
             },
         );
         let TestHost {
@@ -5494,8 +5844,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "未授予前台恢复权限".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             }]
         );
         assert!(host.take_host_wake_request());
@@ -5620,8 +5969,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: SETTINGS_WRITE_FAILED_ERROR_CODE.into(),
-                message: SETTINGS_WRITE_FAILED_MESSAGE.into(),
+                code: ErrorCode::SettingsWriteFailed,
             }]
         );
         assert!(host
@@ -5629,7 +5977,7 @@ mod tests {
             .ui
             .status_message
             .as_deref()
-            .is_some_and(|message| message.contains(SETTINGS_WRITE_FAILED_ERROR_CODE)));
+            .is_some_and(|message| message.contains(ErrorCode::SettingsWriteFailed.as_str())));
     }
 
     /// 验证更换快捷键会注销旧值、注册新值并同步投影与设置文件
@@ -5725,8 +6073,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_conflict".into(),
-                message: "快捷键已被占用".into(),
+                code: ErrorCode::HotkeyConflict,
             }]
         );
     }
@@ -5784,8 +6131,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_conflict".into(),
-                message: "快捷键已被占用".into(),
+                code: ErrorCode::HotkeyConflict,
             }]
         );
 
@@ -5837,8 +6183,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: SETTINGS_WRITE_FAILED_ERROR_CODE.into(),
-                message: SETTINGS_WRITE_FAILED_MESSAGE.into(),
+                code: ErrorCode::SettingsWriteFailed,
             }]
         );
         let status = host
@@ -5847,7 +6192,7 @@ mod tests {
             .status_message
             .as_deref()
             .expect("写入失败应保留状态提示");
-        assert!(status.contains(SETTINGS_WRITE_FAILED_ERROR_CODE));
+        assert!(status.contains(ErrorCode::SettingsWriteFailed.as_str()));
         assert!(!status.contains("全局快捷键已更新"));
     }
 
@@ -5884,8 +6229,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_invalid".into(),
-                message: "全局快捷键不能为空".into(),
+                code: ErrorCode::HotkeyInvalid,
             }]
         );
     }
@@ -5947,26 +6291,28 @@ mod tests {
             .with_capabilities(capabilities.clone());
 
         let auto_paste_unavailable = CapabilityStatus::Unavailable {
-            reason: "自动粘贴不可用".into(),
+            reason:
+                lumaclip_application::CapabilityUnavailableReason::AutoPastePermissionUnavailable,
         };
-        capabilities.set_status("auto_paste", auto_paste_unavailable.clone());
+        capabilities.set_status("auto_paste", auto_paste_unavailable);
         host.request_open_quick_picker()
             .expect("打开快速选择器应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
         assert_eq!(host.view().capabilities.auto_paste, auto_paste_unavailable);
 
         let clipboard_unavailable = CapabilityStatus::Unavailable {
-            reason: "剪切板不可用".into(),
+            reason:
+                lumaclip_application::CapabilityUnavailableReason::ClipboardPermissionUnavailable,
         };
-        capabilities.set_status("clipboard", clipboard_unavailable.clone());
+        capabilities.set_status("clipboard", clipboard_unavailable);
         host.request_open_library().expect("打开 Library 应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
         assert_eq!(host.view().capabilities.clipboard, clipboard_unavailable);
 
         let foreground_unavailable = CapabilityStatus::Unavailable {
-            reason: "前台恢复不可用".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::ForegroundRestoreUnavailable,
         };
-        capabilities.set_status("foreground_window", foreground_unavailable.clone());
+        capabilities.set_status("foreground_window", foreground_unavailable);
         host.dispatch_tray(TrayCommand::OpenSettings)
             .expect("打开设置应成功");
         assert_eq!(host.view().capabilities, capabilities.snapshot());
@@ -5976,9 +6322,9 @@ mod tests {
         );
 
         let hotkey_unavailable = CapabilityStatus::Unavailable {
-            reason: "全局快捷键不可用".into(),
+            reason: lumaclip_application::CapabilityUnavailableReason::HotkeyUnavailable,
         };
-        capabilities.set_status("global_hotkey", hotkey_unavailable.clone());
+        capabilities.set_status("global_hotkey", hotkey_unavailable);
         host.dispatch_tray(TrayCommand::ConfigureHotkey {
             shortcut: "Ctrl+Alt+K".into(),
         })
@@ -6001,8 +6347,7 @@ mod tests {
         );
         let revision = host.projection_revision();
         let event = UiEvent::Error {
-            code: "settings_read_failed".into(),
-            message: "设置文件无法读取".into(),
+            code: ErrorCode::SettingsReadFailed,
         };
 
         host.apply_service_event(event.clone());
@@ -6030,6 +6375,7 @@ mod tests {
             locale: SettingsLocale::EnUs,
             reduced_motion: true,
             hotkey: Some("Ctrl+Alt+L".into()),
+            auto_check_updates: true,
         };
         let capabilities = PlatformCapabilities::available();
 
@@ -6052,8 +6398,7 @@ mod tests {
     #[test]
     fn shared_startup_events_drain_into_projection_and_ui_events() {
         let queue = Arc::new(Mutex::new(vec![UiEvent::Error {
-            code: "history_read_failed".into(),
-            message: "历史文件无法读取".into(),
+            code: ErrorCode::HistoryReadFailed,
         }]));
         let TestHost { mut host, .. } = spawn_test_host(
             Vec::new(),
@@ -6069,8 +6414,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "history_read_failed".into(),
-                message: "历史文件无法读取".into(),
+                code: ErrorCode::HistoryReadFailed,
             }]
         );
         assert!(host.take_ui_events().is_empty());
@@ -6098,8 +6442,7 @@ mod tests {
                 .lock()
                 .expect("共享事件队列锁不应失败")
                 .push(UiEvent::Error {
-                    code: "history_read_failed".into(),
-                    message: "历史文件无法读取".into(),
+                    code: ErrorCode::HistoryReadFailed,
                 });
             Ok(CaptureStorageCore::new(FakeHistory::default()).with_pause_gate(pause_gate))
         })
@@ -6121,8 +6464,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "history_read_failed".into(),
-                message: "历史文件无法读取".into(),
+                code: ErrorCode::HistoryReadFailed,
             }]
         );
 
@@ -6310,7 +6652,7 @@ mod tests {
             .filter(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "thumbnail_queue_full"
+                    UiEvent::Error { code } if *code == ErrorCode::ThumbnailQueueFull
                 )
             })
             .count();
@@ -6369,7 +6711,7 @@ mod tests {
             .filter(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "thumbnail_schedule_failed"
+                    UiEvent::Error { code } if *code == ErrorCode::ThumbnailScheduleFailed
                 )
             })
             .count();
@@ -6430,8 +6772,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前进程未接入系统全局快捷键后端".into(),
+                code: ErrorCode::HotkeyUnavailable,
             }]
         );
 
@@ -6446,8 +6787,7 @@ mod tests {
         assert_eq!(
             host.take_ui_events(),
             vec![UiEvent::Error {
-                code: "hotkey_unavailable".into(),
-                message: "当前进程未接入系统全局快捷键后端".into(),
+                code: ErrorCode::HotkeyUnavailable,
             }]
         );
     }
@@ -6493,7 +6833,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6541,7 +6881,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6576,7 +6916,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6610,7 +6950,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6636,7 +6976,7 @@ mod tests {
             host.ui_events.iter().any(|event| {
                 matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+                    UiEvent::Error { code } if *code == ErrorCode::ClearAllConfirmationRequired
                 )
             })
         }));
@@ -6649,6 +6989,167 @@ mod tests {
             .expect("最后重新打开 Library 应成功");
         assert!(pump_until(&mut host, |host| {
             host.view().library.results.len() == 1
+        }));
+    }
+
+    /// 验证 AsyncResidentHost 中 Library 筛选条件在开关窗与切页后保留并支持一键重置
+    #[test]
+    fn async_host_library_filters_persist_across_close_reopen_and_reset() {
+        let mut text_item = sample_record(1, "note", 10);
+        text_item.kind = clipboard_domain::ClipKind::Text;
+        let mut html_pinned = sample_record(2, "rich", 20);
+        html_pinned.kind = clipboard_domain::ClipKind::Html;
+        html_pinned.pinned = true;
+        let mut html_unpinned = sample_record(3, "rich two", 30);
+        html_unpinned.kind = clipboard_domain::ClipKind::Html;
+        let entries = vec![
+            (text_item, ClipboardRepresentations::from_plain_text("note")),
+            (
+                html_pinned,
+                ClipboardRepresentations::new([
+                    lumaclip_application::ClipboardRepresentation::Html("<p>rich</p>".into()),
+                ]),
+            ),
+            (
+                html_unpinned,
+                ClipboardRepresentations::new([
+                    lumaclip_application::ClipboardRepresentation::Html("<p>rich two</p>".into()),
+                ]),
+            ),
+        ];
+        let TestHost { mut host, .. } =
+            spawn_test_host(entries, FakeDeferredForeground::new("editor"), None, true);
+
+        host.request_open_library().expect("打开 Library 应成功");
+        assert!(pump_until(&mut host, |host| {
+            host.view().library.results.len() == 3
+        }));
+
+        host.dispatch_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(clipboard_domain::ClipKind::Html),
+        )))
+        .expect("设置类型筛选应成功");
+        host.dispatch_input(ShellInput::Pointer(PointerInput::SetLibraryPinnedFilter(
+            PinnedFilter::PinnedOnly,
+        )))
+        .expect("设置固定筛选应成功");
+        assert!(pump_until(&mut host, |host| {
+            host.view()
+                .library
+                .results
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+                == vec![2]
+        }));
+
+        // 关闭并重开 Library 后筛选条件仍保留
+        host.request_close_library().expect("关闭 Library 应成功");
+        host.request_open_library().expect("重开 Library 应成功");
+        assert_eq!(
+            host.view().library.kind_filter,
+            Some(clipboard_domain::ClipKind::Html)
+        );
+        assert_eq!(host.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert!(pump_until(&mut host, |host| {
+            host.view()
+                .library
+                .results
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+                == vec![2]
+        }));
+
+        // 切到 Quick Picker 仍返回全部历史，不继承 Library 筛选
+        host.request_open_quick_picker()
+            .expect("打开 Quick Picker 应成功");
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.picker.results.len() == 3
+        }));
+
+        // 回到 Library 一键重置恢复全部结果
+        host.request_open_library().expect("回到 Library 应成功");
+        host.dispatch_input(ShellInput::Pointer(PointerInput::ResetLibraryFilters))
+            .expect("重置筛选应成功");
+        assert_eq!(host.view().library.kind_filter, None);
+        assert_eq!(host.view().library.pinned_filter, PinnedFilter::All);
+        assert_eq!(host.view().library.search_text, "");
+        assert!(pump_until(&mut host, |host| {
+            host.view().library.results.len() == 3
+        }));
+    }
+
+    #[test]
+    fn async_host_syncs_ignored_source_apps_on_ready_and_manages_rules() {
+        let pause_gate = ClipboardPauseGate::new();
+        let (clipboard, _) = RecordingClipboard::succeeding();
+        let clipboard_worker =
+            ClipboardIoWorker::spawn(IdleObserver, clipboard, pause_gate.clone())
+                .expect("测试剪贴板 worker 应可启动");
+        let actor_pause_gate = pause_gate.clone();
+        let actor = CaptureStorageActor::spawn_with(move || {
+            Ok(
+                CaptureStorageCore::new(FakeHistory::with_ignored_source_apps([
+                    "Zoom",
+                    "1Password",
+                ]))
+                .with_pause_gate(actor_pause_gate),
+            )
+        })
+        .expect("测试 actor 应可启动");
+        let mut host = AsyncResidentHost::new(
+            actor,
+            clipboard_worker,
+            None,
+            Box::new(FakeDeferredForeground::new("editor")),
+            ThumbnailCache::new(),
+            ShellProjection::new(initial_view()),
+        );
+
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.ignored_source_apps == vec!["1password", "zoom"]
+        }));
+
+        host.dispatch_tray(TrayCommand::BeginIgnoredSourceAppInput)
+            .expect("进入忽略应用录入应成功");
+        host.dispatch_input(ShellInput::TextInput("   ".into()))
+            .expect("更新草案应成功");
+        host.dispatch_input(ShellInput::Key(KeyInput::Enter))
+            .expect("提交空值应入队");
+        assert!(pump_until(&mut host, |host| {
+            host.ui_events.iter().any(|event| {
+                matches!(
+                    event,
+                    UiEvent::Error { code } if *code == ErrorCode::SourceAppInvalid
+                )
+            })
+        }));
+        assert!(host.view().ui.ignored_source_app_input_active);
+        assert_eq!(
+            host.view().ui.status_message.as_deref(),
+            Some("来源应用标识无效")
+        );
+
+        host.dispatch_input(ShellInput::TextInput(
+            "\"/Applications/Bitwarden.app\" --hidden".into(),
+        ))
+        .expect("更新草案应成功");
+        host.dispatch_input(ShellInput::Key(KeyInput::Enter))
+            .expect("提交有效来源应用应入队");
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.ignored_source_apps == vec!["1password", "bitwarden.app", "zoom"]
+                && !host.view().ui.ignored_source_app_input_active
+                && host.view().ui.ignored_source_app_draft.is_empty()
+        }));
+
+        host.dispatch_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "bitwarden.app".into(),
+            ignored: false,
+        })
+        .expect("取消忽略应入队");
+        assert!(pump_until(&mut host, |host| {
+            host.view().ui.ignored_source_apps == vec!["1password", "zoom"]
         }));
     }
 }

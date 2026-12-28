@@ -6,7 +6,7 @@
 //! @author LumaClip Contributors
 //! @since 2026-12-26
 
-use clipboard_domain::UiEvent;
+use clipboard_domain::{ErrorCode, UiEvent};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeForeground, FakeGlobalHotkey, FakeHistory,
 };
@@ -119,6 +119,7 @@ fn shell_initializes_from_persisted_settings() {
         locale: SettingsLocale::EnUs,
         reduced_motion: true,
         hotkey: Some(PERSISTED_HOTKEY.into()),
+        auto_check_updates: false,
     };
     store.save(&persisted).expect("保存持久化设置失败");
 
@@ -188,7 +189,7 @@ fn settings_write_failure_surfaces_error_and_keeps_in_memory_state() {
     assert!(
         theme_events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "settings_write_failed"
+            UiEvent::Error { code } if *code == ErrorCode::SettingsWriteFailed
         )),
         "主题写入失败应返回脱敏错误事件：{theme_events:?}"
     );
@@ -200,21 +201,21 @@ fn settings_write_failure_surfaces_error_and_keeps_in_memory_state() {
     let locale_events = shell.handle_tray(TrayCommand::SetLocale(Locale::EnUs));
     assert!(locale_events.iter().any(|event| matches!(
         event,
-        UiEvent::Error { code, .. } if code == "settings_write_failed"
+        UiEvent::Error { code } if *code == ErrorCode::SettingsWriteFailed
     )));
     assert_eq!(shell.ui_state().locale, Locale::EnUs);
 
     let motion_events = shell.handle_tray(TrayCommand::SetReducedMotion { enabled: true });
     assert!(motion_events.iter().any(|event| matches!(
         event,
-        UiEvent::Error { code, .. } if code == "settings_write_failed"
+        UiEvent::Error { code } if *code == ErrorCode::SettingsWriteFailed
     )));
     assert!(shell.ui_state().motion.reduced);
 
     let auto_paste_events = shell.handle_tray(TrayCommand::SetAutoPaste { enabled: false });
     assert!(auto_paste_events.iter().any(|event| matches!(
         event,
-        UiEvent::Error { code, .. } if code == "settings_write_failed"
+        UiEvent::Error { code } if *code == ErrorCode::SettingsWriteFailed
     )));
     assert!(!shell.view().auto_paste_enabled);
 
@@ -247,7 +248,7 @@ fn resident_runtime_propagates_settings_persistence_and_write_errors() {
     }));
     assert!(events.iter().any(|event| matches!(
         event,
-        UiEvent::Error { code, .. } if code == "settings_write_failed"
+        UiEvent::Error { code } if *code == ErrorCode::SettingsWriteFailed
     )));
     assert!(!failing_runtime.view().auto_paste_enabled);
     let status = failing_runtime
@@ -398,6 +399,7 @@ fn lumaclip_binary_keeps_valid_persisted_settings_unchanged() {
         locale: SettingsLocale::EnUs,
         reduced_motion: true,
         hotkey: Some(PERSISTED_HOTKEY.into()),
+        auto_check_updates: false,
     };
     SettingsStore::open(&settings_path)
         .save(&persisted)

@@ -204,7 +204,7 @@ validate_native_log() {
   fi
   scroll_count="$(extract_metric "$log_file" "benchmark.native.scroll_frames_count" || true)"
   if [[ "$scroll_count" != "$native_scroll_steps" ]]; then
-    echo "原生窗口采样滚动帧数量不符，期望 $native_scroll_steps，实际为 ${scroll_count:-missing}" >&2
+    echo "原生窗口采样滚动帧数量不符，期望 ${native_scroll_steps}，实际为 ${scroll_count:-missing}" >&2
     return 1
   fi
 }

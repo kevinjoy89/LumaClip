@@ -2,8 +2,8 @@
 name = "clipboard-domain"
 version = "0.1.0"
 edition = "2021"
-license = "MIT OR Apache-2.0"
-description = "Clipboard domain types shared by native and Tauri UI shells"
+license = "MIT"
+description = "Clipboard domain types shared by LumaClip native shell and application services"
 
 [lib]
 path = "src/lib.rs"

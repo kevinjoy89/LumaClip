@@ -5,15 +5,18 @@ use crate::{
     RuntimeForegroundRestoreDrive, SettingsAction, ShellInput, ShellView, StringKey, ThemeMode,
     TrayCommand, VisualTokens, SETTINGS_ACTIONS,
 };
-use clipboard_domain::{ClipRecord, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, PinnedFilter, UiEvent};
 use gpui::{
     canvas, div, img, point, prelude::*, px, rgb, size, uniform_list, Animation, AnimationExt,
-    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, Context, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Image, ImageFormat, KeyDownEvent, MouseButton, Pixels, Render,
-    Role, ScrollStrategy, Subscription, Toggled, UTF16Selection, UniformListScrollHandle, Window,
-    WindowAppearance,
+    AnyElement, AnyWindowHandle, App, Bounds, ClickEvent, ClipboardItem, Context, Div,
+    ElementInputHandler, EntityInputHandler, FocusHandle, Image, ImageFormat, KeyDownEvent,
+    MouseButton, Pixels, Render, Role, ScrollStrategy, Stateful, Subscription, Toggled,
+    UTF16Selection, UniformListScrollHandle, Window, WindowAppearance,
 };
 use gpui_platform::application;
+use lumaclip_application::update::{validate_release_page_url, UpdateErrorCode, UpdateState};
+#[cfg(test)]
+use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
     CapabilityStatus, ClipboardRepresentations, PlatformCapabilities, PortError, ThumbnailArtifact,
 };
@@ -373,6 +376,79 @@ fn click_activates_control(event: &ClickEvent) -> bool {
     !event.is_keyboard() && event.standard_click()
 }
 
+fn button_key_activates(event: &KeyDownEvent) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    !modifiers.control
+        && !modifiers.alt
+        && !modifiers.platform
+        && matches!(event.keystroke.key.as_str(), "enter" | "return" | "space")
+}
+
+/// 当更新状态需要引导用户前往 GitHub Release 页面时返回链接
+fn update_release_url(state: &UpdateState, in_place_supported: bool) -> Option<&str> {
+    match state {
+        UpdateState::Failed {
+            release_url: Some(url),
+            ..
+        } => Some(url.as_str()),
+        UpdateState::Available(release) if !in_place_supported => {
+            Some(release.release_url.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// 校验 Release URL 并构造平台打开命令（不直接执行 shell 字符串拼接）
+fn open_release_url_command(
+    os: &str,
+    url: &str,
+) -> Result<(&'static str, Vec<String>), UpdateErrorCode> {
+    validate_release_page_url(url)?;
+    if os.eq_ignore_ascii_case("windows")
+        && url.chars().any(|ch| {
+            matches!(
+                ch,
+                '&' | '|' | '^' | '"' | '<' | '>' | '%' | '`' | '$' | ';'
+            )
+        })
+    {
+        return Err(UpdateErrorCode::HostDisallowed);
+    }
+    match os.trim().to_ascii_lowercase().as_str() {
+        "macos" | "darwin" => Ok(("open", vec![url.to_owned()])),
+        "linux" => Ok(("xdg-open", vec![url.to_owned()])),
+        "windows" => Ok((
+            "cmd",
+            vec![
+                "/c".to_owned(),
+                "start".to_owned(),
+                String::new(),
+                url.to_owned(),
+            ],
+        )),
+        _ => Err(UpdateErrorCode::UnsupportedInstall),
+    }
+}
+
+fn open_release_url(url: &str) -> Result<(), UpdateErrorCode> {
+    let (program, args) = open_release_url_command(std::env::consts::OS, url)?;
+    std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| UpdateErrorCode::Unknown)
+}
+
+/// 将粘贴文本安全追加到忽略来源应用草稿中，过滤控制字符
+fn append_pasted_source_app_text(draft: &str, pasted: &str) -> String {
+    let mut next = draft.to_owned();
+    next.extend(pasted.chars().filter(|ch| !ch.is_control()));
+    next
+}
+
 /// 返回历史条目类型对应的本地化字符串键
 ///
 /// @param item 历史条目
@@ -546,6 +622,30 @@ fn shell_input_for_key_for_view_with_composition(
                 "enter" | "return" => Some(ShellInput::Key(crate::KeyInput::Enter)),
                 "backspace" => Some(ShellInput::TextInput(String::new())),
                 _ => shortcut_from_keystroke(event).map(ShellInput::TextInput),
+            };
+        }
+        if view.ui.ignored_source_app_input_active {
+            return match key {
+                "escape" => Some(ShellInput::Escape),
+                "enter" | "return" => Some(ShellInput::Key(crate::KeyInput::Enter)),
+                "backspace" => {
+                    let mut text = view.ui.ignored_source_app_draft.clone();
+                    text.pop();
+                    Some(ShellInput::TextInput(text))
+                }
+                "space" if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                    let mut text = view.ui.ignored_source_app_draft.clone();
+                    text.push(' ');
+                    Some(ShellInput::TextInput(text))
+                }
+                _ if !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                    let character = event.keystroke.key_char.as_deref()?;
+                    Some(ShellInput::TextInput(format!(
+                        "{}{}",
+                        view.ui.ignored_source_app_draft, character
+                    )))
+                }
+                _ => None,
             };
         }
         return match key {
@@ -775,6 +875,14 @@ fn settings_action_label(action: SettingsAction, settings: &SettingsRoot) -> &'s
         SettingsAction::LocaleZhCn => localizer.text(StringKey::SimplifiedChinese),
         SettingsAction::LocaleEnUs => localizer.text(StringKey::English),
         SettingsAction::Hotkey => localizer.text(StringKey::ConfigureHotkey),
+        SettingsAction::AutoCheckUpdates => {
+            if settings.auto_check_updates {
+                localizer.text(StringKey::DisableAutoCheckUpdates)
+            } else {
+                localizer.text(StringKey::EnableAutoCheckUpdates)
+            }
+        }
+        SettingsAction::CheckForUpdates => localizer.text(StringKey::CheckForUpdates),
     }
 }
 
@@ -804,7 +912,7 @@ fn capability_summary(capabilities: &PlatformCapabilities, locale: Locale) -> St
         .map(|(label, status)| match status {
             CapabilityStatus::Available => format!("{label}: {enabled}"),
             CapabilityStatus::Unavailable { reason } => {
-                format!("{label}: {}", localized_unavailable_reason(locale, reason))
+                format!("{label}: {}", localized_unavailable_reason(locale, *reason))
             }
         })
         .collect::<Vec<_>>()
@@ -1420,6 +1528,8 @@ impl QuickPickerRoot {
 pub struct LibraryRoot {
     visible: bool,
     search_text: String,
+    kind_filter: Option<ClipKind>,
+    pinned_filter: PinnedFilter,
     results: Vec<ClipRecord>,
     thumbnails: HashMap<i64, ThumbnailArtifact>,
     preview_representations: Option<ClipboardRepresentations>,
@@ -1443,6 +1553,8 @@ impl LibraryRoot {
         Self {
             visible: view.library_visible,
             search_text: view.library.search_text.clone(),
+            kind_filter: view.library.kind_filter,
+            pinned_filter: view.library.pinned_filter,
             results: view.library.results.clone(),
             thumbnails: shell.thumbnail_artifacts(),
             preview_representations: None,
@@ -1468,6 +1580,16 @@ impl LibraryRoot {
     /// 返回 Library 的结果数。
     pub fn result_count(&self) -> usize {
         self.result_count
+    }
+
+    /// 返回当前 Library 内容类型筛选。
+    pub fn kind_filter(&self) -> Option<ClipKind> {
+        self.kind_filter
+    }
+
+    /// 返回当前 Library 固定状态筛选。
+    pub fn pinned_filter(&self) -> PinnedFilter {
+        self.pinned_filter
     }
 
     /// 返回当前键盘焦点落到的历史条目
@@ -1512,6 +1634,25 @@ impl LibraryRoot {
             .p_2()
             .bg(rgb(color_value(tokens.panel_background)))
             .child(search_value);
+        let filters = div()
+            .id("library-filters-seam")
+            .flex()
+            .gap_2()
+            .child(localizer.text(StringKey::FilterKindLabel))
+            .child(match self.kind_filter {
+                None => localizer.text(StringKey::FilterAll),
+                Some(ClipKind::Text) => localizer.text(StringKey::TextItem),
+                Some(ClipKind::Html) => localizer.text(StringKey::HtmlItem),
+                Some(ClipKind::Image) => localizer.text(StringKey::ImageItem),
+                Some(ClipKind::FileUri) => localizer.text(StringKey::FileItem),
+            })
+            .child(localizer.text(StringKey::FilterPinnedLabel))
+            .child(match self.pinned_filter {
+                PinnedFilter::All => localizer.text(StringKey::FilterAll),
+                PinnedFilter::PinnedOnly => localizer.text(StringKey::FilterPinnedOnly),
+                PinnedFilter::UnpinnedOnly => localizer.text(StringKey::FilterUnpinnedOnly),
+            })
+            .child(localizer.text(StringKey::ResetFilters));
         div()
             .size_full()
             .when(self.visible, |root| {
@@ -1523,6 +1664,7 @@ impl LibraryRoot {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::HistoryList))
                     .child(search)
+                    .child(filters)
                     .child(count_label)
                     .child(if self.clear_all_confirmation_pending {
                         localizer.text(StringKey::ClearAllConfirmation)
@@ -1550,6 +1692,13 @@ pub struct SettingsRoot {
     registered_hotkey: String,
     hotkey_input_active: bool,
     hotkey_draft: String,
+    ignored_source_apps: Vec<String>,
+    ignored_source_app_input_active: bool,
+    ignored_source_app_draft: String,
+    current_version: String,
+    auto_check_updates: bool,
+    update_state: UpdateState,
+    update_in_place_supported: bool,
     tokens: VisualTokens,
     capabilities: PlatformCapabilities,
     status_message: Option<String>,
@@ -1570,10 +1719,22 @@ impl SettingsRoot {
             registered_hotkey: view.ui.registered_hotkey.clone(),
             hotkey_input_active: view.ui.hotkey_input_active,
             hotkey_draft: view.ui.hotkey_draft.clone(),
+            ignored_source_apps: view.ui.ignored_source_apps.clone(),
+            ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
+            ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
+            current_version: view.current_version.clone(),
+            auto_check_updates: view.auto_check_updates,
+            update_state: view.update_state.clone(),
+            update_in_place_supported: view.update_in_place_supported,
             tokens: view.ui.tokens,
             capabilities: view.capabilities.clone(),
             status_message: view.ui.status_message.clone(),
         }
+    }
+
+    /// 返回当前同步到设置页的规范化已忽略来源应用列表
+    pub fn ignored_source_apps(&self) -> &[String] {
+        &self.ignored_source_apps
     }
 
     /// 返回设置页面是否可见。
@@ -1622,8 +1783,19 @@ impl SettingsRoot {
         } else {
             localizer.text(StringKey::Disabled)
         };
+        let auto_check_updates = if self.auto_check_updates {
+            localizer.text(StringKey::Enabled)
+        } else {
+            localizer.text(StringKey::Disabled)
+        };
+        let version_label = localizer.template(
+            StringKey::CurrentVersion,
+            &[("version", &self.current_version)],
+        );
+        let update_status =
+            localizer.update_status_text(&self.update_state, self.update_in_place_supported);
         let status = format!(
-            "{}: {}; {}: {}; {}: {}; {}: {}; {}: {}",
+            "{}: {}; {}: {}; {}: {}; {}: {}; {}: {}; {}: {}",
             localizer.text(StringKey::AutoPaste),
             auto_paste,
             localizer.text(StringKey::Capture),
@@ -1634,6 +1806,8 @@ impl SettingsRoot {
             language,
             localizer.text(StringKey::Theme),
             theme,
+            localizer.text(StringKey::AutoCheckUpdates),
+            auto_check_updates,
         );
         let tokens = self.tokens;
         div()
@@ -1647,8 +1821,32 @@ impl SettingsRoot {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::Settings))
                     .child(status)
+                    .child(format!(
+                        "{}: {version_label}; {update_status}",
+                        localizer.text(StringKey::Updates)
+                    ))
+                    .child(self.ignored_source_apps_element(localizer))
             })
             .into_any_element()
+    }
+
+    fn ignored_source_apps_element(&self, localizer: crate::Localizer) -> AnyElement {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(localizer.text(StringKey::IgnoredSourceApps));
+        if self.ignored_source_apps.is_empty() {
+            section = section.child(localizer.text(StringKey::IgnoredSourceAppsEmpty));
+        } else {
+            for app in &self.ignored_source_apps {
+                section = section.child(format!(
+                    "{app} [{}]",
+                    localizer.text(StringKey::UnignoreSourceApp)
+                ));
+            }
+        }
+        section.into_any_element()
     }
 }
 
@@ -1732,6 +1930,8 @@ impl ResidentRoot {
             library: LibraryRoot {
                 visible: view.library_visible,
                 search_text: view.library.search_text.clone(),
+                kind_filter: view.library.kind_filter,
+                pinned_filter: view.library.pinned_filter,
                 results: view.library.results.clone(),
                 thumbnails,
                 preview_representations,
@@ -1758,6 +1958,13 @@ impl ResidentRoot {
                 registered_hotkey: view.ui.registered_hotkey.clone(),
                 hotkey_input_active: view.ui.hotkey_input_active,
                 hotkey_draft: view.ui.hotkey_draft.clone(),
+                ignored_source_apps: view.ui.ignored_source_apps.clone(),
+                ignored_source_app_input_active: view.ui.ignored_source_app_input_active,
+                ignored_source_app_draft: view.ui.ignored_source_app_draft.clone(),
+                current_version: view.current_version.clone(),
+                auto_check_updates: view.auto_check_updates,
+                update_state: view.update_state.clone(),
+                update_in_place_supported: view.update_in_place_supported,
                 tokens: view.ui.tokens,
                 capabilities: view.capabilities.clone(),
                 status_message: view.ui.status_message.clone(),
@@ -1823,8 +2030,22 @@ struct FocusHandles {
     library_cancel_clear_all: FocusHandle,
     /// Library 工具栏的关闭按钮
     library_close: FocusHandle,
+    /// Library 筛选按钮（5 个类型 + 3 个固定状态）
+    library_filter_buttons: [FocusHandle; 8],
+    /// Library 重置筛选按钮
+    library_reset_filters: FocusHandle,
     /// 设置页动作按钮
     settings_buttons: Vec<FocusHandle>,
+    /// 设置页“下载并更新”按钮
+    settings_download_and_update: FocusHandle,
+    /// 设置页“打开下载页面”按钮
+    settings_open_release_url: FocusHandle,
+    /// 设置页“复制下载链接”按钮
+    settings_copy_release_url: FocusHandle,
+    /// 设置页“添加忽略来源应用”按钮
+    settings_add_ignored_source_app: FocusHandle,
+    /// 设置页逐行“取消忽略”按钮
+    settings_unignore_source_apps: Vec<FocusHandle>,
 }
 
 impl FocusHandles {
@@ -1854,9 +2075,16 @@ impl FocusHandles {
             library_confirm_clear_all: cx.focus_handle(),
             library_cancel_clear_all: cx.focus_handle(),
             library_close: cx.focus_handle(),
+            library_filter_buttons: std::array::from_fn(|_| cx.focus_handle()),
+            library_reset_filters: cx.focus_handle(),
             settings_buttons: (0..SETTINGS_ACTIONS.len())
                 .map(|_| cx.focus_handle())
                 .collect(),
+            settings_download_and_update: cx.focus_handle(),
+            settings_open_release_url: cx.focus_handle(),
+            settings_copy_release_url: cx.focus_handle(),
+            settings_add_ignored_source_app: cx.focus_handle(),
+            settings_unignore_source_apps: Vec::new(),
         }
     }
 
@@ -1932,6 +2160,41 @@ struct PickerActivationGuard {
     suppress_restore_deactivation: bool,
 }
 
+/// 单次扫描归类失焦保护关心的选择与恢复事件结果
+///
+/// @author LumaClip Contributors
+/// @since 2026-12-27
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RestoreEventSummary {
+    /// 本批事件是否包含剪切板写回完成
+    clipboard_written: bool,
+    /// 本批事件是否包含前台窗口恢复失败
+    restore_failed: bool,
+    /// 本批事件是否包含自动粘贴失败
+    paste_failed: bool,
+}
+
+impl RestoreEventSummary {
+    /// 统计本批界面事件中的写回、恢复失败与粘贴失败信号
+    ///
+    /// @param events 待归类的界面事件列表
+    /// @return 单次扫描得到的事件分类结果
+    fn from_events(events: &[UiEvent]) -> Self {
+        let mut summary = Self::default();
+        for event in events {
+            match event {
+                UiEvent::ClipboardWriteCompleted { .. } => summary.clipboard_written = true,
+                UiEvent::Error {
+                    code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
+                } => summary.restore_failed = true,
+                UiEvent::PasteFailed { .. } => summary.paste_failed = true,
+                _ => {}
+            }
+        }
+        summary
+    }
+}
+
 impl PickerActivationGuard {
     /// 标记即将执行可能恢复原前台的选择流程
     fn arm_restore_deactivation(&mut self) {
@@ -1954,23 +2217,12 @@ impl PickerActivationGuard {
         if !may_restore_foreground {
             return;
         }
-        let clipboard_written = events
-            .iter()
-            .any(|event| matches!(event, UiEvent::ClipboardWriteCompleted { .. }));
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed"
-            )
-        });
-        if !clipboard_written || restore_failed {
+        let summary = RestoreEventSummary::from_events(events);
+        if !summary.clipboard_written || summary.restore_failed {
             self.clear_restore_deactivation();
             return;
         }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        if summary.paste_failed {
             self.arm_restore_deactivation();
         }
     }
@@ -1982,20 +2234,8 @@ impl PickerActivationGuard {
     ///
     /// @param events 挂起恢复完成时产生的最终应用事件
     fn track_pending_restore_resolution(&mut self, events: &[UiEvent]) {
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed"
-            )
-        });
-        if restore_failed {
-            self.clear_restore_deactivation();
-            return;
-        }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        let summary = RestoreEventSummary::from_events(events);
+        if !summary.restore_failed && summary.paste_failed {
             self.arm_restore_deactivation();
         } else {
             self.clear_restore_deactivation();
@@ -2018,24 +2258,12 @@ impl PickerActivationGuard {
         flow_resolved: bool,
         has_pending_flow: bool,
     ) {
-        let restore_failed = events.iter().any(|event| {
-            matches!(
-                event,
-                UiEvent::Error { code, .. } if code == "foreground_restore_failed"
-            )
-        });
-        if restore_failed {
+        let summary = RestoreEventSummary::from_events(events);
+        if summary.restore_failed {
             self.clear_restore_deactivation();
-            return;
-        }
-        if events
-            .iter()
-            .any(|event| matches!(event, UiEvent::PasteFailed { .. }))
-        {
+        } else if summary.paste_failed {
             self.arm_restore_deactivation();
-            return;
-        }
-        if flow_resolved && !has_pending_flow {
+        } else if flow_resolved && !has_pending_flow {
             self.clear_restore_deactivation();
         }
     }
@@ -3011,6 +3239,8 @@ struct NativeResidentView {
     report_sender: Option<SyncSender<NativeHostOutcome>>,
     /// 原生性能采样状态，生产模式下为 `None`
     benchmark: Option<NativeBenchmarkState>,
+    /// Release 链接操作后的瞬态提示文案（复制成功或打开失败）
+    release_link_feedback: Option<StringKey>,
     #[cfg(feature = "native-tray")]
     tray: Option<NativeTray>,
 }
@@ -3094,6 +3324,7 @@ impl NativeResidentView {
             projection_revision,
             report_sender: Some(report_sender),
             benchmark: benchmark.map(|config| NativeBenchmarkState::new(config, Instant::now())),
+            release_link_feedback: None,
             #[cfg(feature = "native-tray")]
             tray,
         };
@@ -3242,6 +3473,25 @@ impl NativeResidentView {
                 .is_some_and(|value| value.chars().all(|character| !character.is_control()))
             {
                 // 可打印字符留给 GPUI 与系统输入法，避免这里重复插入
+                return;
+            }
+        }
+        let paste_ignored_draft = {
+            let view = self.runtime.view();
+            (view.settings_visible
+                && view.ui.ignored_source_app_input_active
+                && key.eq_ignore_ascii_case("v")
+                && (modifiers.platform || modifiers.control)
+                && !modifiers.alt
+                && !modifiers.shift)
+                .then(|| view.ui.ignored_source_app_draft.clone())
+        };
+        if let Some(draft) = paste_ignored_draft {
+            if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let next = append_pasted_source_app_text(&draft, &pasted);
+                self.dispatch_input(ShellInput::TextInput(next));
+                cx.notify();
+                cx.stop_propagation();
                 return;
             }
         }
@@ -3668,7 +3918,7 @@ impl NativeResidentView {
         command: TrayCommand,
         presentation: SettingsButtonPresentation<'_>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let SettingsButtonPresentation {
             tokens,
             focused,
@@ -3731,8 +3981,24 @@ impl NativeResidentView {
         let tokens = settings.tokens;
         let capability_label = capability_summary(&settings.capabilities, settings.locale);
         let status_label = settings.status_message.clone().unwrap_or_default();
+        let version_label = localizer.template(
+            StringKey::CurrentVersion,
+            &[("version", &settings.current_version)],
+        );
+        let auto_check_label = format!(
+            "{}: {}",
+            localizer.text(StringKey::AutoCheckUpdates),
+            if settings.auto_check_updates {
+                localizer.text(StringKey::Enabled)
+            } else {
+                localizer.text(StringKey::Disabled)
+            }
+        );
+        let update_status_label = localizer
+            .update_status_text(&settings.update_state, settings.update_in_place_supported);
+        let show_download_button = matches!(settings.update_state, UpdateState::Available(_));
         let view = self.runtime.view();
-        let buttons = SETTINGS_ACTIONS
+        let mut buttons = SETTINGS_ACTIONS
             .iter()
             .enumerate()
             .map(|(index, action)| {
@@ -3752,6 +4018,127 @@ impl NativeResidentView {
                 .into_any_element()
             })
             .collect::<Vec<_>>();
+        if show_download_button {
+            let download_handle = &self.focus_handles.settings_download_and_update;
+            let download_focused = download_handle.is_focused(window);
+            buttons.push(
+                self.settings_button(
+                    "settings-download-and-update",
+                    localizer.text(StringKey::DownloadAndUpdate).to_owned(),
+                    TrayCommand::DownloadAndUpdate,
+                    SettingsButtonPresentation {
+                        tokens,
+                        focused: download_focused,
+                        focus_handle: Some(download_handle),
+                    },
+                    cx,
+                )
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                    if button_key_activates(event) {
+                        this.dispatch_tray(TrayCommand::DownloadAndUpdate, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .into_any_element(),
+            );
+        }
+        let release_url_controls = update_release_url(
+            &settings.update_state,
+            settings.update_in_place_supported,
+        )
+        .map(|url| {
+            let open_url = url.to_owned();
+            let open_key_url = url.to_owned();
+            let copy_url = url.to_owned();
+            let copy_key_url = url.to_owned();
+            let open_handle = &self.focus_handles.settings_open_release_url;
+            let open_focused = open_handle.is_focused(window);
+            let open_label = localizer.text(StringKey::OpenReleasePage).to_owned();
+            let open_button = div()
+                .id("settings-open-release-url")
+                .role(Role::Button)
+                .tab_index(0)
+                .track_focus(open_handle)
+                .aria_label(open_label.clone())
+                .p_2()
+                .cursor_pointer()
+                .bg(rgb(color_value(tokens.panel_background)))
+                .when(open_focused, |button| {
+                    button
+                        .border_1()
+                        .border_color(rgb(color_value(tokens.focus_ring)))
+                })
+                .child(open_label)
+                .on_click(cx.listener(move |this, event, _window, cx| {
+                    if click_activates_control(event) {
+                        this.release_link_feedback = open_release_url(&open_url)
+                            .err()
+                            .map(|_| StringKey::ReleaseLinkOpenFailed);
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                    if button_key_activates(event) {
+                        this.release_link_feedback = open_release_url(&open_key_url)
+                            .err()
+                            .map(|_| StringKey::ReleaseLinkOpenFailed);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }));
+
+            let copy_handle = &self.focus_handles.settings_copy_release_url;
+            let copy_focused = copy_handle.is_focused(window);
+            let copy_label = localizer.text(StringKey::CopyReleaseLink).to_owned();
+            let copy_button = div()
+                .id("settings-copy-release-url")
+                .role(Role::Button)
+                .tab_index(0)
+                .track_focus(copy_handle)
+                .aria_label(copy_label.clone())
+                .p_2()
+                .cursor_pointer()
+                .bg(rgb(color_value(tokens.panel_background)))
+                .when(copy_focused, |button| {
+                    button
+                        .border_1()
+                        .border_color(rgb(color_value(tokens.focus_ring)))
+                })
+                .child(copy_label)
+                .on_click(cx.listener(move |this, event, _window, cx| {
+                    if click_activates_control(event) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_url.clone()));
+                        this.release_link_feedback = Some(StringKey::ReleaseLinkCopied);
+                        cx.notify();
+                    }
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                    if button_key_activates(event) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy_key_url.clone()));
+                        this.release_link_feedback = Some(StringKey::ReleaseLinkCopied);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }));
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(open_button)
+                        .child(copy_button),
+                )
+                .when_some(self.release_link_feedback, |container, key| {
+                    container.child(localizer.text(key))
+                })
+        });
+        let ignored_section =
+            self.settings_ignored_source_apps_element(settings, localizer, window, cx);
         div()
             .size_full()
             .when(settings.visible, |root| {
@@ -3776,9 +4163,161 @@ impl NativeResidentView {
                         localizer.text(StringKey::Hotkey),
                         hotkey_value
                     ))
+                    .child(localizer.text(StringKey::Updates))
+                    .child(version_label)
+                    .child(auto_check_label)
+                    .child(update_status_label)
+                    .when_some(release_url_controls, |root, controls| root.child(controls))
                     .children(buttons)
+                    .child(ignored_section)
             })
             .into_any_element()
+    }
+
+    /// 构造设置页中的“已忽略来源应用”管理区块
+    fn settings_ignored_source_apps_element(
+        &self,
+        settings: &SettingsRoot,
+        localizer: crate::Localizer,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let tokens = settings.tokens;
+        let input_text = if settings.ignored_source_app_draft.is_empty() {
+            localizer
+                .text(StringKey::IgnoredSourceAppPlaceholder)
+                .to_owned()
+        } else {
+            settings.ignored_source_app_draft.clone()
+        };
+        let input_control = div()
+            .id("settings-ignored-source-app-input")
+            .role(Role::TextInput)
+            .tab_index(0)
+            .aria_label(
+                localizer
+                    .text(StringKey::IgnoredSourceAppPlaceholder)
+                    .to_owned(),
+            )
+            .p_2()
+            .cursor_text()
+            .bg(rgb(color_value(tokens.panel_background)))
+            .when(settings.ignored_source_app_input_active, |el| {
+                el.border_1()
+                    .border_color(rgb(color_value(tokens.focus_ring)))
+            })
+            .child(input_text)
+            .on_click(cx.listener(|this, event, _window, cx| {
+                if click_activates_control(event) {
+                    this.dispatch_tray(TrayCommand::BeginIgnoredSourceAppInput, cx);
+                }
+            }));
+        let add_draft = settings.ignored_source_app_draft.clone();
+        let add_key_draft = add_draft.clone();
+        let add_handle = &self.focus_handles.settings_add_ignored_source_app;
+        let add_focused = add_handle.is_focused(window);
+        let add_button = self
+            .settings_button(
+                "settings-add-ignored-source-app",
+                localizer.text(StringKey::AddIgnoredSourceApp).to_owned(),
+                TrayCommand::SetSourceAppIgnored {
+                    process_name: add_draft,
+                    ignored: true,
+                },
+                SettingsButtonPresentation {
+                    tokens,
+                    focused: add_focused,
+                    focus_handle: Some(add_handle),
+                },
+                cx,
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if button_key_activates(event) {
+                    this.dispatch_tray(
+                        TrayCommand::SetSourceAppIgnored {
+                            process_name: add_key_draft.clone(),
+                            ignored: true,
+                        },
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            }));
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(localizer.text(StringKey::IgnoredSourceApps))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(input_control)
+                    .child(add_button),
+            );
+        if settings.ignored_source_apps.is_empty() {
+            section = section.child(localizer.text(StringKey::IgnoredSourceAppsEmpty));
+        } else {
+            for (index, app) in settings.ignored_source_apps.iter().enumerate() {
+                let unignore_label = localizer.text(StringKey::UnignoreSourceApp).to_owned();
+                let process_name = app.clone();
+                let key_process_name = app.clone();
+                let unignore_handle = self.focus_handles.settings_unignore_source_apps.get(index);
+                let unignore_focused =
+                    unignore_handle.is_some_and(|handle| handle.is_focused(window));
+                let mut unignore_button = div()
+                    .id(("settings-unignore-source-app", index))
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .aria_label(format!("{unignore_label}: {app}"))
+                    .p_1()
+                    .cursor_pointer()
+                    .bg(rgb(color_value(tokens.panel_background)));
+                if let Some(handle) = unignore_handle {
+                    unignore_button = unignore_button.track_focus(handle);
+                }
+                let unignore_button = unignore_button
+                    .when(unignore_focused, |button| {
+                        button
+                            .border_1()
+                            .border_color(rgb(color_value(tokens.focus_ring)))
+                    })
+                    .child(unignore_label)
+                    .on_click(cx.listener(move |this, event, _window, cx| {
+                        if click_activates_control(event) {
+                            this.dispatch_tray(
+                                TrayCommand::SetSourceAppIgnored {
+                                    process_name: process_name.clone(),
+                                    ignored: false,
+                                },
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                        if button_key_activates(event) {
+                            this.dispatch_tray(
+                                TrayCommand::SetSourceAppIgnored {
+                                    process_name: key_process_name.clone(),
+                                    ignored: false,
+                                },
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    }));
+                section = section.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(app.clone())
+                        .child(unignore_button),
+                );
+            }
+        }
+        section.into_any_element()
     }
 
     /// 判断 Library 维护动作是否持有逻辑或真实 GPUI 焦点
@@ -3813,7 +4352,7 @@ impl NativeResidentView {
         focused: bool,
         focus_handle: Option<&FocusHandle>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> Stateful<Div> {
         let tokens = self.root.library.tokens;
         let mut button = div()
             .id(id)
@@ -3840,6 +4379,72 @@ impl NativeResidentView {
             }
         }));
         button
+    }
+
+    /// 构造 Library 的筛选切换按钮，并用视觉与无障碍状态表达当前激活项
+    ///
+    /// @param id 按钮稳定标识
+    /// @param label 本地化按钮标签
+    /// @param active 当前筛选项是否激活
+    /// @param pointer 点击后投递的指针输入
+    /// @param tokens 当前主题视觉令牌
+    /// @param cx 当前视图上下文
+    /// @return 绑定了点击行为的筛选按钮
+    fn library_filter_button(
+        &self,
+        id: &'static str,
+        label: String,
+        active: bool,
+        pointer: crate::PointerInput,
+        focus: (&FocusHandle, bool),
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let tokens = self.root.library.tokens;
+        let (focus_handle, focused) = focus;
+        let background = if active {
+            tokens.accent
+        } else {
+            tokens.panel_background
+        };
+        let border = if focused {
+            tokens.focus_ring
+        } else if active {
+            tokens.accent
+        } else {
+            tokens.border
+        };
+        div()
+            .id(id)
+            .role(Role::Button)
+            .tab_index(0)
+            .track_focus(focus_handle)
+            .aria_label(label.clone())
+            .aria_toggled(if active {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .px_2()
+            .py_1()
+            .cursor_pointer()
+            .border_1()
+            .border_color(rgb(color_value(border)))
+            .bg(rgb(color_value(background)))
+            .text_color(rgb(color_value(tokens.text_primary)))
+            .child(label)
+            .on_click(cx.listener(move |this, event, _window, cx| {
+                if click_activates_control(event) {
+                    this.dispatch_input(ShellInput::Pointer(pointer));
+                    cx.notify();
+                }
+            }))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _window, cx| {
+                if button_key_activates(event) {
+                    this.dispatch_input(ShellInput::Pointer(pointer));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
     }
 
     /// 构造 Library 的单行历史条目
@@ -4334,6 +4939,117 @@ impl NativeResidentView {
                 .border_1()
                 .border_color(rgb(color_value(tokens.focus_ring)));
         }
+        let kind_filters = [
+            (
+                "library-filter-kind-all",
+                None,
+                localizer.text(StringKey::FilterAll),
+            ),
+            (
+                "library-filter-kind-text",
+                Some(ClipKind::Text),
+                localizer.text(StringKey::TextItem),
+            ),
+            (
+                "library-filter-kind-html",
+                Some(ClipKind::Html),
+                localizer.text(StringKey::HtmlItem),
+            ),
+            (
+                "library-filter-kind-image",
+                Some(ClipKind::Image),
+                localizer.text(StringKey::ImageItem),
+            ),
+            (
+                "library-filter-kind-file",
+                Some(ClipKind::FileUri),
+                localizer.text(StringKey::FileItem),
+            ),
+        ];
+        let pinned_filters = [
+            (
+                "library-filter-pinned-all",
+                PinnedFilter::All,
+                localizer.text(StringKey::FilterAll),
+            ),
+            (
+                "library-filter-pinned-only",
+                PinnedFilter::PinnedOnly,
+                localizer.text(StringKey::FilterPinnedOnly),
+            ),
+            (
+                "library-filter-pinned-unpinned",
+                PinnedFilter::UnpinnedOnly,
+                localizer.text(StringKey::FilterUnpinnedOnly),
+            ),
+        ];
+        let filter_row =
+            div()
+                .id("library-filters")
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(rgb(color_value(tokens.text_secondary)))
+                        .child(localizer.text(StringKey::FilterKindLabel)),
+                )
+                .children(
+                    kind_filters
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (id, kind, label))| {
+                            let handle = &self.focus_handles.library_filter_buttons[index];
+                            self.library_filter_button(
+                                id,
+                                label.to_owned(),
+                                library.kind_filter == kind,
+                                crate::PointerInput::SetLibraryKindFilter(kind),
+                                (handle, handle.is_focused(window)),
+                                cx,
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(color_value(tokens.text_secondary)))
+                        .child(localizer.text(StringKey::FilterPinnedLabel)),
+                )
+                .children(pinned_filters.into_iter().enumerate().map(
+                    |(index, (id, filter, label))| {
+                        let handle = &self.focus_handles.library_filter_buttons[5 + index];
+                        self.library_filter_button(
+                            id,
+                            label.to_owned(),
+                            library.pinned_filter == filter,
+                            crate::PointerInput::SetLibraryPinnedFilter(filter),
+                            (handle, handle.is_focused(window)),
+                            cx,
+                        )
+                    },
+                ))
+                .child(
+                    self.library_pointer_button(
+                        "library-reset-filters".into(),
+                        localizer.text(StringKey::ResetFilters).into(),
+                        crate::PointerInput::ResetLibraryFilters,
+                        self.focus_handles.library_reset_filters.is_focused(window),
+                        Some(&self.focus_handles.library_reset_filters),
+                        cx,
+                    )
+                    .on_key_down(cx.listener(
+                        |this, event: &KeyDownEvent, _window, cx| {
+                            if button_key_activates(event) {
+                                this.dispatch_input(ShellInput::Pointer(
+                                    crate::PointerInput::ResetLibraryFilters,
+                                ));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        },
+                    )),
+                );
         let selected_count = format!(
             "{}: {}",
             localizer.text(StringKey::SelectedCount),
@@ -4519,6 +5235,7 @@ impl NativeResidentView {
                     .text_color(rgb(color_value(tokens.text_primary)))
                     .child(localizer.text(StringKey::HistoryList))
                     .child(search)
+                    .child(filter_row)
                     .child(count_label)
                     .child(selected_count)
                     .children(undo_delete)
@@ -5073,8 +5790,7 @@ impl NativeResidentView {
         {
             runtime_events.extend(self.runtime.dispatch(ResidentEvent::Service(
                 clipboard_domain::UiEvent::Error {
-                    code: "wayland_portal_event_stream".into(),
-                    message: String::new(),
+                    code: clipboard_domain::ErrorCode::WaylandPortalEventStream,
                 },
             )));
             self.processed_events += 1;
@@ -5084,7 +5800,10 @@ impl NativeResidentView {
         for command in NativeTray::poll_commands() {
             if matches!(
                 command,
-                TrayCommand::OpenHistory | TrayCommand::OpenLibrary | TrayCommand::OpenSettings
+                TrayCommand::OpenHistory
+                    | TrayCommand::OpenLibrary
+                    | TrayCommand::OpenSettings
+                    | TrayCommand::CheckForUpdates
             ) {
                 explicit_wake = true;
             }
@@ -5353,6 +6072,15 @@ impl Render for NativeResidentView {
             }
             self.focus_handles.handle(target_slot).focus(window, cx);
         }
+        let ignored_count = self.root.settings.ignored_source_apps.len();
+        while self.focus_handles.settings_unignore_source_apps.len() < ignored_count {
+            self.focus_handles
+                .settings_unignore_source_apps
+                .push(cx.focus_handle());
+        }
+        self.focus_handles
+            .settings_unignore_source_apps
+            .truncate(ignored_count);
         let content = match self.root.surface {
             UiSurface::QuickPicker => self.quick_picker_element(window, cx),
             UiSurface::Library => self.library_element(window, cx),
@@ -5784,7 +6512,7 @@ mod tests {
         guard.track_projection_outcome_events(
             &[UiEvent::PasteFailed {
                 id: 1,
-                reason: "自动粘贴失败".into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
             }],
             true,
             false,
@@ -5826,14 +6554,33 @@ mod tests {
         failed_guard.arm_restore_deactivation();
         failed_guard.track_projection_outcome_events(
             &[UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "无法恢复前台窗口".into(),
+                code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
             }],
             true,
             false,
         );
         assert_eq!(
             failed_guard.route_activation_change(false, true, false),
+            WindowDeactivationRoute::CloseQuickPicker
+        );
+
+        let mut restore_and_paste_failed_guard = PickerActivationGuard::default();
+        restore_and_paste_failed_guard.arm_restore_deactivation();
+        restore_and_paste_failed_guard.track_projection_outcome_events(
+            &[
+                UiEvent::Error {
+                    code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
+                },
+                UiEvent::PasteFailed {
+                    id: 1,
+                    reason: clipboard_domain::PasteFailureReason::ForegroundRestoreFailed,
+                },
+            ],
+            false,
+            true,
+        );
+        assert_eq!(
+            restore_and_paste_failed_guard.route_activation_change(false, true, false),
             WindowDeactivationRoute::CloseQuickPicker
         );
     }
@@ -7020,6 +7767,36 @@ mod tests {
         assert_eq!(unavailable.library.delete_undo_count, 0);
     }
 
+    /// 验证 Library 筛选状态完整传播到 LibraryRoot 视图快照
+    #[test]
+    fn library_root_propagates_kind_and_pinned_filters() {
+        let records = clipboard_domain::fixtures::generate_records(4);
+        let service = ApplicationService::new(
+            FakeHistory::with_records(records),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(ClipKind::Html),
+        )));
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryPinnedFilter(
+            PinnedFilter::PinnedOnly,
+        )));
+
+        let root = ResidentRoot::from_shell(&shell);
+        assert_eq!(root.library.kind_filter(), Some(ClipKind::Html));
+        assert_eq!(root.library.pinned_filter(), PinnedFilter::PinnedOnly);
+
+        shell.handle_input(ShellInput::Pointer(PointerInput::ResetLibraryFilters));
+        let reset = ResidentRoot::from_shell(&shell);
+        assert_eq!(reset.library.kind_filter(), None);
+        assert_eq!(reset.library.pinned_filter(), PinnedFilter::All);
+    }
+
     /// 验证窗口激活守卫只关闭真实失焦且未锁定的可见 Quick Picker
     #[test]
     fn picker_activation_guard_routes_only_real_unlocked_picker_blur() {
@@ -7145,12 +7922,11 @@ mod tests {
         let restore_failed = [
             UiEvent::ClipboardWriteCompleted { id: 1 },
             UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "无法恢复原前台窗口".into(),
+                code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
             },
             UiEvent::PasteFailed {
                 id: 1,
-                reason: "无法恢复原前台窗口".into(),
+                reason: clipboard_domain::PasteFailureReason::ForegroundRestoreFailed,
             },
         ];
         let mut failed = PickerActivationGuard::default();
@@ -7165,7 +7941,7 @@ mod tests {
             UiEvent::ClipboardWriteCompleted { id: 1 },
             UiEvent::PasteFailed {
                 id: 1,
-                reason: "auto_paste_failed".into(),
+                reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
             },
         ];
         let mut reactivated = PickerActivationGuard::default();
@@ -7207,12 +7983,11 @@ mod tests {
 
         let restore_failed = [
             UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "原前台窗口已关闭".into(),
+                code: clipboard_domain::ErrorCode::ForegroundRestoreFailed,
             },
             UiEvent::PasteFailed {
                 id: 1,
-                reason: "原前台窗口已关闭".into(),
+                reason: clipboard_domain::PasteFailureReason::ForegroundWindowGone,
             },
         ];
         let mut failed = PickerActivationGuard::default();
@@ -7225,7 +8000,7 @@ mod tests {
 
         let paste_failed = [UiEvent::PasteFailed {
             id: 1,
-            reason: "auto_paste_failed".into(),
+            reason: clipboard_domain::PasteFailureReason::AutoPasteFailed,
         }];
         let mut reactivated = PickerActivationGuard::default();
         reactivated.arm_restore_deactivation();
@@ -7471,10 +8246,10 @@ mod tests {
         let capabilities = PlatformCapabilities {
             clipboard: CapabilityStatus::Available,
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "自动粘贴权限不可用".into(),
+                reason: CapabilityUnavailableReason::AutoPastePermissionUnavailable,
             },
             foreground_window: CapabilityStatus::Available,
         };
@@ -7490,16 +8265,15 @@ mod tests {
         assert!(chinese.contains("未获得 macOS Accessibility 辅助功能权限"));
         assert!(chinese.contains("自动粘贴权限不可用"));
 
-        let mut unknown = capabilities.clone();
+        let mut unknown = capabilities;
         unknown.clipboard = CapabilityStatus::Unavailable {
-            reason: "平台内部未知原因".into(),
+            reason: CapabilityUnavailableReason::Unknown,
         };
         let unknown_english = capability_summary(&unknown, Locale::EnUs);
         assert!(unknown_english.contains("reason unavailable"));
-        assert!(!unknown_english.contains("平台内部未知原因"));
     }
 
-    /// 能力摘要不得把未知中英文原始原因中的路径或剪贴板正文展示给用户
+    /// 能力摘要在未知原因下仅输出有界本地化通用说明，不泄露任何路径或正文
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-26
@@ -7507,16 +8281,16 @@ mod tests {
     fn capability_summary_redacts_untrusted_reasons_in_both_locales() {
         let capabilities = PlatformCapabilities {
             clipboard: CapabilityStatus::Unavailable {
-                reason: "平台内部错误 /Users/private/secret clipboard-secret-body".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             },
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "Target /Users/private/secret rejected clipboard-secret-body".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             },
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             },
             foreground_window: CapabilityStatus::Unavailable {
-                reason: "仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip".into(),
+                reason: CapabilityUnavailableReason::X11XselOnlyMissingXclip,
             },
         };
 
@@ -7525,8 +8299,6 @@ mod tests {
         assert!(chinese.contains("全局快捷键: 原因不可用"));
         assert!(chinese.contains("未获得 macOS Accessibility 辅助功能权限"));
         assert!(chinese.contains("仅找到 xsel，无法可靠查询 X11 敏感声明，需要 xclip"));
-        assert!(!chinese.contains("/Users/private"));
-        assert!(!chinese.contains("clipboard-secret-body"));
 
         let english = capability_summary(&capabilities, Locale::EnUs);
         assert!(english.contains("Clipboard: reason unavailable"));
@@ -7535,8 +8307,6 @@ mod tests {
         assert!(english.contains(
             "Only xsel is available; xclip is required to check X11 sensitivity markers"
         ));
-        assert!(!english.contains("/Users/private"));
-        assert!(!english.contains("clipboard-secret-body"));
         assert!(!english.chars().any(|ch| {
             ('\u{3400}'..='\u{4DBF}').contains(&ch) || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
         }));
@@ -7650,6 +8420,7 @@ mod tests {
                 locale: SettingsLocale::EnUs,
                 reduced_motion: true,
                 hotkey: Some("Ctrl+Alt+K".into()),
+                auto_check_updates: false,
             })
             .expect("保存持久化设置失败");
         let service = ApplicationService::new(
@@ -7795,6 +8566,144 @@ mod tests {
         assert_eq!(
             runtime.view().ui.tokens,
             VisualTokens::for_scheme(ColorScheme::Light)
+        );
+    }
+
+    #[test]
+    fn settings_root_and_key_routing_support_ignored_source_app_input() {
+        let service = ApplicationService::new(
+            FakeHistory::with_ignored_source_apps(["Zoom", "1Password"]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenSettings);
+        let root = SettingsRoot::from_shell(&shell);
+        assert_eq!(root.ignored_source_apps(), &["1password", "zoom"]);
+
+        shell.handle_tray(TrayCommand::BeginIgnoredSourceAppInput);
+        shell.handle_input(ShellInput::TextInput("Visual".to_owned()));
+        let view = shell.view().clone();
+
+        let key_event = |key: &str, key_char: Option<&str>| KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers::default(),
+                key: key.to_owned(),
+                key_char: key_char.map(str::to_owned),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("space", None)),
+            Some(ShellInput::TextInput("Visual ".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("s", Some("S"))),
+            Some(ShellInput::TextInput("VisualS".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("backspace", None)),
+            Some(ShellInput::TextInput("Visua".to_owned()))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("enter", None)),
+            Some(ShellInput::Key(crate::KeyInput::Enter))
+        );
+        assert_eq!(
+            shell_input_for_key_for_view(&view, &key_event("escape", None)),
+            Some(ShellInput::Escape)
+        );
+    }
+
+    #[test]
+    fn release_url_helpers_gate_url_and_build_platform_open_commands() {
+        use lumaclip_application::update::{UpdateAssetInfo, UpdateErrorCode, UpdateReleaseInfo};
+        let url = "https://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0";
+        let release = UpdateReleaseInfo {
+            version: "0.2.0".to_owned(),
+            release_url: url.to_owned(),
+            asset: UpdateAssetInfo {
+                name: "pkg.tar.gz".to_owned(),
+                download_url:
+                    "https://github.com/kevinjoy89/LumaClip/releases/download/v0.2.0/pkg.tar.gz"
+                        .to_owned(),
+                size_bytes: Some(1024),
+            },
+            checksum_asset: UpdateAssetInfo {
+                name: "pkg.tar.gz.sha256".to_owned(),
+                download_url: "https://objects.githubusercontent.com/lumaclip/pkg.sha256"
+                    .to_owned(),
+                size_bytes: Some(96),
+            },
+        };
+
+        assert_eq!(update_release_url(&UpdateState::Idle, true), None);
+        assert_eq!(
+            update_release_url(&UpdateState::Available(release.clone()), true),
+            None
+        );
+        assert_eq!(
+            update_release_url(&UpdateState::Available(release), false),
+            Some(url)
+        );
+        assert_eq!(
+            update_release_url(
+                &UpdateState::Failed {
+                    code: UpdateErrorCode::UnsupportedInstall,
+                    release_url: Some(url.to_owned()),
+                },
+                true,
+            ),
+            Some(url)
+        );
+
+        assert_eq!(
+            open_release_url_command("macos", url),
+            Ok(("open", vec![url.to_owned()]))
+        );
+        assert_eq!(
+            open_release_url_command("linux", url),
+            Ok(("xdg-open", vec![url.to_owned()]))
+        );
+        assert_eq!(
+            open_release_url_command("windows", url),
+            Ok((
+                "cmd",
+                vec![
+                    "/c".to_owned(),
+                    "start".to_owned(),
+                    String::new(),
+                    url.to_owned(),
+                ],
+            ))
+        );
+        for bad in [
+            "http://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0",
+            "https://evil.example/releases/tag/v0.2.0",
+            "https://github.com/kevinjoy89/LumaClipEvil/releases/tag/v0.2.0",
+            "https://github.com/kevinjoy89/LumaClip/releases/tag/v0.2.0&calc",
+        ] {
+            let expected = if bad.starts_with("http://") {
+                UpdateErrorCode::InsecureUrl
+            } else {
+                UpdateErrorCode::HostDisallowed
+            };
+            assert_eq!(
+                open_release_url_command("windows", bad),
+                Err(expected),
+                "should reject url: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_pasted_source_app_text_strips_control_characters() {
+        assert_eq!(
+            append_pasted_source_app_text("Code", " Helper\r\n\t.app\0"),
+            "Code Helper.app"
         );
     }
 }

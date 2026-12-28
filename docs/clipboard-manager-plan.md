@@ -18,7 +18,7 @@
 
 架构先固定为 Rust 核心 + 一个 UI shell。当前只比较 `Tauri 2 + TypeScript/Svelte` 与 `GPUI` 两条路线。具体优劣见 [两条主架构](architecture-shortlist.md) 和 [专项架构对比](architecture-comparison-gpui-tauri.md)。`Slint`、`Makepad`、`egui/eframe`、`iced` 和 `Rune` 保留为背景资料。核心技术选择是 `rusqlite`、平台原生剪切板适配层、`tray-icon`、`muda` 与 `global-hotkey`。GUI 在架构决策后锁定，不在实现中途切换。选定架构需要通过同一套视觉、IME、焦点、无障碍、冷启动和资源占用指标。`Rune`、`Xilem/Masonry`、`Floem` 和 `Jian` 作为观察项，不因 Star 增长直接进入生产依赖。候选比较见 [GUI 框架选型评估](gui-framework-evaluation.md)，社区证据见 [近两年 Rust 跨平台 GUI 社区调查](../research/rust-gui-community-2024-2026.md)，基础资料见 [GPUI Kit 官方仓库](https://github.com/longbridge/gpui-kit)、[Slint](https://slint.dev/)、[Makepad](https://github.com/makepad/makepad)、[egui 官方仓库](https://github.com/emilk/egui) 和 [Tauri 架构](https://v2.tauri.app/concept/architecture/)。
 
-建议项目使用 `MIT OR Apache-2.0` 双许可证。MIT 提供最简复用路径，Apache-2.0 提供明确的专利授权和专利终止条款，两者都是 Rust 生态常见选择。若希望仓库只保留一个许可证，MIT 更符合“小而美”的定位，Apache-2.0 则更强调贡献者和专利风险边界。
+项目使用单一 `MIT` 许可证，在仓库根目录通过 [LICENSE](../LICENSE) 提供完整许可文本，更符合“小而美”的定位与最简复用路径。
 
 ## 2. 调研范围与证据
 
@@ -403,4 +403,4 @@ Wayland 不能用轮询伪装成完整支持。若 compositor 没有 data-contro
 6. 敏感内容默认不落盘，不生成缩略图，也不进入日志
 7. 首版不提供账号、云同步、网络遥测、数据库加密、导入导出和加密备份
 8. 首版支持简体中文和英文，包含键盘操作、可见焦点、屏幕阅读器语义和减少动效
-9. 项目采用 `MIT OR Apache-2.0` 双许可证
+9. 项目采用 `MIT` 单许可证（根目录 `LICENSE`）

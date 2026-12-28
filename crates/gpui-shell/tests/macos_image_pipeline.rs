@@ -20,6 +20,7 @@ mod macos_tests {
     use lumaclip_application::history::{HistoryClock, PersistentHistory};
     use lumaclip_application::macos::{MacClipboardApi, MacTextCapture, MacTextClipboardAdapter};
     use lumaclip_application::macos_helper::StdioMacPasteboardHelperClipboard;
+    use lumaclip_application::update::UpdateState;
     use lumaclip_application::{
         AsyncThumbnailStore, ClipboardRepresentation, PlatformCapabilities,
         MAX_CLIPBOARD_OBJECT_BYTES,
@@ -457,6 +458,10 @@ guard pasteboard.writeObjects([item]) else {
             library_visible: false,
             capture_paused: false,
             auto_paste_enabled: false,
+            auto_check_updates: false,
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            update_state: UpdateState::Idle,
+            update_in_place_supported: false,
             capabilities: PlatformCapabilities::available(),
             ui: UiState::default(),
             library: LibraryState::default(),
@@ -599,9 +604,7 @@ guard pasteboard.writeObjects([item]) else {
         );
         let events = host.take_ui_events();
         if let Some((code, message)) = events.iter().find_map(|event| match event {
-            clipboard_domain::UiEvent::Error { code, message } => {
-                Some((code.as_str(), message.as_str()))
-            }
+            clipboard_domain::UiEvent::Error { code } => Some((code.as_str(), code.as_str())),
             _ => None,
         }) {
             panic!("端到端宿主产生错误 {code}: {message}");

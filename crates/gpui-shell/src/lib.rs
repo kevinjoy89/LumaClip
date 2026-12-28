@@ -26,15 +26,16 @@ mod tray;
 #[cfg(feature = "native-tray")]
 pub use tray::{NativeTray, NativeTrayError};
 
-pub use ui::localized_unavailable_reason;
 pub use ui::{
-    ColorScheme, FocusTarget, KeyInput, LibraryActionTarget, LibraryRowMetrics, LibraryState,
-    Locale, Localizer, MotionPolicy, PickerAction, PointerInput, QuickPickerState, SemanticNode,
-    StringKey, ThemeMode, UiState, VisualTokens,
+    localized_unavailable_reason, update_error_code_key, ColorScheme, FocusTarget, KeyInput,
+    LibraryActionTarget, LibraryRowMetrics, LibraryState, Locale, Localizer, MotionPolicy,
+    PickerAction, PointerInput, QuickPickerState, SemanticNode, StringKey, ThemeMode, UiState,
+    VisualTokens,
 };
 
-use clipboard_domain::{PasteMode, SearchQuery, UiCommand, UiEvent};
+use clipboard_domain::{ClipKind, PasteMode, PinnedFilter, SearchQuery, UiCommand, UiEvent};
 use lumaclip_application::settings::{Locale as SettingsLocale, ThemeMode as SettingsThemeMode};
+use lumaclip_application::update::{UpdatePort, UpdateService, UpdateState};
 use lumaclip_application::CapabilitiesPort;
 use lumaclip_application::{
     ApplicationService, CapabilityStatus, CaptureSequence, ClipboardObservation,
@@ -88,21 +89,40 @@ const MAX_DISPATCH_PENDING_BYTES_PER_TICK: usize = 4 * 1024 * 1024;
 #[cfg(target_os = "macos")]
 const MAC_CAPABILITIES_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// 构造包含固定条目的检索命令
+/// 构造指定过滤条件的检索命令
 ///
-/// 快速选择器、Library 与刷新路径共用该构造，避免各调用点漏掉固定条目开关
+/// @param text 检索文本
+/// @param offset 分页偏移
+/// @param limit 单页上限
+/// @param kind 可选内容类型筛选
+/// @param pinned_filter 固定状态筛选
+/// @return 检索命令
+fn search_command_with_filters(
+    text: impl Into<String>,
+    offset: u32,
+    limit: u32,
+    kind: Option<ClipKind>,
+    pinned_filter: PinnedFilter,
+) -> UiCommand {
+    UiCommand::Search(SearchQuery {
+        text: text.into(),
+        offset,
+        limit,
+        kind,
+        pinned_filter,
+    })
+}
+
+/// 构造包含固定条目的默认检索命令
+///
+/// 快速选择器与默认刷新路径共用该构造，保持类型与固定状态不过滤
 ///
 /// @param text 检索文本
 /// @param offset 分页偏移
 /// @param limit 单页上限
 /// @return 检索命令
 fn search_command(text: impl Into<String>, offset: u32, limit: u32) -> UiCommand {
-    UiCommand::Search(SearchQuery {
-        text: text.into(),
-        offset,
-        limit,
-        include_pinned: true,
-    })
+    search_command_with_filters(text, offset, limit, None, PinnedFilter::All)
 }
 
 /// 将界面主题模式转换为应用设置主题模式
@@ -177,10 +197,14 @@ pub enum SettingsAction {
     LocaleEnUs,
     /// 开始录入新的全局快捷键
     Hotkey,
+    /// 切换启动时自动检查在线更新
+    AutoCheckUpdates,
+    /// 手动检查在线更新
+    CheckForUpdates,
 }
 
 /// 设置页动作的展示与键盘遍历顺序
-pub const SETTINGS_ACTIONS: [SettingsAction; 9] = [
+pub const SETTINGS_ACTIONS: [SettingsAction; 11] = [
     SettingsAction::AutoPaste,
     SettingsAction::PauseCapture,
     SettingsAction::ReducedMotion,
@@ -190,6 +214,8 @@ pub const SETTINGS_ACTIONS: [SettingsAction; 9] = [
     SettingsAction::LocaleZhCn,
     SettingsAction::LocaleEnUs,
     SettingsAction::Hotkey,
+    SettingsAction::AutoCheckUpdates,
+    SettingsAction::CheckForUpdates,
 ];
 
 impl SettingsAction {
@@ -207,6 +233,8 @@ impl SettingsAction {
             Self::LocaleZhCn => "settings-locale-zh",
             Self::LocaleEnUs => "settings-locale-en",
             Self::Hotkey => "settings-hotkey",
+            Self::AutoCheckUpdates => "settings-auto-check-updates",
+            Self::CheckForUpdates => "settings-check-for-updates",
         }
     }
 
@@ -229,6 +257,10 @@ impl SettingsAction {
             Self::LocaleZhCn => TrayCommand::SetLocale(Locale::ZhCn),
             Self::LocaleEnUs => TrayCommand::SetLocale(Locale::EnUs),
             Self::Hotkey => TrayCommand::BeginHotkeyInput,
+            Self::AutoCheckUpdates => TrayCommand::SetAutoCheckUpdates {
+                enabled: !view.auto_check_updates,
+            },
+            Self::CheckForUpdates => TrayCommand::CheckForUpdates,
         }
     }
 }
@@ -281,6 +313,10 @@ pub enum TrayCommand {
     BeginHotkeyInput,
     /// 用户明确提交新的全局快捷键
     ConfigureHotkey { shortcut: String },
+    /// 进入忽略来源应用录入状态
+    BeginIgnoredSourceAppInput,
+    /// 设置来源应用的持久忽略状态
+    SetSourceAppIgnored { process_name: String, ignored: bool },
     /// 清理普通历史并保留固定条目
     ClearHistory,
     /// 请求清空全部历史并显示确认状态
@@ -289,6 +325,12 @@ pub enum TrayCommand {
     ConfirmClearAll,
     /// 取消清空全部历史
     CancelClearAll,
+    /// 手动检查在线更新
+    CheckForUpdates,
+    /// 在发现新版本后由用户确认下载并应用更新
+    DownloadAndUpdate,
+    /// 设置启动时是否自动检查在线更新
+    SetAutoCheckUpdates { enabled: bool },
     /// 退出常驻进程
     Quit,
 }
@@ -315,6 +357,14 @@ pub struct ShellView {
     pub capture_paused: bool,
     /// 是否在写回后尝试自动粘贴
     pub auto_paste_enabled: bool,
+    /// 是否在启动时自动检查在线更新（默认关闭）
+    pub auto_check_updates: bool,
+    /// 当前应用版本号
+    pub current_version: String,
+    /// 当前在线更新状态
+    pub update_state: UpdateState,
+    /// 当前环境是否支持原地替换更新
+    pub update_in_place_supported: bool,
     /// 当前平台能力状态
     pub capabilities: PlatformCapabilities,
     /// 视觉、焦点、语义和列表交互状态
@@ -532,9 +582,11 @@ impl ResidentEvent {
                 UiEvent::ClipboardAdded(record)
                 | UiEvent::ClipboardUpdated(record)
                 | UiEvent::ClipboardRestored(record) => record_payload_bytes(record),
-                UiEvent::PasteFailed { reason, .. } => reason.len(),
+                UiEvent::PasteFailed { .. } | UiEvent::Error { .. } => 0,
                 UiEvent::SourceAppIgnoreChanged { process_name, .. } => process_name.len(),
-                UiEvent::Error { code, message } => code.len().saturating_add(message.len()),
+                UiEvent::IgnoredSourceAppsChanged { apps } => {
+                    apps.iter().map(String::len).sum::<usize>()
+                }
                 UiEvent::ClipboardDeleted { .. }
                 | UiEvent::DeleteUndoAvailable { .. }
                 | UiEvent::DeleteUndoUnavailable
@@ -1185,7 +1237,7 @@ impl ResidentRuntime {
             .any(|event| matches!(event, UiEvent::PasteFailed { .. }));
         let selection_restore_failed = selection_flow
             && events.iter().any(|event| {
-                matches!(event, UiEvent::Error { code, .. } if code == "foreground_restore_failed")
+                matches!(event, UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed)
             });
         if paste_failed || selection_restore_failed {
             self.host_wake_requested = true;
@@ -1401,8 +1453,7 @@ fn dispatch_async_runtime_event(
             Ok(()) => host.take_ui_events(),
             Err(error) => {
                 let event = UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: clipboard_domain::ErrorCode::from_code(&error.code),
                 };
                 host.apply_service_event(event);
                 host.take_ui_events()
@@ -1412,8 +1463,7 @@ fn dispatch_async_runtime_event(
             Ok(()) => host.take_ui_events(),
             Err(error) => {
                 let event = UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: clipboard_domain::ErrorCode::from_code(&error.code),
                 };
                 host.apply_service_event(event);
                 host.take_ui_events()
@@ -1427,8 +1477,7 @@ fn dispatch_async_runtime_event(
             Ok(()) => host.take_ui_events(),
             Err(error) => {
                 let event = UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: clipboard_domain::ErrorCode::from_code(&error.code),
                 };
                 host.apply_service_event(event);
                 host.take_ui_events()
@@ -1597,10 +1646,10 @@ impl HotkeyCapabilityHandle {
     ///
     /// @return 最近一次注册结果对应的能力状态
     pub fn current(&self) -> CapabilityStatus {
-        self.status
+        *self
+            .status
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 }
 
@@ -1891,6 +1940,7 @@ pub struct GpuiResidentShell {
     hotkey_registered: bool,
     thumbnail_cache: Option<ThumbnailCache>,
     thumbnail_keys: HashMap<i64, String>,
+    update_service: UpdateService,
 }
 
 impl GpuiResidentShell {
@@ -1908,14 +1958,18 @@ impl GpuiResidentShell {
         ui.set_locale(ui_locale(settings.locale));
         ui.set_reduced_motion(settings.reduced_motion);
         ui.registered_hotkey = registered_hotkey.unwrap_or_default();
+        ui.set_ignored_source_apps(service.ignored_source_apps());
         if let Some(degradation) = service.settings_degradation() {
             ui.apply_event(&UiEvent::Error {
-                code: degradation.code.clone(),
-                message: degradation.message.clone(),
+                code: clipboard_domain::ErrorCode::from_code(&degradation.code),
             });
         }
         let capture_paused = service.capture_paused();
         let auto_paste_enabled = service.auto_paste_enabled();
+        let auto_check_updates = settings.auto_check_updates;
+        let current_version = env!("CARGO_PKG_VERSION").to_owned();
+        let update_service = UpdateService::disabled(current_version.clone());
+        let update_in_place_supported = update_service.supports_in_place_update();
         let capture_gate = CaptureGate::with_sequence(service.capture_sequence());
         capture_gate.set_paused(capture_paused);
         Self {
@@ -1928,6 +1982,10 @@ impl GpuiResidentShell {
                 library_visible: false,
                 capture_paused,
                 auto_paste_enabled,
+                auto_check_updates,
+                current_version,
+                update_state: UpdateState::Idle,
+                update_in_place_supported,
                 capabilities,
                 ui,
                 library: LibraryState::default(),
@@ -1936,7 +1994,54 @@ impl GpuiResidentShell {
             hotkey_registered,
             thumbnail_cache: None,
             thumbnail_keys: HashMap::new(),
+            update_service,
         }
+    }
+
+    /// 注入在线更新端口（测试或原生入口替换默认禁用端口）
+    pub fn with_update_port<U>(mut self, port: U) -> Self
+    where
+        U: UpdatePort + 'static,
+    {
+        self.update_service =
+            UpdateService::current_platform(self.view.current_version.clone(), port);
+        self.view.update_in_place_supported = self.update_service.supports_in_place_update();
+        self.view.update_state = self.update_service.state().clone();
+        self
+    }
+
+    /// 返回当前在线更新状态
+    pub fn update_state(&self) -> &UpdateState {
+        &self.view.update_state
+    }
+
+    /// 仅当 `auto_check_updates` 已开启时执行启动期更新检查
+    pub fn maybe_check_updates_on_startup(&mut self) {
+        if self
+            .update_service
+            .run_startup_check_if_enabled(self.view.auto_check_updates)
+            .is_some()
+        {
+            self.sync_update_state();
+        }
+    }
+
+    /// 设置是否在启动时自动检查更新并持久化
+    pub fn set_auto_check_updates(&mut self, enabled: bool) -> Vec<UiEvent> {
+        let events = self.service.set_auto_check_updates(enabled);
+        self.view.auto_check_updates = enabled;
+        self.apply_events(&events);
+        events
+    }
+
+    /// 同步在线更新状态与本地化状态提示
+    fn sync_update_state(&mut self) {
+        self.view.update_state = self.update_service.state().clone();
+        self.view.update_in_place_supported = self.update_service.supports_in_place_update();
+        self.view.ui.status_message = Some(
+            Localizer::new(self.view.ui.locale)
+                .update_status_text(&self.view.update_state, self.view.update_in_place_supported),
+        );
     }
 
     /// 注入异步缩略图缓存并返回更新后的常驻壳
@@ -2210,16 +2315,27 @@ impl GpuiResidentShell {
             .invalidate_suppressed_writeback_for_event_revision(sequence, revision);
     }
 
+    /// 构造当前 Library 搜索与筛选条件的检索命令
+    fn library_search_command(&self) -> UiCommand {
+        search_command_with_filters(
+            self.view.library.search_text.clone(),
+            0,
+            u32::MAX,
+            self.view.library.kind_filter,
+            self.view.library.pinned_filter,
+        )
+    }
+
     /// 在采集或保留清理改变历史后刷新当前页面，避免界面残留已删除的旧条目
     fn refresh_current_search(&mut self) {
-        let (text, limit) = if self.view.library_visible {
-            (self.view.library.search_text.clone(), u32::MAX)
+        let command = if self.view.library_visible {
+            self.library_search_command()
         } else {
             // 保留选择器已加载的窗口大小，避免后台采集把已翻过的结果页缩回首页
             let loaded = self.view.ui.picker.results.len().max(100) as u32;
-            (self.view.ui.picker.search_text.clone(), loaded)
+            search_command(self.view.ui.picker.search_text.clone(), 0, loaded)
         };
-        let events = self.service.handle(search_command(text, 0, limit));
+        let events = self.service.handle(command);
         self.apply_events(&events);
     }
 
@@ -2313,6 +2429,10 @@ impl GpuiResidentShell {
                     self.view.ui.cancel_hotkey_input();
                     return Vec::new();
                 }
+                if self.view.ui.ignored_source_app_input_active {
+                    self.view.ui.cancel_ignored_source_app_input();
+                    return Vec::new();
+                }
                 if self.view.settings_visible {
                     let events = self.cancel_clear_all_confirmation();
                     self.service.cancel_pending_foreground_restore();
@@ -2365,14 +2485,18 @@ impl GpuiResidentShell {
                     self.view.ui.hotkey_draft = text;
                     return Vec::new();
                 }
+                if self.view.ui.ignored_source_app_input_active {
+                    self.view.ui.ignored_source_app_draft = text;
+                    return Vec::new();
+                }
                 self.view.ui.set_search_text(text.clone());
                 self.view.library.set_search_text(text.clone());
-                let limit = if self.view.library_visible {
-                    u32::MAX
+                let command = if self.view.library_visible {
+                    self.library_search_command()
                 } else {
-                    100
+                    search_command(text, 0, 100)
                 };
-                let events = self.service.handle(search_command(text, 0, limit));
+                let events = self.service.handle(command);
                 self.apply_events(&events);
                 events
             }
@@ -2426,6 +2550,19 @@ impl GpuiResidentShell {
                 }
                 KeyInput::Enter => self.handle_tray(TrayCommand::ConfigureHotkey {
                     shortcut: self.view.ui.hotkey_draft.clone(),
+                }),
+                _ => Vec::new(),
+            };
+        }
+        if self.view.ui.ignored_source_app_input_active {
+            return match key {
+                KeyInput::Escape => {
+                    self.view.ui.cancel_ignored_source_app_input();
+                    Vec::new()
+                }
+                KeyInput::Enter => self.handle_tray(TrayCommand::SetSourceAppIgnored {
+                    process_name: self.view.ui.ignored_source_app_draft.clone(),
+                    ignored: true,
                 }),
                 _ => Vec::new(),
             };
@@ -2720,6 +2857,28 @@ impl GpuiResidentShell {
                     self.apply_events(&events);
                     return events;
                 }
+                PointerInput::SetLibraryKindFilter(kind) => {
+                    self.view.library.set_kind_filter(kind);
+                    let events = self.service.handle(self.library_search_command());
+                    self.apply_events(&events);
+                    self.reconcile_library_focus();
+                    return events;
+                }
+                PointerInput::SetLibraryPinnedFilter(filter) => {
+                    self.view.library.set_pinned_filter(filter);
+                    let events = self.service.handle(self.library_search_command());
+                    self.apply_events(&events);
+                    self.reconcile_library_focus();
+                    return events;
+                }
+                PointerInput::ResetLibraryFilters => {
+                    self.view.library.reset_filters();
+                    self.view.ui.set_search_text(String::new());
+                    let events = self.service.handle(self.library_search_command());
+                    self.apply_events(&events);
+                    self.reconcile_library_focus();
+                    return events;
+                }
                 PointerInput::CloseClicked => {
                     let events = self.cancel_clear_all_confirmation();
                     self.service.cancel_pending_foreground_restore();
@@ -2930,7 +3089,7 @@ impl GpuiResidentShell {
             matches!(event, UiEvent::PasteFailed { id, .. } if *id == selected_id)
                 || matches!(
                     event,
-                    UiEvent::Error { code, .. } if code == "foreground_restore_failed"
+                    UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ForegroundRestoreFailed
                 )
         });
         let cancel_events = self.cancel_clear_all_confirmation();
@@ -2986,11 +3145,7 @@ impl GpuiResidentShell {
                 self.view.ui.set_picker_locked(false);
                 self.view.ui.reset_library_focus();
                 self.view.library.clear_selection();
-                events.extend(self.service.handle(search_command(
-                    self.view.library.search_text.clone(),
-                    0,
-                    u32::MAX,
-                )));
+                events.extend(self.service.handle(self.library_search_command()));
                 self.apply_events(&events);
                 self.refresh_capabilities();
                 events
@@ -3055,6 +3210,28 @@ impl GpuiResidentShell {
                 self.view.ui.finish_hotkey_input(requested);
                 events
             }
+            TrayCommand::BeginIgnoredSourceAppInput => {
+                self.view.settings_visible = true;
+                self.view.ui.begin_ignored_source_app_input();
+                Vec::new()
+            }
+            TrayCommand::SetSourceAppIgnored {
+                process_name,
+                ignored,
+            } => {
+                let events = self.service.handle(UiCommand::SetSourceAppIgnored {
+                    process_name,
+                    ignored,
+                });
+                self.apply_events(&events);
+                let has_error = events
+                    .iter()
+                    .any(|event| matches!(event, UiEvent::Error { .. }));
+                if ignored && !has_error {
+                    self.view.ui.finish_ignored_source_app_input();
+                }
+                events
+            }
             TrayCommand::ClearHistory => {
                 let events = self.service.handle(UiCommand::ClearHistory);
                 self.apply_events(&events);
@@ -3081,21 +3258,39 @@ impl GpuiResidentShell {
                 self.apply_events(&events);
                 events
             }
-            TrayCommand::Quit => {
-                let mut events = self.cancel_clear_all_confirmation();
-                self.service.cancel_pending_foreground_restore();
-                self.view.running = false;
-                self.view.quick_picker_visible = false;
-                self.view.settings_visible = false;
-                self.view.library_visible = false;
-                self.view.ui.set_picker_locked(false);
-                if self.service.discard_delete_undo() {
-                    events.push(UiEvent::DeleteUndoUnavailable);
-                }
-                self.apply_events(&events);
+            TrayCommand::CheckForUpdates => {
+                let events = self.handle_tray(TrayCommand::OpenSettings);
+                self.update_service.check_for_updates();
+                self.sync_update_state();
                 events
             }
+            TrayCommand::DownloadAndUpdate => {
+                self.update_service.download_and_apply();
+                self.sync_update_state();
+                if matches!(self.update_service.state(), UpdateState::Applying { .. }) {
+                    return self.begin_graceful_exit();
+                }
+                Vec::new()
+            }
+            TrayCommand::SetAutoCheckUpdates { enabled } => self.set_auto_check_updates(enabled),
+            TrayCommand::Quit => self.begin_graceful_exit(),
         }
+    }
+
+    /// 清理瞬态会话状态并标记壳准备优雅退出
+    fn begin_graceful_exit(&mut self) -> Vec<UiEvent> {
+        let mut events = self.cancel_clear_all_confirmation();
+        self.service.cancel_pending_foreground_restore();
+        self.view.running = false;
+        self.view.quick_picker_visible = false;
+        self.view.settings_visible = false;
+        self.view.library_visible = false;
+        self.view.ui.set_picker_locked(false);
+        if self.service.discard_delete_undo() {
+            events.push(UiEvent::DeleteUndoUnavailable);
+        }
+        self.apply_events(&events);
+        events
     }
 
     /// 将应用服务事件同步到壳视图状态
@@ -3125,9 +3320,13 @@ impl GpuiResidentShell {
             if let UiEvent::SearchPage(page) = event {
                 self.view.quick_picker_empty = page.items.is_empty();
                 // 无过滤且结果页已覆盖全部历史时，可以安全移除已清理条目的缩略图映射
-                if self.view.ui.picker.search_text.is_empty()
-                    && page.total as usize <= page.items.len()
-                {
+                let unfiltered = if self.view.library_visible {
+                    self.view.library.search_text.is_empty()
+                        && !self.view.library.has_active_filters()
+                } else {
+                    self.view.ui.picker.search_text.is_empty()
+                };
+                if unfiltered && page.total as usize <= page.items.len() {
                     let live_ids = page
                         .items
                         .iter()
@@ -3408,12 +3607,16 @@ mod tests {
 
         let failed = shell.handle_input(ShellInput::GlobalHotkey);
         assert!(failed.iter().any(
-            |event| matches!(event, UiEvent::Error { code, .. } if code == "hotkey_conflict")
+            |event| matches!(event, UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::HotkeyConflict)
         ));
         assert!(!shell.view().quick_picker_visible);
 
         shell.handle_tray(TrayCommand::OpenSettings);
-        for _ in 0..SETTINGS_ACTIONS.len() - 1 {
+        let hotkey_index = SETTINGS_ACTIONS
+            .iter()
+            .position(|action| *action == SettingsAction::Hotkey)
+            .expect("SETTINGS_ACTIONS 应包含 Hotkey");
+        for _ in 0..hotkey_index {
             shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
         }
         shell.handle_input(ShellInput::Key(KeyInput::Enter));
@@ -3473,7 +3676,7 @@ mod tests {
         assert!(shell.ui_state().hotkey_input_active);
         assert_eq!(shell.ui_state().hotkey_draft, new);
         assert!(events.iter().any(
-            |event| matches!(event, UiEvent::Error { code, .. } if code == "hotkey_conflict")
+            |event| matches!(event, UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::HotkeyConflict)
         ));
     }
 
@@ -3493,7 +3696,11 @@ mod tests {
         .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
         shell.handle_tray(TrayCommand::OpenSettings);
-        for _ in 0..SETTINGS_ACTIONS.len() - 1 {
+        let hotkey_index = SETTINGS_ACTIONS
+            .iter()
+            .position(|action| *action == SettingsAction::Hotkey)
+            .expect("SETTINGS_ACTIONS 应包含 Hotkey");
+        for _ in 0..hotkey_index {
             shell.handle_input(ShellInput::Key(KeyInput::ArrowDown));
         }
         shell.handle_input(ShellInput::Key(KeyInput::Enter));
@@ -4009,7 +4216,7 @@ mod tests {
 
         shell.apply_events(&[UiEvent::PasteFailed {
             id: added.id,
-            reason: "权限不足".into(),
+            reason: clipboard_domain::PasteFailureReason::PermissionDenied,
         }]);
         assert_eq!(
             shell.ui_state().status_message.as_deref(),
@@ -4088,10 +4295,15 @@ mod tests {
 
         assert_eq!(
             events,
-            vec![UiEvent::SourceAppIgnoreChanged {
-                process_name: "editor".into(),
-                ignored: true,
-            }]
+            vec![
+                UiEvent::SourceAppIgnoreChanged {
+                    process_name: "editor".into(),
+                    ignored: true,
+                },
+                UiEvent::IgnoredSourceAppsChanged {
+                    apps: vec!["editor".into()],
+                },
+            ]
         );
     }
 
@@ -4155,7 +4367,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
         assert_eq!(ui_record_ids(&shell.view().library.results), [1]);
     }
@@ -4186,7 +4398,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
         shell.handle_tray(TrayCommand::OpenLibrary);
         assert_eq!(ui_record_ids(&shell.view().library.results), [1]);
@@ -4201,7 +4413,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
 
         shell.handle_tray(TrayCommand::OpenLibrary);
@@ -4219,7 +4431,7 @@ mod tests {
         let events = shell.handle_tray(TrayCommand::ConfirmClearAll);
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "clear_all_confirmation_required"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::ClearAllConfirmationRequired
         )));
     }
 
@@ -4281,8 +4493,7 @@ mod tests {
         assert!(runtime.is_projection_driven());
         handle
             .send(ResidentEvent::Service(UiEvent::Error {
-                code: "startup_degraded".into(),
-                message: "历史存储发生降级".into(),
+                code: clipboard_domain::ErrorCode::StartupDegraded,
             }))
             .expect("异步运行时通道应可接收服务事件");
 
@@ -4291,7 +4502,7 @@ mod tests {
         let events = runtime.take_ui_events();
         assert!(events.iter().any(|event| matches!(
             event,
-            UiEvent::Error { code, .. } if code == "startup_degraded"
+            UiEvent::Error { code } if *code == clipboard_domain::ErrorCode::StartupDegraded
         )));
         assert!(runtime.take_ui_events().is_empty());
 
@@ -4698,23 +4909,18 @@ mod tests {
         let mut ui = crate::UiState::default();
         ui.set_locale(Locale::EnUs);
         ui.apply_event(&UiEvent::Error {
-            code: "hotkey_conflict".into(),
-            message: "快捷键已被占用".into(),
+            code: clipboard_domain::ErrorCode::HotkeyConflict,
         });
 
         let message = ui.status_message.clone().unwrap_or_default();
         assert!(message.contains("shortcut"), "实际提示：{message}");
         assert!(!message.contains("快捷键"));
 
-        // 未识别的稳定错误码只显示通用失败提示，不直接回显平台原始说明
+        // 未识别的稳定错误码在领域边界收敛为 Unknown，仅显示通用失败提示
         ui.apply_event(&UiEvent::Error {
-            code: "unmapped_code".into(),
-            message: "原始说明".into(),
+            code: clipboard_domain::ErrorCode::from_code("unmapped_code"),
         });
-        assert_eq!(
-            ui.status_message.as_deref(),
-            Some("Operation failed (error code: unmapped_code)")
-        );
+        assert_eq!(ui.status_message.as_deref(), Some("Operation failed"));
     }
 
     /// 验证未知错误码不会把原始说明中的路径或剪切板正文展示到界面
@@ -4723,49 +4929,36 @@ mod tests {
     /// @since 2026-12-24
     #[test]
     fn unknown_error_codes_hide_raw_paths_and_clipboard_content() {
-        let raw_message = "/Users/secret clipboard-secret-body";
-
         let mut zh = UiState::default();
         zh.apply_event(&UiEvent::Error {
-            code: "dependency_failure".into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code("dependency_failure"),
         });
         let zh_message = zh.status_message.as_deref().unwrap_or_default();
-        assert_eq!(zh_message, "操作失败（错误码：dependency_failure）");
-        assert!(zh_message.contains("dependency_failure"));
-        assert!(zh_message.contains("操作失败"));
+        assert_eq!(zh_message, "操作失败");
         assert!(!zh_message.contains("/Users/secret"));
         assert!(!zh_message.contains("clipboard-secret-body"));
 
         let mut en = UiState::default();
         en.set_locale(Locale::EnUs);
         en.apply_event(&UiEvent::Error {
-            code: "dependency_failure".into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code("dependency_failure"),
         });
         let en_message = en.status_message.as_deref().unwrap_or_default();
-        assert_eq!(
-            en_message,
-            "Operation failed (error code: dependency_failure)"
-        );
-        assert!(en_message.contains("dependency_failure"));
-        assert!(en_message.contains("Operation failed"));
+        assert_eq!(en_message, "Operation failed");
         assert!(!en_message.contains("/Users/secret"));
         assert!(!en_message.contains("clipboard-secret-body"));
 
         let untrusted_code = "/Users/private/secret/clip.txt clipboard-secret-body";
         let mut untrusted_zh = UiState::default();
         untrusted_zh.apply_event(&UiEvent::Error {
-            code: untrusted_code.into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code(untrusted_code),
         });
         assert_eq!(untrusted_zh.status_message.as_deref(), Some("操作失败"));
 
         let mut untrusted_en = UiState::default();
         untrusted_en.set_locale(Locale::EnUs);
         untrusted_en.apply_event(&UiEvent::Error {
-            code: untrusted_code.into(),
-            message: raw_message.into(),
+            code: clipboard_domain::ErrorCode::from_code(untrusted_code),
         });
         assert_eq!(
             untrusted_en.status_message.as_deref(),
@@ -4779,11 +4972,10 @@ mod tests {
     /// @since 2026-12-26
     #[test]
     fn settings_error_codes_localize_without_exposing_raw_messages() {
-        let raw_message = "open /Users/private/secret/settings failed: clipboard-secret-body";
         let cases = [
             (
                 "settings_read_failed",
-                "无法读取设置",
+                "设置文件无法读取",
                 "unable to read the settings",
             ),
             (
@@ -4798,15 +4990,14 @@ mod tests {
             ),
             (
                 "settings_write_failed",
-                "无法保存设置",
+                "设置文件无法保存",
                 "unable to save settings",
             ),
         ];
         for (code, chinese_fragment, english_fragment) in cases {
             let mut zh = UiState::default();
             zh.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: raw_message.into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             let zh_message = zh.status_message.as_deref().unwrap_or_default();
             assert!(
@@ -4827,8 +5018,7 @@ mod tests {
             let mut en = UiState::default();
             en.set_locale(Locale::EnUs);
             en.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: raw_message.into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             let en_message = en.status_message.as_deref().unwrap_or_default();
             assert!(
@@ -6014,7 +6204,9 @@ mod tests {
                         id: failed_id,
                         reason,
                     }
-                ] if *write_id == record.id && *failed_id == record.id && reason == "权限不足"
+                ] if *write_id == record.id
+                    && *failed_id == record.id
+                    && *reason == clipboard_domain::PasteFailureReason::PermissionDenied
             ),
             "实际事件：{events:?}"
         );
@@ -6045,7 +6237,10 @@ mod tests {
             FakeClipboard::default(),
             FakeForeground::default(),
             FakeAutoPaste::default(),
-            FakeCapabilities::degraded("auto_paste", "自动粘贴权限不可用"),
+            FakeCapabilities::degraded(
+                "auto_paste",
+                lumaclip_application::CapabilityUnavailableReason::AutoPastePermissionUnavailable,
+            ),
         )
         .with_hotkey(FakeGlobalHotkey::default());
         let mut shell = GpuiResidentShell::new(service);
@@ -6064,7 +6259,7 @@ mod tests {
         let message = shell.ui_state().status_message.clone().unwrap_or_default();
         assert_eq!(
             message,
-            "Clipboard updated; automatic paste failed: Automatic paste permission is unavailable"
+            "Clipboard updated; automatic paste failed: The automatic paste backend is unavailable on this platform"
         );
         assert!(!contains_cjk_for_test(&message), "实际提示：{message}");
     }
@@ -6218,22 +6413,20 @@ mod tests {
             let mut en = UiState::default();
             en.set_locale(Locale::EnUs);
             en.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: "平台原始中文原因".into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             assert_eq!(en.status_message.as_deref(), Some(english), "code={code}");
             assert!(!contains_cjk_for_test(english));
 
             let mut zh = UiState::default();
             zh.apply_event(&UiEvent::Error {
-                code: code.into(),
-                message: "平台原始中文原因".into(),
+                code: clipboard_domain::ErrorCode::from_code(code),
             });
             assert_eq!(zh.status_message.as_deref(), Some(chinese), "code={code}");
         }
     }
 
-    /// 验证自动粘贴失败原因在英文界面映射已知原因并约束未知后备
+    /// 验证自动粘贴失败原因在英文界面映射强类型枚举并约束未知后备
     ///
     /// @author LumaClip Contributors
     /// @since 2026-12-25
@@ -6243,7 +6436,7 @@ mod tests {
         en.set_locale(Locale::EnUs);
         en.apply_event(&UiEvent::PasteFailed {
             id: 1,
-            reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+            reason: clipboard_domain::PasteFailureReason::AccessibilityRequired,
         });
         let message = en.status_message.clone().unwrap_or_default();
         assert!(message.contains("Clipboard updated"));
@@ -6256,7 +6449,7 @@ mod tests {
 
         en.apply_event(&UiEvent::PasteFailed {
             id: 2,
-            reason: "权限不足".into(),
+            reason: clipboard_domain::PasteFailureReason::PermissionDenied,
         });
         let message = en.status_message.clone().unwrap_or_default();
         assert!(
@@ -6267,7 +6460,7 @@ mod tests {
 
         en.apply_event(&UiEvent::PasteFailed {
             id: 3,
-            reason: "平台内部未知原因".into(),
+            reason: clipboard_domain::PasteFailureReason::Unknown,
         });
         assert_eq!(
             en.status_message.as_deref(),
@@ -6276,30 +6469,19 @@ mod tests {
 
         en.apply_event(&UiEvent::PasteFailed {
             id: 4,
-            reason: "Target application rejected paste".into(),
+            reason: clipboard_domain::PasteFailureReason::from_code(
+                "Target application rejected paste",
+            ),
         });
         assert_eq!(
             en.status_message.as_deref(),
             Some("Clipboard updated; automatic paste failed: reason unavailable")
         );
 
-        en.apply_event(&UiEvent::PasteFailed {
-            id: 5,
-            reason: "Target /Users/private/secret rejected clipboard-secret-body".into(),
-        });
-        let message = en.status_message.clone().unwrap_or_default();
-        assert_eq!(
-            message,
-            "Clipboard updated; automatic paste failed: reason unavailable"
-        );
-        assert!(!message.contains("/Users/private"));
-        assert!(!message.contains("clipboard-secret-body"));
-        assert!(!contains_cjk_for_test(&message));
-
         let mut zh = UiState::default();
         zh.apply_event(&UiEvent::PasteFailed {
             id: 6,
-            reason: "权限不足".into(),
+            reason: clipboard_domain::PasteFailureReason::PermissionDenied,
         });
         assert_eq!(
             zh.status_message.as_deref(),
@@ -6308,7 +6490,7 @@ mod tests {
 
         zh.apply_event(&UiEvent::PasteFailed {
             id: 7,
-            reason: "平台内部未知原因".into(),
+            reason: clipboard_domain::PasteFailureReason::Unknown,
         });
         assert_eq!(
             zh.status_message.as_deref(),
@@ -6317,16 +6499,9 @@ mod tests {
 
         zh.apply_event(&UiEvent::PasteFailed {
             id: 8,
-            reason: "Unknown /Users/private/secret clipboard-secret-body".into(),
-        });
-        let message = zh.status_message.clone().unwrap_or_default();
-        assert_eq!(message, "剪切板已写回，自动粘贴失败：原因不可用");
-        assert!(!message.contains("/Users/private"));
-        assert!(!message.contains("clipboard-secret-body"));
-
-        zh.apply_event(&UiEvent::PasteFailed {
-            id: 9,
-            reason: "目标应用拒绝 /Users/private/secret 的 clipboard-secret-body".into(),
+            reason: clipboard_domain::PasteFailureReason::from_code(
+                "Unknown /Users/private/secret clipboard-secret-body",
+            ),
         });
         let message = zh.status_message.clone().unwrap_or_default();
         assert_eq!(message, "剪切板已写回，自动粘贴失败：原因不可用");
@@ -6339,125 +6514,201 @@ mod tests {
     /// @author LumaClip Contributors
     /// @since 2026-12-25
     #[test]
-    fn localized_unavailable_reason_maps_known_reasons_and_keeps_bounded_fallback() {
+    fn localized_unavailable_reason_maps_typed_reasons_in_both_locales() {
+        use lumaclip_application::CapabilityUnavailableReason;
+
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "未获得 macOS Accessibility 辅助功能权限"),
+            localized_unavailable_reason(
+                Locale::EnUs,
+                CapabilityUnavailableReason::MacosAccessibilityRequired
+            ),
             "Accessibility permission is required"
         );
         assert_eq!(
             localized_unavailable_reason(
                 Locale::EnUs,
-                "Wayland compositor 安全策略不保证自动粘贴，请手动粘贴"
+                CapabilityUnavailableReason::WaylandAutoPasteUnsupported
             ),
             "The Wayland compositor does not guarantee automatic paste. Paste manually"
         );
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "auto_paste_failed"),
-            "Automatic paste failed. Paste manually"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "没有可恢复的 macOS 前台应用"),
-            "There is no previous macOS foreground application to restore"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "权限不足"),
-            "权限不足"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "native_clipboard_unavailable"),
-            "原生剪切板在当前桌面会话不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "平台内部未知原因"),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "Target app rejected paste"),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "平台内部未知原因"),
-            "原因不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "Target app rejected paste"),
-            "原因不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "Target /Users/private/secret rejected clipboard-secret-body"
-            ),
-            "reason unavailable"
-        );
-        assert_eq!(
             localized_unavailable_reason(
                 Locale::ZhCn,
-                "目标 /Users/private/secret 拒绝 clipboard-secret-body"
+                CapabilityUnavailableReason::MacosAccessibilityRequired
             ),
+            "未获得 macOS Accessibility 辅助功能权限"
+        );
+        assert_eq!(
+            localized_unavailable_reason(Locale::EnUs, CapabilityUnavailableReason::Unknown),
+            "reason unavailable"
+        );
+        assert_eq!(
+            localized_unavailable_reason(Locale::ZhCn, CapabilityUnavailableReason::Unknown),
             "原因不可用"
         );
         assert_eq!(
             localized_unavailable_reason(
                 Locale::EnUs,
-                "全局快捷键暂时不可用（/Users/private/secret），其他功能仍可使用"
-            ),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "全局快捷键暂时不可用（clipboard_secret_body），其他功能仍可使用"
-            ),
-            "reason unavailable"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::ZhCn,
-                "全局快捷键暂时不可用（/Users/private/secret），其他功能仍可使用"
-            ),
-            "原因不可用"
-        );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "AppKit NSPasteboard 不可用，无法安全读取剪切板敏感声明；pbpaste/pbcopy 仅保留纯文本写回"
+                CapabilityUnavailableReason::MacosPasteboardFallbackPlainTextOnly
             ),
             "AppKit NSPasteboard is unavailable; clipboard sensitivity markers cannot be read safely and pbpaste/pbcopy only support plain-text writeback"
         );
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "macOS 原生热键端口等待宿主消息循环接入"),
+            localized_unavailable_reason(
+                Locale::EnUs,
+                CapabilityUnavailableReason::MacosHotkeyLoopNotConnected
+            ),
             "The macOS global shortcut service is not connected"
         );
         assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "当前平台未接入全局快捷键边界"),
+            localized_unavailable_reason(
+                Locale::EnUs,
+                CapabilityUnavailableReason::GlobalHotkeyBoundaryNotConnected
+            ),
             "The global shortcut interface is not connected on this platform"
         );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "当前 Wayland 会话未提供可靠的自动粘贴能力"),
-            "Reliable automatic paste is unavailable in this Wayland session"
+    }
+
+    /// 验证 Library 内容类型与固定筛选在会话内跨切页与开关窗保留，重启重置且不影响 Quick Picker
+    #[test]
+    fn library_filters_combine_with_search_persist_in_session_and_reset_on_restart() {
+        let mut text_item = test_ui_record(1, "alpha text");
+        text_item.kind = ClipKind::Text;
+        let mut html_pinned = test_ui_record(2, "alpha html");
+        html_pinned.kind = ClipKind::Html;
+        html_pinned.pinned = true;
+        let mut html_unpinned = test_ui_record(3, "beta html");
+        html_unpinned.kind = ClipKind::Html;
+        let mut image_pinned = test_ui_record(4, "image");
+        image_pinned.kind = ClipKind::Image;
+        image_pinned.pinned = true;
+
+        let service = ApplicationService::new(
+            FakeHistory::with_records([
+                text_item.clone(),
+                html_pinned.clone(),
+                html_unpinned.clone(),
+                image_pinned.clone(),
+            ]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
         );
-        assert_eq!(
-            localized_unavailable_reason(Locale::EnUs, "无法驱动主运行循环"),
-            "Unable to drive the main run loop"
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        assert_eq!(shell.view().library.results.len(), 4);
+
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(ClipKind::Html),
+        )));
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryPinnedFilter(
+            PinnedFilter::PinnedOnly,
+        )));
+        assert_eq!(shell.view().library.kind_filter, Some(ClipKind::Html));
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![2]);
+
+        shell.handle_input(ShellInput::TextInput("alpha".into()));
+        assert_eq!(shell.view().library.search_text, "alpha");
+
+        // 切换到 Settings 与 Quick Picker 不得影响 Quick Picker 查询，也不得清空 Library 筛选
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::OpenHistory);
+        assert_eq!(shell.ui_state().picker.results.len(), 4);
+        assert_eq!(shell.view().library.kind_filter, Some(ClipKind::Html));
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert_eq!(shell.view().library.search_text, "alpha");
+
+        // 关闭并重开 Library 后会话内筛选与搜索词仍保留
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::CloseClicked));
+        assert!(!shell.view().library_visible);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        assert_eq!(shell.view().library.kind_filter, Some(ClipKind::Html));
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::PinnedOnly);
+        assert_eq!(shell.view().library.search_text, "alpha");
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![2]);
+
+        // 一键重置清空搜索文本与全部筛选并恢复全量结果
+        shell.handle_input(ShellInput::Pointer(PointerInput::ResetLibraryFilters));
+        assert_eq!(shell.view().library.search_text, "");
+        assert_eq!(shell.view().library.kind_filter, None);
+        assert_eq!(shell.view().library.pinned_filter, PinnedFilter::All);
+        assert_eq!(shell.view().library.results.len(), 4);
+
+        // 模拟应用重启：新建壳实例必须回到默认无筛选状态（不落盘）
+        let restarted = GpuiResidentShell::new(ApplicationService::new(
+            FakeHistory::default(),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
+        ));
+        assert_eq!(restarted.view().library.search_text, "");
+        assert_eq!(restarted.view().library.kind_filter, None);
+        assert_eq!(restarted.view().library.pinned_filter, PinnedFilter::All);
+    }
+
+    /// 验证删除撤销在 10 秒窗口内可跨关闭与重开窗口保留并成功恢复
+    #[test]
+    fn delete_undo_survives_window_close_and_reopen_within_window() {
+        let first = test_ui_record(1, "undo across reopen");
+        let second = test_ui_record(2, "remaining");
+        let service = ApplicationService::new(
+            FakeHistory::with_records([first.clone(), second]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
         );
+        let mut shell = GpuiResidentShell::new(service);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::DeleteResult { index: 0 }));
+        assert!(shell.ui_state().picker.delete_undo_available);
+
+        // 关闭并重新打开 Library，删除撤销槽仍可用
+        shell.handle_input(ShellInput::Pointer(PointerInput::CloseClicked));
+        assert!(!shell.view().library_visible);
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        assert!(shell.ui_state().picker.delete_undo_available);
+
+        let restored = shell.handle_input(ShellInput::Pointer(PointerInput::UndoDelete));
         assert_eq!(
-            localized_unavailable_reason(Locale::ZhCn, "无法驱动主运行循环"),
-            "无法驱动主运行循环"
+            restored,
+            vec![
+                UiEvent::ClipboardRestored(first),
+                UiEvent::DeleteUndoCompleted { count: 1 },
+            ]
         );
-        assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "全局快捷键暂时不可用（hotkey_invalid），其他功能仍可使用"
-            ),
-            "Global shortcuts are temporarily unavailable (hotkey_invalid). Other features remain available"
+        assert!(!shell.ui_state().picker.delete_undo_available);
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![1, 2]);
+    }
+
+    /// 验证 Library 启用筛选时不会误删被筛选隐藏条目的缩略图映射
+    #[test]
+    fn library_filtered_search_does_not_prune_unmatched_thumbnail_keys() {
+        let mut image_record = test_ui_record(1, "img");
+        image_record.kind = ClipKind::Image;
+        let text_record = test_ui_record(2, "txt");
+        let cache = ThumbnailCache::new();
+        let service = ApplicationService::new(
+            FakeHistory::with_records([image_record, text_record]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            FakeCapabilities::available(),
         );
+        let mut shell = GpuiResidentShell::new(service).with_thumbnail_cache(cache);
+        shell.thumbnail_keys.insert(1, "thumb-image-1".to_owned());
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        shell.handle_input(ShellInput::Pointer(PointerInput::SetLibraryKindFilter(
+            Some(ClipKind::Text),
+        )));
+        assert_eq!(ui_record_ids(&shell.view().library.results), vec![2]);
         assert_eq!(
-            localized_unavailable_reason(
-                Locale::EnUs,
-                "全局快捷键暂时不可用（unknown_error），其他功能仍可使用"
-            ),
-            "Global shortcuts are temporarily unavailable (unknown_error). Other features remain available"
+            shell.thumbnail_keys.get(&1).map(String::as_str),
+            Some("thumb-image-1")
         );
     }
 
@@ -6628,7 +6879,7 @@ mod capability_refresh_tests {
     use lumaclip_application::fakes::{
         FakeAutoPaste, FakeClipboard, FakeForeground, FakeGlobalHotkey, FakeHistory,
     };
-    use lumaclip_application::{CapabilitiesPort, CapabilityStatus};
+    use lumaclip_application::{CapabilitiesPort, CapabilityStatus, CapabilityUnavailableReason};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -6685,16 +6936,12 @@ mod capability_refresh_tests {
     ///
     /// @param reason 自动粘贴与前台窗口不可用原因
     /// @return 带有可授权降级项的平台能力快照
-    fn inaccessible_capabilities(reason: &str) -> PlatformCapabilities {
+    fn inaccessible_capabilities(reason: CapabilityUnavailableReason) -> PlatformCapabilities {
         PlatformCapabilities {
             clipboard: CapabilityStatus::Available,
             global_hotkey: CapabilityStatus::Available,
-            auto_paste: CapabilityStatus::Unavailable {
-                reason: reason.into(),
-            },
-            foreground_window: CapabilityStatus::Unavailable {
-                reason: reason.into(),
-            },
+            auto_paste: CapabilityStatus::Unavailable { reason },
+            foreground_window: CapabilityStatus::Unavailable { reason },
         }
     }
 
@@ -6705,7 +6952,7 @@ mod capability_refresh_tests {
     #[test]
     fn settings_open_refreshes_capabilities_without_idle_or_search_probes() {
         let capabilities = ToggleCapabilities::new(inaccessible_capabilities(
-            "未获得 macOS Accessibility 辅助功能权限",
+            CapabilityUnavailableReason::MacosAccessibilityRequired,
         ));
         let service = ApplicationService::new(
             FakeHistory::default(),
@@ -6721,7 +6968,7 @@ mod capability_refresh_tests {
         assert_eq!(
             shell.view().capabilities.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             }
         );
 
@@ -6757,10 +7004,10 @@ mod capability_refresh_tests {
     fn hotkey_capabilities_port_reads_latest_shared_state() {
         let base = PlatformCapabilities {
             clipboard: CapabilityStatus::Unavailable {
-                reason: "剪切板权限不可用".into(),
+                reason: CapabilityUnavailableReason::ClipboardPermissionUnavailable,
             },
             global_hotkey: CapabilityStatus::Unavailable {
-                reason: "启动快照".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             },
             auto_paste: CapabilityStatus::Available,
             foreground_window: CapabilityStatus::Available,
@@ -6773,19 +7020,19 @@ mod capability_refresh_tests {
         assert_eq!(
             available.clipboard,
             CapabilityStatus::Unavailable {
-                reason: "剪切板权限不可用".into(),
+                reason: CapabilityUnavailableReason::ClipboardPermissionUnavailable,
             }
         );
         assert_eq!(available.auto_paste, CapabilityStatus::Available);
         assert_eq!(available.foreground_window, CapabilityStatus::Available);
 
         hotkey.set(CapabilityStatus::Unavailable {
-            reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+            reason: CapabilityUnavailableReason::HotkeyUnavailable,
         });
         assert_eq!(
             port.snapshot().global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
             }
         );
 
@@ -6996,7 +7243,7 @@ mod capability_refresh_tests {
         let probes = Arc::new(AtomicUsize::new(0));
         let probe_count = Arc::clone(&probes);
         let hotkey = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-            reason: "全局快捷键尚未注册".into(),
+            reason: CapabilityUnavailableReason::HotkeyNotRegistered,
         });
         let port = MacCapabilitiesPort::with_probe(hotkey.clone(), move || {
             probe_count.fetch_add(1, Ordering::SeqCst);
@@ -7007,7 +7254,7 @@ mod capability_refresh_tests {
         assert_eq!(
             initial.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键尚未注册".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             }
         );
         wait_for_mac_capabilities(&port, |state| {
@@ -7018,12 +7265,12 @@ mod capability_refresh_tests {
         hotkey.set(CapabilityStatus::Available);
         assert_eq!(port.snapshot().global_hotkey, CapabilityStatus::Available);
         hotkey.set(CapabilityStatus::Unavailable {
-            reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+            reason: CapabilityUnavailableReason::HotkeyUnavailable,
         });
         assert_eq!(
             port.snapshot().global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
             }
         );
         assert_eq!(probes.load(Ordering::SeqCst), 1);
@@ -7145,19 +7392,19 @@ mod capability_refresh_tests {
                 if attempt == 0 {
                     MacClipboardCapabilities {
                         clipboard: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         accessibility: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         auto_paste: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         source_app: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                         foreground_window: CapabilityStatus::Unavailable {
-                            reason: "首次探测不可用".into(),
+                            reason: CapabilityUnavailableReason::Unknown,
                         },
                     }
                 } else {
@@ -7169,7 +7416,7 @@ mod capability_refresh_tests {
         wait_for_mac_capabilities(&port, |state| {
             state.foreground_window
                 == CapabilityStatus::Unavailable {
-                    reason: "首次探测不可用".into(),
+                    reason: CapabilityUnavailableReason::Unknown,
                 }
         });
         std::thread::sleep(Duration::from_millis(110));
@@ -7177,7 +7424,7 @@ mod capability_refresh_tests {
         assert_eq!(
             stale.foreground_window,
             CapabilityStatus::Unavailable {
-                reason: "首次探测不可用".into(),
+                reason: CapabilityUnavailableReason::Unknown,
             }
         );
         wait_for_mac_capabilities(&port, |state| state == &PlatformCapabilities::available());
@@ -7200,7 +7447,7 @@ mod capability_refresh_tests {
         let probe_authorized = Arc::clone(&authorized);
         let probe_count = Arc::clone(&probes);
         let hotkey = HotkeyCapabilityHandle::new(CapabilityStatus::Unavailable {
-            reason: "全局快捷键尚未注册".into(),
+            reason: CapabilityUnavailableReason::HotkeyNotRegistered,
         });
         let port = MacCapabilitiesPort::with_probe(hotkey.clone(), move || {
             probe_count.fetch_add(1, Ordering::SeqCst);
@@ -7210,16 +7457,16 @@ mod capability_refresh_tests {
                 MacClipboardCapabilities {
                     clipboard: CapabilityStatus::Available,
                     accessibility: CapabilityStatus::Unavailable {
-                        reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                        reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                     },
                     auto_paste: CapabilityStatus::Unavailable {
-                        reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                        reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
                     },
                     source_app: CapabilityStatus::Unavailable {
-                        reason: "NSWorkspace 未返回当前前台应用".into(),
+                        reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
                     },
                     foreground_window: CapabilityStatus::Unavailable {
-                        reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                        reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                     },
                 }
             }
@@ -7233,13 +7480,13 @@ mod capability_refresh_tests {
         assert_eq!(
             initial.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键尚未注册".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             }
         );
         let denied = wait_for_mac_capabilities(&port, |state| {
             state.foreground_window
                 == CapabilityStatus::Unavailable {
-                    reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                    reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
                 }
         });
         assert_eq!(probes.load(Ordering::SeqCst), 1);
@@ -7247,19 +7494,19 @@ mod capability_refresh_tests {
         assert_eq!(
             denied.foreground_window,
             CapabilityStatus::Unavailable {
-                reason: "未获得 macOS Accessibility 辅助功能权限".into(),
+                reason: CapabilityUnavailableReason::MacosAccessibilityRequired,
             }
         );
         assert_eq!(
             denied.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "自动粘贴需要可独立确认的 macOS Accessibility 授权".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteRequiresAccessibility,
             }
         );
         assert_eq!(
             denied.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键尚未注册".into(),
+                reason: CapabilityUnavailableReason::HotkeyNotRegistered,
             }
         );
 
@@ -7272,14 +7519,14 @@ mod capability_refresh_tests {
         assert_eq!(granted, PlatformCapabilities::available());
 
         hotkey.set(CapabilityStatus::Unavailable {
-            reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+            reason: CapabilityUnavailableReason::HotkeyUnavailable,
         });
         let hotkey_degraded = port.snapshot();
         assert_eq!(probes.load(Ordering::SeqCst), 2);
         assert_eq!(
             hotkey_degraded.global_hotkey,
             CapabilityStatus::Unavailable {
-                reason: "全局快捷键暂时不可用（hotkey_unavailable）".into(),
+                reason: CapabilityUnavailableReason::HotkeyUnavailable,
             }
         );
         assert_eq!(hotkey_degraded.clipboard, CapabilityStatus::Available);
@@ -7304,10 +7551,10 @@ mod capability_refresh_tests {
             clipboard: CapabilityStatus::Available,
             accessibility: CapabilityStatus::Available,
             auto_paste: CapabilityStatus::Unavailable {
-                reason: "System Events 自动化查询不可用".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
             },
             source_app: CapabilityStatus::Unavailable {
-                reason: "NSWorkspace 未返回当前前台应用".into(),
+                reason: CapabilityUnavailableReason::MacosForegroundAppUnavailable,
             },
             foreground_window: CapabilityStatus::Available,
         });
@@ -7320,7 +7567,7 @@ mod capability_refresh_tests {
         let capabilities = wait_for_mac_capabilities(&port, |state| {
             state.auto_paste
                 == CapabilityStatus::Unavailable {
-                    reason: "System Events 自动化查询不可用".into(),
+                    reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
                 }
         });
 
@@ -7330,7 +7577,7 @@ mod capability_refresh_tests {
         assert_eq!(
             capabilities.auto_paste,
             CapabilityStatus::Unavailable {
-                reason: "System Events 自动化查询不可用".into(),
+                reason: CapabilityUnavailableReason::MacosAutoPasteSystemEventsUnavailable,
             }
         );
     }
@@ -7342,7 +7589,7 @@ mod capability_refresh_tests {
     #[test]
     fn resident_runtime_idle_polling_does_not_reprobe_capabilities() {
         let capabilities = ToggleCapabilities::new(inaccessible_capabilities(
-            "未获得 macOS Accessibility 辅助功能权限",
+            CapabilityUnavailableReason::MacosAccessibilityRequired,
         ));
         let service = ApplicationService::new(
             FakeHistory::default(),
@@ -7379,5 +7626,131 @@ mod capability_refresh_tests {
             .expect("常驻运行时通道应可接收搜索事件");
         assert_eq!(runtime.dispatch_pending(), 1);
         assert_eq!(capabilities.snapshot_count(), 2);
+    }
+
+    #[test]
+    fn shell_syncs_ignored_source_apps_on_startup_and_manages_settings_rules() {
+        let service = ApplicationService::new(
+            FakeHistory::with_ignored_source_apps(["Zoom", "1Password"]),
+            FakeClipboard::default(),
+            FakeForeground::default(),
+            FakeAutoPaste::default(),
+            lumaclip_application::fakes::FakeCapabilities::available(),
+        );
+        let mut shell = GpuiResidentShell::new(service);
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "zoom"]
+        );
+
+        let keepass = clipboard_domain::SourceApp {
+            process_name: "KeePassXC".into(),
+            display_name: Some("KeePassXC".into()),
+        };
+        let added_normal = shell.service.capture(ClipboardObservation::new(
+            "existing normal",
+            Some(keepass.clone()),
+            1,
+        ));
+        let normal_id = match added_normal.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        let added_pinned = shell.service.capture(ClipboardObservation::new(
+            "existing pinned",
+            Some(keepass.clone()),
+            2,
+        ));
+        let pinned_id = match added_pinned.as_slice() {
+            [UiEvent::ClipboardAdded(record)] => record.id,
+            other => panic!("unexpected events: {other:?}"),
+        };
+        shell
+            .service
+            .handle(UiCommand::TogglePinned { id: pinned_id });
+
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::BeginIgnoredSourceAppInput);
+        assert!(shell.view().ui.ignored_source_app_input_active);
+
+        // 空值提交返回本地化强类型错误并保留输入状态
+        shell.handle_input(ShellInput::TextInput("   ".into()));
+        let invalid = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert_eq!(
+            invalid,
+            vec![UiEvent::Error {
+                code: clipboard_domain::ErrorCode::SourceAppInvalid,
+            }]
+        );
+        assert!(shell.view().ui.ignored_source_app_input_active);
+        assert_eq!(
+            shell.view().ui.status_message.as_deref(),
+            Some("来源应用标识无效")
+        );
+
+        // 切换到英文后空值错误也使用英文资源
+        shell.handle_tray(TrayCommand::SetLocale(Locale::EnUs));
+        let invalid_en = shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert_eq!(
+            invalid_en,
+            vec![UiEvent::Error {
+                code: clipboard_domain::ErrorCode::SourceAppInvalid,
+            }]
+        );
+        assert_eq!(
+            shell.view().ui.status_message.as_deref(),
+            Some("The source application identifier is invalid")
+        );
+
+        // 手动添加并规范化
+        shell.handle_input(ShellInput::TextInput("  KeePassXC  ".into()));
+        shell.handle_input(ShellInput::Key(KeyInput::Enter));
+        assert!(!shell.view().ui.ignored_source_app_input_active);
+        assert!(shell.view().ui.ignored_source_app_draft.is_empty());
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "keepassxc", "zoom"]
+        );
+
+        // 重复添加幂等
+        shell.handle_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "KEEPASSXC".into(),
+            ignored: true,
+        });
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["1password", "keepassxc", "zoom"]
+        );
+
+        // 仅阻止未来采集，不删除或隐藏已有与固定条目
+        assert!(shell
+            .service
+            .capture(ClipboardObservation::new(
+                "blocked future secret",
+                Some(keepass),
+                3,
+            ))
+            .is_empty());
+        shell.handle_tray(TrayCommand::OpenLibrary);
+        let ids: Vec<i64> = shell
+            .view()
+            .library
+            .results
+            .iter()
+            .map(|record| record.id)
+            .collect();
+        assert!(ids.contains(&normal_id));
+        assert!(ids.contains(&pinned_id));
+
+        // 取消忽略
+        shell.handle_tray(TrayCommand::OpenSettings);
+        shell.handle_tray(TrayCommand::SetSourceAppIgnored {
+            process_name: "1password".into(),
+            ignored: false,
+        });
+        assert_eq!(
+            shell.view().ui.ignored_source_apps,
+            vec!["keepassxc", "zoom"]
+        );
     }
 }

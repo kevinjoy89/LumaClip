@@ -8,7 +8,9 @@
 //! @author LumaClip Contributors
 //! @since 2026-12-26
 
-use clipboard_domain::{ClipKind, ClipRecord, PasteMode, SearchQuery, SensitiveState};
+use clipboard_domain::{
+    ClipKind, ClipRecord, PasteMode, PinnedFilter, SearchQuery, SensitiveState,
+};
 use lumaclip_application::fakes::{FakeAutoPaste, FakeClipboard, FakeForeground};
 use lumaclip_application::history::PersistentHistory;
 use lumaclip_application::wayland::native::WaylandCommandClipboard;
@@ -16,6 +18,8 @@ use lumaclip_application::wayland::{
     WaylandCapabilities, WaylandCapabilityTier, WaylandCompositor, WaylandEnvironment,
     WaylandTextCapture, WaylandTextClipboardAdapter,
 };
+#[cfg(all(target_os = "linux", feature = "wayland-portal"))]
+use lumaclip_application::CapabilityUnavailableReason;
 use lumaclip_application::{
     ApplicationService, CapabilityStatus, ClipboardObservation, ClipboardPort,
     ClipboardRepresentation, ClipboardRepresentations, PlatformCapabilities, StaticCapabilities,
@@ -612,7 +616,8 @@ fn kwin_virtual_data_control_roundtrip() {
             text: secret_text.clone(),
             offset: 0,
             limit: 10,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         })
         .expect("搜索临时持久历史失败");
     assert_eq!(page.total, 0, "敏感提示内容不应进入持久历史");
@@ -785,7 +790,7 @@ fn kwin_virtual_global_shortcuts_authorized() {
     );
 
     let combined = WaylandCapabilities::from_current_environment(
-        capabilities.data_control.clone(),
+        capabilities.data_control,
         CapabilityStatus::Available,
     );
     assert_eq!(combined.compositor, WaylandCompositor::Kde);
@@ -851,18 +856,16 @@ fn kwin_virtual_global_shortcuts_permission_boundary() {
     );
 
     let unavailable = CapabilityStatus::Unavailable {
-        reason: error.message.clone(),
+        reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
     };
-    let combined = WaylandCapabilities::from_current_environment(
-        capabilities.data_control.clone(),
-        unavailable,
-    );
+    let combined =
+        WaylandCapabilities::from_current_environment(capabilities.data_control, unavailable);
     assert_eq!(combined.compositor, WaylandCompositor::Kde);
     assert_eq!(combined.data_control, CapabilityStatus::Available);
     assert_eq!(
         combined.global_shortcuts_portal,
         CapabilityStatus::Unavailable {
-            reason: error.message
+            reason: CapabilityUnavailableReason::WaylandGlobalShortcutsUnavailable,
         }
     );
     assert_eq!(combined.tier, WaylandCapabilityTier::TierC);

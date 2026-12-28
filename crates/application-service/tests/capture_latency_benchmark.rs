@@ -488,11 +488,11 @@ fn event_summary(events: &[UiEvent]) -> Vec<String> {
 /// @param events 捕获返回的事件列表
 /// @throws 存在错误事件时 panic
 fn assert_no_capture_error(events: &[UiEvent]) {
-    if let Some(UiEvent::Error { code, message }) = events
+    if let Some(UiEvent::Error { code }) = events
         .iter()
         .find(|event| matches!(event, UiEvent::Error { .. }))
     {
-        panic!("捕获返回错误 {code}: {message}");
+        panic!("捕获返回错误 {code}");
     }
 }
 

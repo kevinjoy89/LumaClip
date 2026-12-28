@@ -3,7 +3,9 @@
 //! 验证选择流程先提交恢复请求、宿主在释放界面借用后驱动主循环、再于后续回合轮询结果，
 //! 并覆盖成功、粘贴失败、恢复失败、取消、退出与阻塞式运行循环
 
-use clipboard_domain::{ClipKind, ClipRecord, SensitiveState, SourceApp, UiEvent};
+use clipboard_domain::{
+    ClipKind, ClipRecord, ErrorCode, PasteFailureReason, SensitiveState, SourceApp, UiEvent,
+};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeDeferredForeground, FakeForeground,
     FakeGlobalHotkey, FakeHistory,
@@ -191,7 +193,7 @@ fn pending_selection_paste_failure_keeps_picker_visible_and_wakes_host() {
         events,
         vec![UiEvent::PasteFailed {
             id: selected_id,
-            reason: "权限不足".into(),
+            reason: PasteFailureReason::PermissionDenied,
         }]
     );
     assert!(runtime.view().quick_picker_visible);
@@ -237,12 +239,11 @@ fn pending_restore_failure_keeps_picker_with_reason_and_wakes_host() {
         events,
         vec![
             UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "原前台窗口已关闭".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             },
             UiEvent::PasteFailed {
                 id: selected_id,
-                reason: "原前台窗口已关闭".into(),
+                reason: PasteFailureReason::ForegroundWindowGone,
             },
         ]
     );
@@ -250,7 +251,7 @@ fn pending_restore_failure_keeps_picker_with_reason_and_wakes_host() {
     assert!(runtime.view().quick_picker_visible);
     assert_eq!(
         runtime.view().ui.status_message.as_deref(),
-        Some("剪切板已写回，自动粘贴失败：原前台窗口已关闭")
+        Some("剪切板已写回，自动粘贴失败：原前台窗口或应用已关闭")
     );
     assert!(runtime.take_host_wake_request());
     assert!(!runtime.take_host_wake_request());
@@ -279,12 +280,11 @@ fn pending_restore_drive_failure_fails_closed_and_wakes_host() {
         runtime.drive_pending_foreground_restore(),
         Some(vec![
             UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "无法驱动主运行循环".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             },
             UiEvent::PasteFailed {
                 id: selected_id,
-                reason: "无法驱动主运行循环".into(),
+                reason: PasteFailureReason::ForegroundRestoreFailed,
             },
         ])
     );
@@ -330,8 +330,7 @@ fn disabled_auto_paste_sync_restore_failure_keeps_picker_and_wakes_host() {
         vec![
             UiEvent::ClipboardWriteCompleted { id: selected_id },
             UiEvent::Error {
-                code: "foreground_restore_failed".into(),
-                message: "原前台窗口已关闭".into(),
+                code: ErrorCode::ForegroundRestoreFailed,
             },
         ]
     );
@@ -389,8 +388,7 @@ fn disabled_auto_paste_poll_restore_failure_keeps_picker_and_wakes_host() {
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "foreground_restore_failed".into(),
-            message: "原前台窗口已关闭".into(),
+            code: ErrorCode::ForegroundRestoreFailed,
         }]
     );
     assert!(!events
@@ -441,8 +439,7 @@ fn disabled_auto_paste_drive_restore_failure_keeps_picker_and_wakes_host() {
     assert_eq!(
         runtime.drive_pending_foreground_restore(),
         Some(vec![UiEvent::Error {
-            code: "foreground_restore_failed".into(),
-            message: "无法驱动主运行循环".into(),
+            code: ErrorCode::ForegroundRestoreFailed,
         }])
     );
     assert_eq!(foreground.drive_calls(), 1);
@@ -491,8 +488,7 @@ fn disabled_auto_paste_close_restore_failure_stays_plain_error_without_wake() {
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "foreground_restore_failed".into(),
-            message: "原前台窗口已关闭".into(),
+            code: ErrorCode::ForegroundRestoreFailed,
         }]
     );
     assert!(!runtime.has_pending_foreground_restore());
@@ -528,8 +524,7 @@ fn disabled_auto_paste_sync_close_restore_failure_stays_plain_error_without_wake
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "foreground_restore_failed".into(),
-            message: "原前台窗口已关闭".into(),
+            code: ErrorCode::ForegroundRestoreFailed,
         }]
     );
     assert!(!runtime.view().quick_picker_visible);

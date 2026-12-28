@@ -9,7 +9,7 @@ use crate::{
     ClipboardObservation, ClipboardRepresentations, HistoryPort, PortError, ThumbnailPort, UiEvent,
     CLIPBOARD_SIZE_LIMIT_ERROR_CODE, MAX_CLIPBOARD_OBJECT_BYTES,
 };
-use clipboard_domain::{ClipRecord, PasteMode, SearchPage, SearchQuery, SensitiveState};
+use clipboard_domain::{ClipRecord, ErrorCode, PasteMode, SearchPage, SearchQuery, SensitiveState};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
@@ -274,6 +274,8 @@ pub enum CaptureStorageOutput {
         paused: bool,
         /// 构建完成时的自动粘贴开关
         auto_paste_enabled: bool,
+        /// 构建完成时已持久化的规范化已忽略来源应用列表（升序）
+        ignored_source_apps: Vec<String>,
     },
     /// actor 工作线程无法构建核心时的启动错误
     StartupFailed {
@@ -630,6 +632,13 @@ impl CaptureStorageCore {
     /// @return `true` 表示后续选择将尝试自动粘贴
     pub fn auto_paste_enabled(&self) -> bool {
         self.auto_paste_enabled
+    }
+
+    /// 返回当前已忽略来源应用的确定性升序规范化列表
+    ///
+    /// @return 按字典序升序排列的规范化来源应用标识
+    pub fn ignored_source_apps(&self) -> Vec<String> {
+        self.history.ignored_source_apps()
     }
 
     /// 判断历史核心是否仍有待推进的缩略图恢复任务
@@ -1162,8 +1171,7 @@ impl CaptureStorageCore {
                 events: vec![
                     UiEvent::ClipboardWriteCompleted { id },
                     UiEvent::Error {
-                        code: error.code,
-                        message: error.message,
+                        code: ErrorCode::from_code(&error.code),
                     },
                 ],
             },
@@ -1516,8 +1524,7 @@ impl CaptureStorageCore {
                 id,
                 revision: self.history.history_revision(),
                 events: vec![UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 }],
             },
         ];
@@ -1601,8 +1608,7 @@ impl CaptureStorageCore {
                 id: in_flight_write.id,
                 revision: self.history.history_revision(),
                 events: vec![UiEvent::Error {
-                    code: error.code,
-                    message: error.message,
+                    code: ErrorCode::from_code(&error.code),
                 }],
             });
         }
@@ -1669,8 +1675,7 @@ impl CaptureStorageCore {
                     id: selection.id,
                     revision: self.history.history_revision(),
                     events: vec![UiEvent::Error {
-                        code: error.code,
-                        message: error.message,
+                        code: ErrorCode::from_code(&error.code),
                     }],
                 }];
                 self.advance_after_write_barrier(&mut outputs);
@@ -1767,13 +1772,12 @@ impl CaptureStorageCore {
             }
             Err(error) => {
                 let mut events = vec![UiEvent::Error {
-                    code: "foreground_restore_failed".into(),
-                    message: error.message.clone(),
+                    code: ErrorCode::ForegroundRestoreFailed,
                 }];
                 if auto_paste_requested && self.auto_paste_enabled {
                     events.push(UiEvent::PasteFailed {
                         id,
-                        reason: error.message,
+                        reason: crate::paste_failure_reason_from_error(&error),
                     });
                 }
                 self.pending_selection = None;
@@ -1813,7 +1817,7 @@ impl CaptureStorageCore {
             Ok(()) => vec![UiEvent::PasteCompleted { id }],
             Err(error) => vec![UiEvent::PasteFailed {
                 id,
-                reason: error.message,
+                reason: crate::paste_failure_reason_from_error(&error),
             }],
         };
         self.pending_selection = None;
@@ -2429,6 +2433,7 @@ fn run_capture_storage_actor_with_builder<F>(
                 revision: core.history_revision(),
                 paused: core.capture_paused(),
                 auto_paste_enabled: core.auto_paste_enabled(),
+                ignored_source_apps: core.ignored_source_apps(),
             };
             if outputs.send(ready).is_err() {
                 return;
@@ -2457,7 +2462,8 @@ mod tests {
         ClipboardRepresentations, DeletedHistorySnapshot, ThumbnailCache,
     };
     use clipboard_domain::{
-        ClipKind, ClipRecord, PasteMode, SearchQuery, SensitiveState, SourceApp,
+        ClipKind, ClipRecord, PasteFailureReason, PasteMode, PinnedFilter, SearchQuery,
+        SensitiveState, SourceApp,
     };
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread;
@@ -2748,7 +2754,8 @@ mod tests {
             text: text.to_owned(),
             offset: 0,
             limit: 20,
-            include_pinned: true,
+            kind: None,
+            pinned_filter: PinnedFilter::All,
         }
     }
 
@@ -3120,7 +3127,7 @@ mod tests {
                 events,
             }] if matches!(
                 events.as_slice(),
-                [UiEvent::Error { code, .. }] if code == "clipboard_write_failed"
+                [UiEvent::Error { code }] if *code == ErrorCode::ClipboardWriteFailed
             )
         ));
 
@@ -3164,8 +3171,7 @@ mod tests {
                 events: vec![
                     UiEvent::ClipboardWriteCompleted { id: 1 },
                     UiEvent::Error {
-                        code: "mark_used_failed".into(),
-                        message: "最近使用时间无法保存".into(),
+                        code: ErrorCode::MarkUsedFailed,
                     },
                 ],
             }
@@ -3252,7 +3258,7 @@ mod tests {
                 assert_eq!(*revision, 0);
                 assert!(matches!(
                     events.as_slice(),
-                    [UiEvent::Error { code, .. }] if code == "clip_not_found"
+                    [UiEvent::Error { code }] if *code == ErrorCode::ClipNotFound
                 ));
             }
             other => panic!("预期选择收尾错误，实际为 {other:?}"),
@@ -3761,12 +3767,11 @@ mod tests {
                 revision: 1,
                 events: vec![
                     UiEvent::Error {
-                        code: "foreground_restore_failed".into(),
-                        message: "无法恢复窗口".into(),
+                        code: ErrorCode::ForegroundRestoreFailed,
                     },
                     UiEvent::PasteFailed {
                         id: 1,
-                        reason: "无法恢复窗口".into(),
+                        reason: PasteFailureReason::ForegroundUnavailable,
                     },
                 ],
             }]
@@ -3913,10 +3918,15 @@ mod tests {
             outputs.as_slice(),
             [CaptureStorageOutput::Committed(batch)]
                 if batch.revision == 6
-                    && batch.events == vec![UiEvent::SourceAppIgnoreChanged {
-                        process_name: "secret.app".into(),
-                        ignored: true,
-                    }]
+                    && batch.events == vec![
+                        UiEvent::SourceAppIgnoreChanged {
+                            process_name: "secret.app".into(),
+                            ignored: true,
+                        },
+                        UiEvent::IgnoredSourceAppsChanged {
+                            apps: vec!["secret.app".into()],
+                        },
+                    ]
         ));
     }
 
@@ -5303,6 +5313,7 @@ mod tests {
                 revision: 1,
                 paused: true,
                 auto_paste_enabled: false,
+                ignored_source_apps: Vec::new(),
             }
         );
         let actual_thread = builder_thread
@@ -5342,5 +5353,38 @@ mod tests {
                 if error.code == CAPTURE_STORAGE_ACTOR_ERROR_OUTPUT_CHANNEL_CLOSED
         ));
         actor.join().expect("失败后线程应正常退出");
+    }
+
+    /// 验证 actor 启动 Ready 快照携带规范化升序的已忽略来源应用列表
+    #[test]
+    fn spawn_with_builder_reports_initial_ignored_source_apps_sorted() {
+        let actor = CaptureStorageActor::spawn_with_output_capacity_and_builder(
+            || {
+                let history = FakeHistory::with_ignored_source_apps([
+                    "\"/Applications/Zoom.app\" --flag",
+                    "1Password",
+                    "1password",
+                    "   ",
+                ]);
+                Ok(CaptureStorageCore::new(history))
+            },
+            4,
+        )
+        .expect("actor 应启动");
+
+        let output = actor
+            .recv_output_timeout(TEST_TIMEOUT)
+            .expect("输出通道不应关闭")
+            .expect("应收到核心就绪输出");
+        assert_eq!(
+            output,
+            CaptureStorageOutput::Ready {
+                revision: 0,
+                paused: false,
+                auto_paste_enabled: true,
+                ignored_source_apps: vec!["1password".into(), "zoom.app".into()],
+            }
+        );
+        actor.join().expect("actor 应正常关闭");
     }
 }

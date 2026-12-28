@@ -3,7 +3,7 @@
 //! 验证自动粘贴失败后 Quick Picker 保持可见并刷新最近使用排序与状态，
 //! 同时请求原生宿主显式唤醒窗口，成功选择与 Esc 关闭语义保持不变
 
-use clipboard_domain::{ClipKind, ClipRecord, SensitiveState, SourceApp, UiEvent};
+use clipboard_domain::{ClipKind, ClipRecord, ErrorCode, SensitiveState, SourceApp, UiEvent};
 use lumaclip_application::fakes::{
     FakeAutoPaste, FakeCapabilities, FakeClipboard, FakeDeferredForeground, FakeForeground,
     FakeGlobalHotkey, FakeHistory,
@@ -193,6 +193,27 @@ fn paste_failure_refreshes_order_status_and_requests_host_wake() {
     assert!(!runtime.take_host_wake_request());
 }
 
+/// 自动粘贴失败时必须保持 Quick Picker 打开且保留原有的锁定状态
+#[test]
+fn auto_paste_failure_preserves_quick_picker_lock() {
+    let mut runtime = failing_runtime();
+    runtime.dispatch(ResidentEvent::Tray(TrayCommand::OpenHistory));
+    runtime.dispatch(ResidentEvent::Input(ShellInput::ToggleQuickPickerLock));
+    assert!(runtime.view().ui.picker.is_locked());
+
+    runtime.dispatch(ResidentEvent::Input(ShellInput::Key(KeyInput::ArrowDown)));
+    let events = runtime.dispatch(ResidentEvent::Input(ShellInput::Key(KeyInput::Enter)));
+
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, UiEvent::PasteFailed { .. })));
+    assert!(runtime.view().quick_picker_visible);
+    assert!(runtime.view().ui.picker.is_locked());
+    // 失败后仍锁定，失焦不得自动隐藏
+    runtime.dispatch(ResidentEvent::Input(ShellInput::WindowDeactivated));
+    assert!(runtime.view().quick_picker_visible);
+}
+
 /// 自动粘贴失败后 Esc 仍能关闭保留的 Quick Picker 且不会请求窗口唤醒
 #[test]
 fn escape_closes_picker_kept_visible_by_paste_failure() {
@@ -266,8 +287,7 @@ fn quick_picker_writeback_failure_keeps_surface_and_skips_restore() {
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "clipboard_write_failed".into(),
-            message: "系统剪切板不可用".into(),
+            code: ErrorCode::ClipboardWriteFailed,
         }]
     );
     assert!(!events.iter().any(|event| matches!(
@@ -333,8 +353,7 @@ fn library_writeback_failure_keeps_surface_and_skips_restore() {
     assert_eq!(
         events,
         vec![UiEvent::Error {
-            code: "plain_text_unavailable".into(),
-            message: "该条目没有可用的纯文本回退".into(),
+            code: ErrorCode::PlainTextUnavailable,
         }]
     );
     assert!(!events.iter().any(|event| matches!(
