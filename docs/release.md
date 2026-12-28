@@ -114,7 +114,7 @@ xattr -dr com.apple.quarantine /Applications/LumaClip.app
 
 - `CaptureStorageActor` 在独立线程中打开 `PersistentHistory`，并独占历史、搜索、去重、预览、保留治理与 SQLite 权威提交。精确表示比较、缩略图调度和 SQLite 写入不再由 GPUI 主线程同步执行。捕获队列默认按观察载荷计费并限制为 32 MiB，仅对 `PollCompleted`/`Observed` 的观察载荷计费；队列满返回稳定错误 `capture_actor_capture_queue_full`，控制命令、效果完成、丢弃轮询与关闭输入不占该预算且不受该限制影响，actor 接收输入时立即释放对应预算。
 - `AsyncResidentHost` 用单槽暂存瞬时满额捕获事件，并在后续 tick 按序重试，不向界面报告瞬时队列满；关闭时清空暂存并保持有界退出。
-- 生产非空搜索在 `CaptureStorageActor` 线程使用 schema version 5 的 `clips_fts` FTS5 `char_signature` 候选过滤；旧两列 FTS 表与旧 schema 在打开/迁移时重建，当前版本缺失或重复 FTS 行会在打开时自愈，索引不可用返回稳定错误 `history_search_failed`。候选随后仍执行原有模糊打分、相关性加最近时间排序与分页，原精确/前缀/单词/子串/子序列、多 token、CJK、URL/文件名/来源、固定项与敏感过滤语义保持不变。搜索会话复用只读 SQLite 连接，以 `PRAGMA data_version` 检测外部提交并在数据库文件被替换时重新打开，同一快照内复用一致性校验结果，内部写盘前释放会话，写后首次搜索重新校验。
+- 生产非空搜索在 `CaptureStorageActor` 线程使用 schema version 1 的 `clips_fts` FTS5 `char_signature` 候选过滤；旧两列 FTS 表与旧 schema 在打开/迁移时重建，当前版本缺失或重复 FTS 行会在打开时自愈，索引不可用返回稳定错误 `history_search_failed`。候选随后仍执行原有模糊打分、相关性加最近时间排序与分页，原精确/前缀/单词/子串/子序列、多 token、CJK、URL/文件名/来源、固定项与敏感过滤语义保持不变。搜索会话复用只读 SQLite 连接，以 `PRAGMA data_version` 检测外部提交并在数据库文件被替换时重新打开，同一快照内复用一致性校验结果，内部写盘前释放会话，写后首次搜索重新校验。
 - `ClipboardIoWorker` 在后台线程串行拥有平台观察端口和写回端口，通过写回栅栏保证轮询与写回顺序，完成暂停代次对齐、敏感内容预检、来源规范化和表示摘要。
 - `PasteEffectWorker` 在独立线程中独占自动粘贴端口，并按选择代次处理取消、成功、失败与关闭。原前台窗口捕获和恢复仍按平台约束留在宿主主线程。
 - macOS 生产路径通过同目录的 `lumaclip-macos-pasteboard-helper` 子进程访问 `NSPasteboard`。helper 使用标准输入输出固定帧协议，全部 AppKit 调用与 provider promise fulfillment 都在 helper 主线程执行。监督层配置超时、kill/wait、退避重启、generation、同失败 `changeCount` 隔离和写回结果未知语义。

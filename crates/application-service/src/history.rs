@@ -3653,7 +3653,7 @@ fn recovery_history_path(history_path: &Path) -> PathBuf {
     history_path.with_extension("recovery")
 }
 
-const SQLITE_SCHEMA_VERSION: i64 = 5;
+const SQLITE_SCHEMA_VERSION: i64 = 1;
 
 /// 判断 SQLite 表示表是否已包含显式 item 分组列
 ///
@@ -7768,7 +7768,7 @@ mod tests {
             let connection = Connection::open(&sqlite_path).unwrap();
             connection.execute("DELETE FROM clips_fts", []).unwrap();
             connection
-                .execute("UPDATE schema_version SET version = 1", [])
+                .execute("UPDATE schema_version SET version = 0", [])
                 .unwrap();
         }
 
@@ -7873,7 +7873,7 @@ mod tests {
             let connection = Connection::open(&sqlite_path).unwrap();
             replace_with_legacy_fts_table(
                 &connection,
-                3,
+                0,
                 &[(1, "rust guide OldEditor"), (2, "代码编辑器")],
             );
         }
@@ -8007,9 +8007,9 @@ mod tests {
         cleanup_test_history(&path);
     }
 
-    /// 打开 v4 SQLite 历史库时应升至 v5 并重建 FTS 索引，消除旧标记误命中
+    /// 打开旧版 SQLite 历史库（schema 0）时应升至初始版本 1 并重建 FTS 索引，消除旧标记误命中
     #[test]
-    fn startup_migrates_v4_sqlite_fts_to_v5_without_markup_false_hits() {
+    fn startup_migrates_legacy_sqlite_fts_without_markup_false_hits() {
         let path = test_path();
         let now = 20_000;
         let html_raw = "<div class=\"box\" style=\"color:red\"><span>Visible HTML</span></div>";
@@ -8036,7 +8036,7 @@ mod tests {
         }
         let sqlite_path = sqlite_history_path(&path);
         {
-            // 模拟 v4 旧库：schema_version=4 且 FTS 中包含原始 HTML/RTF 标记与控制字
+            // 模拟旧库：schema_version=0 且 FTS 中包含原始 HTML/RTF 标记与控制字
             let connection = Connection::open(&sqlite_path).unwrap();
             connection.execute("DELETE FROM clips_fts", []).unwrap();
             let html_sig = search_character_signature(&[Cow::Borrowed(html_raw)]);
@@ -8054,7 +8054,7 @@ mod tests {
                 )
                 .unwrap();
             connection
-                .execute("UPDATE schema_version SET version = 4", [])
+                .execute("UPDATE schema_version SET version = 0", [])
                 .unwrap();
         }
 
@@ -8068,8 +8068,8 @@ mod tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 5);
-        assert_eq!(SQLITE_SCHEMA_VERSION, 5);
+        assert_eq!(schema_version, 1);
+        assert_eq!(SQLITE_SCHEMA_VERSION, 1);
 
         for markup in ["div", "span", "style", "rtf1"] {
             let count: i64 = connection
@@ -8150,14 +8150,14 @@ mod tests {
         cleanup_test_history(&path);
     }
 
-    /// 只读目录中的 v4 SQLite 历史库在尝试升至 v5 时应安全降级且不丢失记录
+    /// 只读目录中的旧版 SQLite 历史库（schema 0）在尝试升至 1 时应安全降级且不丢失记录
     #[cfg(unix)]
     #[test]
-    fn startup_degrades_safely_for_readonly_v4_sqlite_database() {
+    fn startup_degrades_safely_for_readonly_legacy_sqlite_database() {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = std::env::temp_dir().join(format!(
-            "lumaclip-history-v4-readonly-{}-{}",
+            "lumaclip-history-legacy-readonly-{}-{}",
             std::process::id(),
             TEST_PATH_COUNTER.fetch_add(1, AtomicOrdering::Relaxed)
         ));
@@ -8180,7 +8180,7 @@ mod tests {
         {
             let connection = Connection::open(&sqlite_path).unwrap();
             connection
-                .execute("UPDATE schema_version SET version = 4", [])
+                .execute("UPDATE schema_version SET version = 0", [])
                 .unwrap();
         }
 
@@ -8188,10 +8188,10 @@ mod tests {
         let opened = PersistentHistory::open_with_clock(&path, FixedClock(now));
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let history = opened.expect("只读 v4 SQLite 历史库应安全降级而非打开失败");
+        let history = opened.expect("只读旧版 SQLite 历史库应安全降级而非打开失败");
         assert!(
             history.startup_degradation().is_some(),
-            "只读 v4 库迁移失败时应记录启动降级"
+            "只读旧库迁移失败时应记录启动降级"
         );
         assert_eq!(history.records().len(), 1);
         assert_eq!(history.records()[0].preview, "Readonly Visible");
@@ -8203,7 +8203,7 @@ mod tests {
                 row.get::<_, i64>(0)
             })
             .unwrap();
-        assert_eq!(schema_version, 4, "只读降级不应部分篡改原数据库版本");
+        assert_eq!(schema_version, 0, "只读降级不应部分篡改原数据库版本");
         drop(connection);
         let _ = std::fs::remove_dir_all(&directory);
     }
@@ -8735,7 +8735,7 @@ mod tests {
         let sqlite_path = sqlite_history_path(&path);
         {
             let connection = Connection::open(&sqlite_path).unwrap();
-            replace_with_legacy_fts_table(&connection, 3, &[(1, "legacy rust guide")]);
+            replace_with_legacy_fts_table(&connection, 0, &[(1, "legacy rust guide")]);
         }
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
         let opened = PersistentHistory::open_with_clock(&path, FixedClock(now));
