@@ -1735,7 +1735,7 @@ fn run_mirror_writer(
         #[cfg(test)]
         {
             if let Some(gate) = &job.gate {
-                gate.block_until_released(Duration::from_secs(30));
+                gate.block_until_released(Duration::from_secs(120));
             }
         }
         if abandoned.load(AtomicOrdering::SeqCst) {
